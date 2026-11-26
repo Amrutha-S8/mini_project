@@ -1,0 +1,12 @@
+{
+  "name": "three",
+  "version": "0.187.0",
+  "description": "Vendored subset of three.js r187 (github.com/mrdoob/three.js, tag r187). MIT licence.",
+  "type": "module",
+  "exports": {
+    ".": "./build/three.module.js",
+    "./addons/*": "./examples/jsm/*",
+    "./examples/jsm/*": "./examples/jsm/*"
+  },
+  "sideEffects": false
+}

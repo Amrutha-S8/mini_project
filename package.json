@@ -1,0 +1,20 @@
+{
+  "name": "smart-home-security-dashboard",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Smart Home Security - Page 1: Dashboard (front end only, preview data).",
+  "scripts": {
+    "dev": "bun run scripts/build.ts --dev && bun run scripts/serve.ts",
+    "build": "tsc --noEmit && bun run scripts/build.ts",
+    "preview": "bun run scripts/serve.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "preact": "file:./vendor/preact",
+    "three": "file:./vendor/three"
+  },
+  "devDependencies": {
+    "@types/three": "file:./vendor/types-three"
+  }
+}

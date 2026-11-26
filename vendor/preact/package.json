@@ -1,0 +1,13 @@
+{
+  "name": "preact",
+  "version": "11.2.0",
+  "description": "Vendored Preact 11.2.0 source (github.com/preactjs/preact, tag 11.2.0). MIT licence.",
+  "type": "module",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": { "types": "./src/index.d.ts", "default": "./src/index.js" },
+    "./hooks": { "types": "./hooks/src/index.d.ts", "default": "./hooks/src/index.js" },
+    "./jsx-runtime": { "types": "./jsx-runtime/src/index.d.ts", "default": "./jsx-runtime/src/index.js" },
+    "./jsx-dev-runtime": { "types": "./jsx-runtime/src/index.d.ts", "default": "./jsx-runtime/src/index.js" }
+  }
+}

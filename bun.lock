@@ -1,0 +1,22 @@
+{
+  "lockfileVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "smart-home-security-dashboard",
+      "dependencies": {
+        "preact": "file:./vendor/preact",
+        "three": "file:./vendor/three",
+      },
+      "devDependencies": {
+        "@types/three": "file:./vendor/types-three",
+      },
+    },
+  },
+  "packages": {
+    "@types/three": ["@types/three@file:vendor/types-three", {}],
+
+    "preact": ["preact@file:vendor/preact", {}],
+
+    "three": ["three@file:vendor/three", {}],
+  }
+}
