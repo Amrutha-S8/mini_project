@@ -52,7 +52,8 @@ cp .env.example .env                       # Windows: copy .env.example .env
 # Put a long random value in SHS_ADMIN_TOKEN:
 python -c "import secrets; print(secrets.token_urlsafe(32))"
 
-# 3. Frontend build (served by the backend)
+# 3. Frontend build (served by the backend). The zip already contains frontend/dist,
+#    so you can skip this step unless you change the frontend.
 cd ../frontend
 bun install
 bun run build
