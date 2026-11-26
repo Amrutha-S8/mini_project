@@ -1,0 +1,198 @@
+"""AccessEngine: deterministic policy, recording, cooldowns, HOLD lifecycle."""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+import pytest
+
+from app.access.decision import Outcome
+from app.access.door import VirtualDoor
+from app.access.engine import (
+    AccessEngine, Assessment, FaceStatus, FrameLabel, HoldError, Observation, assess, classify_frame, evaluate, within_schedule,
+)
+from app.config import AccessPolicy
+from app.db import Database
+
+P = AccessPolicy()
+T = 1000.0
+
+
+def obs(member, sim, second=-1.0, ok=True, ts=T):
+    return Observation(ts, member, sim, second, ok, None if ok else "blurry")
+
+
+# ------------------------------------------------------------ classify_frame
+@pytest.mark.parametrize("o,label", [
+    (obs(1, 0.62), FrameLabel.MATCH),
+    (obs(1, 0.50), FrameLabel.MATCH),                 # threshold is inclusive
+    (obs(1, 0.4999), FrameLabel.UNCERTAIN),
+    (obs(1, 0.35), FrameLabel.UNCERTAIN),
+    (obs(1, 0.3499), FrameLabel.UNKNOWN),
+    (obs(None, -1.0), FrameLabel.UNKNOWN),            # nobody enrolled
+    (obs(1, 0.70, second=0.65), FrameLabel.UNCERTAIN),  # too close to another member
+    (obs(1, 0.70, second=0.62), FrameLabel.MATCH),    # margin exactly 0.08
+    (obs(1, 0.90, ok=False), FrameLabel.POOR_QUALITY),
+])
+def test_classify_frame(o, label):
+    assert classify_frame(o, P) is label
+
+
+# ------------------------------------------------------------ assess
+def test_recognized_needs_three_matching_frames():
+    h = [obs(1, 0.6, ts=T), obs(1, 0.6, ts=T + 0.2)]
+    assert assess(h, T + 0.2, P).status is FaceStatus.ANALYZING
+    h.append(obs(1, 0.61, ts=T + 0.4))
+    a = assess(h, T + 0.4, P)
+    assert (a.status, a.member_id, a.similarity) == (FaceStatus.RECOGNIZED, 1, 0.61)
+
+
+def test_old_frames_fall_out_of_window():
+    h = [obs(1, 0.6, ts=T), obs(1, 0.6, ts=T + 0.1), obs(1, 0.6, ts=T + 3.0)]
+    assert assess(h, T + 3.0, P).status is FaceStatus.ANALYZING
+
+
+def test_unknown_after_three_non_matching_frames():
+    h = [obs(1, 0.1, ts=T + i * 0.2) for i in range(3)]
+    a = assess(h, T + 0.4, P)
+    assert a.status is FaceStatus.UNKNOWN and a.member_id is None
+
+
+def test_uncertain_when_similarity_in_between():
+    h = [obs(1, 0.42, ts=T + i * 0.2) for i in range(3)]
+    assert assess(h, T + 0.4, P).status is FaceStatus.UNCERTAIN
+
+
+def test_uncertain_when_frames_match_different_members():
+    h = [obs(1, 0.6, ts=T), obs(2, 0.6, ts=T + 0.1), obs(1, 0.6, ts=T + 0.2), obs(2, 0.6, ts=T + 0.3)]
+    assert assess(h, T + 0.3, P).status is FaceStatus.UNCERTAIN
+
+
+def test_poor_quality_frames_are_ignored():
+    h = [obs(1, 0.9, ok=False, ts=T + i * 0.1) for i in range(5)]
+    assert assess(h, T + 0.4, P).status is FaceStatus.ANALYZING
+
+
+def test_assess_is_deterministic():
+    h = [obs(1, 0.6, ts=T), obs(None, 0.1, ts=T + 0.1), obs(1, 0.58, ts=T + 0.2), obs(1, 0.7, ts=T + 0.3)]
+    assert len({assess(h, T + 0.3, P) for _ in range(20)}) == 1
+
+
+# ------------------------------------------------------------ evaluate / schedule
+MEMBER = {"id": 1, "name": "Amrutha S", "active": True, "schedule": None}
+REC = Assessment(FaceStatus.RECOGNIZED, 1, 0.6, "ok", 3)
+WHEN = datetime(2026, 11, 26, 10, 30)  # Thursday
+
+
+def test_evaluate_outcomes():
+    assert evaluate(REC, MEMBER, WHEN).outcome is Outcome.ALLOW
+    assert evaluate(REC, {**MEMBER, "active": False}, WHEN).outcome is Outcome.DENY
+    assert evaluate(REC, None, WHEN).outcome is Outcome.DENY
+    assert evaluate(Assessment(FaceStatus.UNKNOWN, None, 0.1, "x", 3), None, WHEN).outcome is Outcome.DENY
+    assert evaluate(Assessment(FaceStatus.UNCERTAIN, 1, 0.4, "x", 3), MEMBER, WHEN).outcome is Outcome.HOLD
+    assert evaluate(Assessment(FaceStatus.ANALYZING, None, None, "x", 1), None, WHEN) is None
+
+
+def test_schedule():
+    assert within_schedule({"days": [3], "start": "09:00", "end": "17:00"}, WHEN)
+    assert not within_schedule({"days": [0, 1], "start": "09:00", "end": "17:00"}, WHEN)
+    assert not within_schedule({"start": "11:00", "end": "17:00"}, WHEN)
+    assert within_schedule({"start": "22:00", "end": "11:00"}, WHEN)  # overnight window
+    assert evaluate(REC, {**MEMBER, "schedule": {"start": "18:00", "end": "20:00"}}, WHEN).outcome is Outcome.DENY
+
+
+# ------------------------------------------------------------ AccessEngine service
+@pytest.fixture
+def env(clock):
+    db = Database(":memory:")
+    door = VirtualDoor(db, 5.0, clock=clock)
+    eng = AccessEngine(db, door, P, clock=clock, local_time=lambda ts: WHEN)
+    m = db.create_member("Amrutha S", "family", None)
+    return db, door, eng, m, clock
+
+
+def frames(clock, member, sim, n=3):
+    h = []
+    for _ in range(n):
+        h.append(obs(member, sim, ts=clock()))
+        clock.advance(0.2)
+    clock.advance(-0.2)
+    return h
+
+
+def test_allow_is_recorded_then_unlocks(env):
+    db, door, eng, m, clock = env
+    a, d = eng.decide("cam", 1, frames(clock, m["id"], 0.6))
+    assert d is not None and d.outcome is Outcome.ALLOW
+    row = db.one("SELECT * FROM access_decisions WHERE id = ?", (d.id,))
+    assert row["outcome"] == "ALLOW" and row["member_name"] == "Amrutha S" and row["kind"] == "AUTO"
+    assert door.snapshot()["state"] == "UNLOCKED" and door.snapshot()["last_decision_id"] == d.id
+    log = db.query("SELECT state, decision_id FROM door_state_log ORDER BY id")
+    assert log[-1] == {"state": "UNLOCKED", "decision_id": d.id}
+
+
+def test_cooldown_prevents_duplicate_decisions(env):
+    db, door, eng, m, clock = env
+    h = frames(clock, m["id"], 0.6)
+    assert eng.decide("cam", 1, h)[1] is not None
+    clock.advance(0.2)
+    h.append(obs(m["id"], 0.6, ts=clock()))
+    assert eng.decide("cam", 1, h)[1] is None
+    assert db.one("SELECT COUNT(*) n FROM access_decisions")["n"] == 1
+
+
+def test_unknown_denied_and_door_stays_locked(env):
+    db, door, eng, m, clock = env
+    _, d = eng.decide("cam", 7, frames(clock, None, -1.0))
+    assert d.outcome is Outcome.DENY and d.member_id is None
+    assert door.snapshot()["state"] == "LOCKED"
+
+
+def test_inactive_member_denied(env):
+    db, door, eng, m, clock = env
+    db.update_member(m["id"], active=False)
+    _, d = eng.decide("cam", 1, frames(clock, m["id"], 0.7))
+    assert d.outcome is Outcome.DENY and "deactivated" in d.reason
+    assert door.snapshot()["state"] == "LOCKED"
+
+
+def test_hold_then_homeowner_allows(env):
+    db, door, eng, m, clock = env
+    _, hold = eng.decide("cam", 2, frames(clock, m["id"], 0.42))
+    assert hold.outcome is Outcome.HOLD and door.snapshot()["state"] == "LOCKED"
+    assert db.one("SELECT hold_state FROM access_decisions WHERE id=?", (hold.id,))["hold_state"] == "pending"
+    d = eng.resolve_hold(hold.id, Outcome.ALLOW, actor="homeowner")
+    assert (d.kind.value, d.parent_id, d.outcome) == ("MANUAL", hold.id, Outcome.ALLOW)
+    assert door.snapshot()["state"] == "UNLOCKED"
+    with pytest.raises(HoldError):
+        eng.resolve_hold(hold.id, Outcome.ALLOW, actor="homeowner")
+
+
+def test_hold_cannot_be_resolved_to_hold(env):
+    db, door, eng, m, clock = env
+    _, hold = eng.decide("cam", 2, frames(clock, m["id"], 0.42))
+    with pytest.raises(HoldError):
+        eng.resolve_hold(hold.id, Outcome.HOLD, actor="homeowner")
+
+
+def test_hold_expires_to_deny(env):
+    db, door, eng, m, clock = env
+    _, hold = eng.decide("cam", 2, frames(clock, m["id"], 0.42))
+    clock.advance(P.hold_timeout_s + 1)
+    expired = eng.expire_holds()
+    assert len(expired) == 1 and expired[0].outcome is Outcome.DENY and expired[0].kind.value == "TIMEOUT"
+    assert db.one("SELECT hold_state FROM access_decisions WHERE id=?", (hold.id,))["hold_state"] == "expired"
+    with pytest.raises(HoldError):
+        eng.resolve_hold(hold.id, Outcome.ALLOW, actor="homeowner")
+    assert door.snapshot()["state"] == "LOCKED"
+
+
+def test_every_decision_is_recorded(env):
+    db, door, eng, m, clock = env
+    issued = []
+    for track, (mid, sim) in enumerate([(m["id"], 0.6), (None, -1.0), (m["id"], 0.42)]):
+        issued.append(eng.decide("cam", track, frames(clock, mid, sim))[1])
+        clock.advance(1)
+    issued.append(eng.resolve_hold(issued[2].id, Outcome.DENY, actor="homeowner"))
+    rows = db.query("SELECT id, outcome FROM access_decisions ORDER BY id")
+    assert [(r["id"], r["outcome"]) for r in rows] == [(d.id, d.outcome.value) for d in issued]

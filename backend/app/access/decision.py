@@ -1,0 +1,76 @@
+"""Decision value objects.
+
+`Decision` objects are only ever created by `app.access.engine.AccessEngine` (through `_issue`), after
+the decision row has been written to the database. `VirtualDoor.unlock()` refuses anything that is not
+a sealed, recorded ALLOW decision. Nothing else in the code base (camera pipeline, notifier, frontend,
+future AI assistant) can produce one; `tests/test_architecture.py` enforces that statically.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+
+
+class Outcome(str, Enum):
+    ALLOW = "ALLOW"
+    DENY = "DENY"
+    HOLD = "HOLD"
+
+
+class Kind(str, Enum):
+    AUTO = "AUTO"  # from camera evidence
+    MANUAL = "MANUAL"  # homeowner resolved a HOLD
+    TIMEOUT = "TIMEOUT"  # HOLD expired
+
+
+class _Seal:
+    __slots__ = ()
+
+    def __repr__(self) -> str:  # pragma: no cover
+        return "<AccessEngine seal>"
+
+
+_SEAL = _Seal()
+
+
+@dataclass(frozen=True)
+class Decision:
+    id: int
+    created_at: float
+    outcome: Outcome
+    kind: Kind
+    reason: str
+    member_id: int | None
+    member_name: str | None
+    similarity: float | None
+    camera_id: str | None
+    track_id: int | None
+    parent_id: int | None
+    actor: str
+    _seal: object = field(default=None, repr=False, compare=False)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "created_at": self.created_at,
+            "outcome": self.outcome.value,
+            "kind": self.kind.value,
+            "reason": self.reason,
+            "member_id": self.member_id,
+            "member_name": self.member_name,
+            "similarity": self.similarity,
+            "camera_id": self.camera_id,
+            "track_id": self.track_id,
+            "parent_id": self.parent_id,
+            "actor": self.actor,
+        }
+
+
+def _issue(**kwargs) -> Decision:
+    """Only for use by AccessEngine after the decision has been persisted."""
+    return Decision(**kwargs, _seal=_SEAL)
+
+
+def is_sealed(decision: object) -> bool:
+    return isinstance(decision, Decision) and decision._seal is _SEAL and isinstance(decision.id, int) and decision.id > 0

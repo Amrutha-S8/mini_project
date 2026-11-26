@@ -8,9 +8,11 @@ interface HeaderProps {
   theme: Theme;
   onThemeChange: (t: Theme) => void;
   notifications: PreviewNotification[];
+  /** Pages showing real backend data hide the page-level "Preview data" chip. */
+  showPreviewChip?: boolean;
 }
 
-export function Header({ title, theme, onThemeChange, notifications }: HeaderProps) {
+export function Header({ title, theme, onThemeChange, notifications, showPreviewChip = true }: HeaderProps) {
   const now = useClock();
   return (
     <header class="header-area relative col-span-3 flex items-start justify-between">
@@ -18,9 +20,11 @@ export function Header({ title, theme, onThemeChange, notifications }: HeaderPro
         <h1 class="title-pill rise-in m-0 inline-flex h-36 items-center rounded-10 px-14 text-24 font-bold tracking-[-0.01em]">
           {title}
         </h1>
+        {showPreviewChip && (
         <span class="preview-chip ml-10 rounded-full px-6 py-1 align-middle text-9 font-semibold uppercase" title="Statistics on this page are placeholder data until the backend is connected">
           Preview data
         </span>
+        )}
         <div class="mt-12 flex items-center gap-6 pl-8 text-11 font-medium" aria-live="off">
           <span class="status-dot blink inline-block h-9 w-9 rounded-full bg-ok text-ok" aria-hidden="true" />
           <span>System Online</span>

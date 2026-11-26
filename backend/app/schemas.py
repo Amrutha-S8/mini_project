@@ -1,0 +1,39 @@
+"""Request bodies (work with Pydantic v1 and v2)."""
+
+from __future__ import annotations
+
+from typing import List, Literal, Optional
+
+from pydantic import BaseModel, Field
+
+
+class Schedule(BaseModel):
+    days: Optional[List[int]] = Field(None, description="Allowed weekdays, Monday=0 ... Sunday=6")
+    start: Optional[str] = Field(None, description="HH:MM local time")
+    end: Optional[str] = Field(None, description="HH:MM local time")
+
+
+class MemberCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=80)
+    relation: str = Field("family", max_length=40)
+    schedule: Optional[Schedule] = None
+
+
+class MemberUpdate(BaseModel):
+    name: Optional[str] = Field(None, min_length=1, max_length=80)
+    relation: Optional[str] = Field(None, max_length=40)
+    active: Optional[bool] = None
+    schedule: Optional[Schedule] = None
+
+
+class HoldResolve(BaseModel):
+    action: Literal["ALLOW", "DENY"]
+    note: Optional[str] = Field(None, max_length=200)
+
+
+class LockRequest(BaseModel):
+    reason: Optional[str] = Field(None, max_length=200)
+
+
+class TestNotification(BaseModel):
+    message: Optional[str] = Field(None, max_length=300)

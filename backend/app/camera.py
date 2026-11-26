@@ -1,0 +1,161 @@
+"""Camera pipeline: frame -> detection/recognition -> tracking -> AccessEngine -> events.
+
+This module only gathers evidence and reports it. Every ALLOW / DENY / HOLD comes from AccessEngine.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+import uuid
+from pathlib import Path
+from typing import Callable
+
+from .access.engine import AccessEngine, FaceStatus, Observation
+from .events import EventLog
+from .vision.matcher import Gallery
+from .vision.tracker import IouTracker
+
+log = logging.getLogger("shs.camera")
+
+
+class CameraService:
+    def __init__(self, analyzer_state: Callable[[], tuple[object | None, str | None]], gallery: Gallery, engine: AccessEngine,
+                 events: EventLog, db, snapshots_dir: Path, clock: Callable[[], float] = time.time):
+        self.analyzer_state = analyzer_state
+        self.gallery = gallery
+        self.engine = engine
+        self.events = events
+        self.db = db
+        self.snapshots_dir = snapshots_dir
+        self.clock = clock
+        self.active: dict[str, "CameraSession"] = {}
+
+    def open(self, camera_id: str, info: dict) -> "CameraSession":
+        s = CameraSession(self, camera_id, info)
+        self.active[s.session_id] = s
+        return s
+
+    def status(self) -> dict:
+        return {
+            "active_sessions": [s.public() for s in self.active.values()],
+        }
+
+
+class CameraSession:
+    def __init__(self, svc: CameraService, camera_id: str, info: dict):
+        self.svc = svc
+        self.camera_id = camera_id
+        self.info = info
+        self.session_id = uuid.uuid4().hex[:12]
+        self.tracker = IouTracker()
+        self.started = svc.clock()
+        self.frames = 0
+        self.last_frame_at: float | None = None
+        svc.events.emit(
+            "camera_connected", "info", f"{camera_id} connected ({info.get('width', '?')}x{info.get('height', '?')})",
+            camera_id=camera_id, data={"session": self.session_id, **{k: info.get(k) for k in ("label", "width", "height", "fps")}},
+        )
+
+    def public(self) -> dict:
+        return {
+            "session": self.session_id, "camera_id": self.camera_id, "started": self.started, "frames": self.frames,
+            "last_frame_at": self.last_frame_at, "label": self.info.get("label"),
+            "width": self.info.get("width"), "height": self.info.get("height"),
+        }
+
+    def close(self, reason: str = "client disconnected") -> None:
+        for t in self.tracker.clear():
+            self.svc.engine.forget_track(self.camera_id, t.id)
+        self.svc.active.pop(self.session_id, None)
+        self.svc.events.emit("camera_disconnected", "warning", f"{self.camera_id} disconnected: {reason}", camera_id=self.camera_id,
+                             data={"session": self.session_id, "frames": self.frames})
+
+    def process(self, seq: int, jpeg: bytes) -> dict:
+        svc = self.svc
+        t0 = time.perf_counter()
+        self.frames += 1
+        now = svc.clock()
+        self.last_frame_at = now
+        analyzer, reason = svc.analyzer_state()
+        if analyzer is None:
+            return {"type": "detections", "seq": seq, "vision": {"ready": False, "reason": reason}, "faces": [], "latency_ms": 0}
+
+        analysis = analyzer.analyze(jpeg)  # type: ignore[attr-defined]
+        tracks, expired = self.tracker.update([f.box for f in analysis.faces], now)
+        for t in expired:
+            svc.engine.forget_track(self.camera_id, t.id)
+
+        faces_out = []
+        for face, track in zip(analysis.faces, tracks):
+            if face.embedding is not None:
+                m = svc.gallery.match(face.embedding)
+                obs = Observation(now, m.member_id, m.similarity, m.second_similarity, True)
+            else:
+                obs = Observation(now, None, -1.0, -1.0, False, face.quality_reason)
+            track.history.append(obs)
+
+            if not track.state.get("detected_event"):
+                track.state["detected_event"] = True
+                svc.events.emit("face_detected", "info", "Face detected", camera_id=self.camera_id,
+                                data={"track_id": track.id, "det_score": round(face.det_score, 3)})
+
+            assessment, decision = svc.engine.decide(self.camera_id, track.id, track.history)
+            if decision is not None:
+                track.state["last_decision"] = decision.to_dict()
+            self._status_events(track, assessment, analysis, face)
+
+            member = None
+            if assessment.status is FaceStatus.RECOGNIZED and assessment.member_id is not None:
+                row = svc.db.get_member(assessment.member_id)
+                if row:
+                    member = {"id": row["id"], "name": row["name"], "relation": row["relation"]}
+            faces_out.append({
+                "track_id": track.id,
+                "box": list(face.box),
+                "status": assessment.status.value,
+                "reason": assessment.reason,
+                "member": member,
+                "similarity": round(obs.similarity, 3) if obs.quality_ok and obs.member_id is not None else None,
+                "det_score": round(face.det_score, 3),
+                "quality": {"ok": face.quality_ok, "reason": face.quality_reason},
+                "decision": decision.to_dict() if decision is not None else None,
+                "last_decision": track.state.get("last_decision"),
+            })
+        return {
+            "type": "detections",
+            "seq": seq,
+            "vision": {"ready": True, "reason": None, "test_double": bool(getattr(analyzer, "is_test_double", False))},
+            "frame": {"w": analysis.width, "h": analysis.height},
+            "faces": faces_out,
+            "enrolled_faces": len(svc.gallery),
+            "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+        }
+
+    def _status_events(self, track, assessment, analysis, face) -> None:
+        svc, st = self.svc, assessment.status
+        key = f"status_event:{st.value}:{assessment.member_id}"
+        if st is FaceStatus.ANALYZING or track.state.get(key):
+            return
+        track.state[key] = True
+        data = {"track_id": track.id, "similarity": assessment.similarity, "reason": assessment.reason}
+        if st is FaceStatus.RECOGNIZED:
+            row = svc.db.get_member(assessment.member_id) if assessment.member_id else None
+            name = row["name"] if row else f"member #{assessment.member_id}"
+            svc.events.emit("member_recognized", "info", f"Recognized: {name}", camera_id=self.camera_id,
+                            member_id=assessment.member_id, data={**data, "member_name": name})
+        elif st is FaceStatus.UNCERTAIN:
+            svc.events.emit("recognition_uncertain", "warning", "Recognition uncertain", camera_id=self.camera_id, data=data)
+        elif st is FaceStatus.UNKNOWN:
+            snapshot = None
+            jpeg = analysis.crop_jpeg(face.box)
+            if jpeg:
+                try:
+                    svc.snapshots_dir.mkdir(parents=True, exist_ok=True)
+                    name = f"unknown-{int(svc.clock())}-{uuid.uuid4().hex[:8]}.jpg"
+                    (svc.snapshots_dir / name).write_bytes(jpeg)
+                    snapshot = name
+                except OSError:
+                    log.exception("could not save snapshot")
+            # saved first, so the pushed event already references its evidence image
+            svc.events.emit("unknown_person", "critical", "Unknown person detected", camera_id=self.camera_id, data=data, snapshot=snapshot)

@@ -1,0 +1,20 @@
+# Python 3.10 - 3.12 recommended (ONNX Runtime and OpenCV wheels).
+#
+# API layer: these exact versions are the ones the test suite was run with.
+fastapi==0.115.12
+starlette==0.46.2
+pydantic==1.10.21          # code also supports pydantic 2.x, but 1.10.21 is the tested version
+uvicorn==0.34.2
+websockets==15.0.1         # WebSocket support for uvicorn (/ws/camera, /ws/events)
+python-multipart==0.0.20
+
+# Face detection / recognition (InsightFace buffalo_l models run with ONNX Runtime).
+# Not installable in the development sandbox, so this part is tested on the target machine:
+#   python -m pytest tests/test_vision_runtime.py
+numpy>=1.26,<3
+opencv-python-headless>=4.9,<5
+onnxruntime>=1.17,<2
+
+# Tests
+pytest>=8
+httpx==0.28.1

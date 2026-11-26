@@ -1,0 +1,8 @@
+.env
+data/
+models/
+tests/faces/
+__pycache__/
+.pytest_cache/
+.venv/
+venv/

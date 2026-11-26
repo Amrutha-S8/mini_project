@@ -523,3 +523,161 @@ button {
     animation: none !important;
   }
 }
+
+/* =====================================================================
+ * Page 2 - Live Monitoring (new rules only; Page 1 rules above are unchanged)
+ * ===================================================================== */
+.live-grid {
+  position: relative;
+  z-index: 1;
+  height: 100%;
+  box-sizing: border-box;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 16.25rem;
+  grid-template-rows: 4.375rem minmax(0, 1fr);
+  column-gap: 0.75rem;
+  padding: 0 0.9375rem 0.75rem;
+}
+.live-grid > .header-area {
+  grid-column: 1 / -1;
+}
+.camera-card {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.activity-card {
+  height: 8.875rem;
+  flex: none;
+}
+.alert-card {
+  min-height: 0;
+}
+@media not ((min-width: 900px) and (min-aspect-ratio: 5/4)) {
+  .live-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+    padding: 0 0.75rem 1rem;
+  }
+  .camera-stage {
+    min-height: min(56vw, 26rem);
+  }
+}
+
+.camera-stage:fullscreen {
+  border-radius: 0;
+}
+
+/* face boxes: colour comes from the backend status only */
+.face-box {
+  border: 0.125rem solid var(--c);
+  border-radius: 0.375rem;
+  box-shadow: 0 0 0.6rem color-mix(in srgb, var(--c) 75%, transparent), inset 0 0 0.6rem color-mix(in srgb, var(--c) 35%, transparent);
+  transition: left 0.14s linear, top 0.14s linear, width 0.14s linear, height 0.14s linear;
+}
+.face-scan {
+  border-style: dashed;
+}
+.face-label {
+  color: #00122a;
+  background: var(--c);
+  box-shadow: 0 0 0.6rem color-mix(in srgb, var(--c) 70%, transparent);
+}
+.face-bad .face-label,
+.face-scan .face-label {
+  color: #fff;
+}
+.face-scan .face-label {
+  background: rgba(0, 60, 110, 0.85);
+  border: 0.0625rem solid var(--c);
+}
+.decision-chip {
+  color: #00122a;
+}
+.decision-allow {
+  background: #20f5a0;
+}
+.decision-deny {
+  background: #ff3d5e;
+  color: #fff;
+}
+.decision-hold {
+  background: #ffc53d;
+}
+
+.banner-hold {
+  background: rgba(255, 197, 61, 0.16);
+  border: 0.0625rem solid rgba(255, 197, 61, 0.6);
+  color: #ffd572;
+}
+.banner-bad {
+  background: rgba(255, 61, 94, 0.16);
+  border: 0.0625rem solid rgba(255, 61, 94, 0.65);
+  color: #ff8fa3;
+}
+.test-double-banner {
+  color: #fff;
+  background: repeating-linear-gradient(135deg, rgba(255, 61, 94, 0.92) 0 0.75rem, rgba(170, 20, 50, 0.92) 0.75rem 1.5rem);
+  letter-spacing: 0.04em;
+}
+
+.ctl-button {
+  color: var(--text);
+  background: linear-gradient(180deg, rgba(8, 123, 255, 0.16), rgba(8, 60, 160, 0.12));
+  border: 0.0625rem solid rgba(8, 123, 255, 0.75);
+  box-shadow: 0 0 0.5rem rgba(8, 123, 255, 0.35), inset 0 0 0.5rem rgba(8, 123, 255, 0.15);
+  transition: box-shadow 0.2s ease, transform 0.15s ease, background 0.2s ease;
+}
+.ctl-button:not(:disabled):hover {
+  background: linear-gradient(180deg, rgba(8, 123, 255, 0.3), rgba(8, 60, 160, 0.22));
+  box-shadow: 0 0 0.9rem rgba(8, 123, 255, 0.7), inset 0 0 0.6rem rgba(8, 123, 255, 0.25);
+}
+.ctl-button:not(:disabled):active {
+  transform: scale(0.98);
+}
+.ctl-danger {
+  border-color: rgba(255, 61, 94, 0.75);
+  background: linear-gradient(180deg, rgba(255, 61, 94, 0.14), rgba(140, 20, 50, 0.12));
+  box-shadow: 0 0 0.5rem rgba(255, 61, 94, 0.35), inset 0 0 0.5rem rgba(255, 61, 94, 0.12);
+}
+.ctl-danger:not(:disabled):hover {
+  background: linear-gradient(180deg, rgba(255, 61, 94, 0.26), rgba(140, 20, 50, 0.2));
+  box-shadow: 0 0 0.9rem rgba(255, 61, 94, 0.6);
+}
+
+.activity-row + .activity-row {
+  border-top: 0.0625rem solid rgba(8, 123, 255, 0.18);
+}
+.activity-row::before {
+  content: "";
+  position: absolute;
+  left: 0.65rem;
+  top: 0;
+  bottom: 0;
+  width: 0.0625rem;
+  background: rgba(8, 123, 255, 0.45);
+}
+.activity-list::-webkit-scrollbar {
+  width: 0.25rem;
+}
+.activity-list::-webkit-scrollbar-thumb {
+  background: rgba(8, 123, 255, 0.5);
+  border-radius: 1rem;
+}
+
+.alert-active {
+  border-color: rgba(255, 61, 94, 0.7);
+  box-shadow: 0 0 0.9rem rgba(255, 61, 94, 0.35), inset 0 0 1.1rem rgba(255, 61, 94, 0.1);
+  background: linear-gradient(155deg, rgba(40, 8, 30, 0.95), rgba(6, 12, 34, 0.97));
+}
+.alert-button {
+  color: #ff6b85;
+  background: rgba(255, 61, 94, 0.08);
+  border: 0.0625rem solid rgba(255, 61, 94, 0.7);
+}
+.alert-button:hover {
+  background: rgba(255, 61, 94, 0.2);
+}
+[data-theme="light"] .alert-active {
+  background: linear-gradient(155deg, rgba(255, 235, 240, 0.95), rgba(255, 255, 255, 0.9));
+}

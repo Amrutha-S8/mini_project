@@ -1,37 +1,125 @@
-# Smart Home Security – Page 1: Dashboard
+# Smart Home Security
 
-Front end only. All statistics are **preview data** (`src/data/preview.ts`) and are labelled "Preview" in the UI.
+A face-recognition front-door system with a web dashboard.
 
-## Run
-
-```bash
-bun install          # installs the vendored packages in ./vendor (works offline)
-bun run build        # type-check + Tailwind + bundle -> dist/
-bun run preview      # http://127.0.0.1:5173
+```
+smart-home-security/
+├── backend/    Python + FastAPI + SQLite + OpenCV + InsightFace (ArcFace) via ONNX Runtime
+└── frontend/   Preact + three.js, built with Bun
 ```
 
-Tailwind CSS v4 is compiled with the standalone CLI at `tools/tailwindcss` (not committed, about 109 MB).
-If that file is missing, the build falls back to `npx @tailwindcss/cli`.
+| Page | Status |
+|---|---|
+| 1. Dashboard | Done (approved design, preview data, labelled `PREVIEW`) |
+| 2. Live Monitoring | Done, waiting for approval. Connected to the backend |
+| 3–7. Access Management, Security Events, AI Assistant, Analytics, Settings | Not started |
 
-Browser check and screenshots: `node scripts/verify.mjs [url] [outDir]` (requires `playwright-core`).
+## How access decisions work
 
-## Why the stack differs from the brief
+* The browser streams webcam frames to the backend over `/ws/camera`.
+* The backend detects faces (SCRFD), computes ArcFace embeddings and matches them against enrolled members.
+* **`AccessEngine` (`backend/app/access/engine.py`) is the only code that decides ALLOW, DENY or HOLD**, and
+  the only code that can unlock the virtual door. There is no "unlock" API endpoint, and the face detector,
+  the frontend and the AI assistant cannot unlock the door. Architecture tests enforce this.
+* Every decision is written to the database before the door is unlocked. If the write fails, the door stays locked.
 
-The build sandbox had no npm registry access. Only GitHub was reachable, so the dependencies were taken from official GitHub sources and vendored:
-
-| Requested | Used here | Source |
+| Face result | Box on Page 2 | AccessEngine |
 |---|---|---|
-| React | Preact 11.2.0 (React-compatible API, JSX + hooks) | preactjs/preact tag 11.2.0 |
-| Vite | Bun 1.2 bundler + static server | preinstalled |
-| Three.js | three r187 (core + GLTFLoader, Reflector, bloom) | mrdoob/three.js tag r187 |
-| React Three Fiber / Drei | `src/scene/HoloScene.ts` is a framework-agnostic class, mounted by `HologramStage.tsx` | — |
-| Framer Motion | CSS keyframes (`styles.css`) | — |
-| Recharts | SVG donut in `DonutChart.tsx` | — |
-| Lucide React | Official Lucide SVG paths in `Icon.tsx` | lucide-icons/lucide |
-| Tailwind CSS | Tailwind v4.3.5 standalone CLI | tailwindlabs/tailwindcss release |
+| Recognized (similarity ≥ 0.50, clear margin, 3 of the last 5 frames) | Green, member name | ALLOW (if the member is active and inside their schedule) |
+| Unknown (similarity < 0.35 for 3 frames) | Red, "Unknown Person" | DENY, `unknown_person` event, snapshot, homeowner notification |
+| Uncertain (between the two) | Yellow, "Recognition Uncertain" | HOLD until the homeowner resolves it; DENY after 60 s |
 
-## 3D head credits
+Unknown faces are **never enrolled automatically**. Members are enrolled only through the admin API.
 
-- Head model: "Infinite, 3D Head Scan" by Lee Perry-Smith, licensed [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/). Distributed with the three.js examples. See `public/models/LeePerrySmith_License.txt`.
-- The particle wobble and scatter-in techniques are adapted from [keldevca/Particle-face-webgl](https://github.com/keldevca/Particle-face-webgl) (MIT).
-- Font: Inter (SIL OFL), `public/fonts/`.
+## Requirements
+
+* Python **3.10–3.12** (ONNX Runtime and OpenCV wheels), about 1 GB of free disk space for packages and models.
+* [Bun](https://bun.sh) 1.1+ to build the frontend.
+* A webcam and a Chromium-based browser, Firefox or Safari.
+
+## Run it
+
+```bash
+# 1. Backend packages and models
+cd backend
+python -m venv .venv
+# Windows: .venv\Scripts\activate    macOS/Linux: source .venv/bin/activate
+pip install -r requirements.txt
+python scripts/download_models.py          # InsightFace buffalo_l (~280 MB) into backend/models/buffalo_l
+
+# 2. Settings
+cp .env.example .env                       # Windows: copy .env.example .env
+# Put a long random value in SHS_ADMIN_TOKEN:
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+
+# 3. Frontend build (served by the backend)
+cd ../frontend
+bun install
+bun run build
+
+# 4. Start
+cd ../backend
+python -m uvicorn app.main:app --reload
+```
+
+Open **http://127.0.0.1:8000/#/live-monitoring** and press **Start**. The browser asks for camera permission.
+Use `127.0.0.1` or `localhost`: browsers only allow webcam access on secure origins.
+
+## Enrol a family member
+
+Use 3–10 clear, well-lit, front-facing photos with one face each.
+
+```bash
+TOKEN=<your SHS_ADMIN_TOKEN>
+curl -X POST http://127.0.0.1:8000/api/members -H "Authorization: Bearer $TOKEN" \
+     -H "Content-Type: application/json" -d '{"name": "Amrutha S", "relation": "family"}'
+# -> {"id": 1, ...}
+curl -X POST http://127.0.0.1:8000/api/members/1/faces -H "Authorization: Bearer $TOKEN" \
+     -F files=@me1.jpg -F files=@me2.jpg -F files=@me3.jpg
+```
+
+Resolve a HOLD (until the Access Management page exists):
+
+```bash
+curl "http://127.0.0.1:8000/api/access/decisions?pending_holds=true"
+curl -X POST http://127.0.0.1:8000/api/access/holds/<id>/resolve -H "Authorization: Bearer $TOKEN" \
+     -H "Content-Type: application/json" -d '{"action": "DENY", "note": "not expected"}'
+```
+
+The full API is in [`docs/api.md`](docs/api.md).
+
+## Notifications
+
+Set the `TWILIO_*` variables and `HOMEOWNER_PHONE` in `backend/.env`. WhatsApp is tried first, then SMS.
+Without them, alerts are logged as "Alert not sent: notifications not configured" and nothing is sent.
+Send a test with `POST /api/notifications/test` (admin token).
+
+## Tests
+
+```bash
+cd backend && python -m pytest -q tests        # AccessEngine, door, API, WebSockets, notifications, vision
+cd frontend && bun test tests                  # Page 2 display logic
+```
+
+`tests/test_vision_runtime.py` runs the real InsightFace models. It is skipped when numpy, OpenCV,
+ONNX Runtime or the models are missing.
+
+### What has been verified, and what has not
+
+| Verified in the development sandbox | Not verified yet |
+|---|---|
+| Backend unit, API and WebSocket tests (57 passed, 1 skipped) | Real face detection and recognition (OpenCV and ONNX Runtime could not be installed there) |
+| Page 2 in Chromium with a synthetic camera, against the real backend (shows "Face recognition unavailable") | Your laptop webcam |
+| Page 2 face-box states against a scripted test server, shown with a red "TEST DOUBLE" banner | Twilio WhatsApp/SMS delivery |
+| Camera-permission-denied handling | Similarity thresholds for your camera and lighting |
+
+Please run `python -m pytest -q tests/test_vision_runtime.py` on your machine and check that it passes, not skips.
+
+## Known limits
+
+* **No liveness detection.** A printed photo or a phone screen showing a member's face could be recognized.
+  Do not connect this to a real lock until anti-spoofing is added.
+* The door is **virtual**. Nothing physical is controlled.
+* The InsightFace `buffalo_l` models are licensed for **non-commercial research use only**.
+* The thresholds (0.50 / 0.35) are starting values. Tune them with `SHS_MATCH_THRESHOLD` and `SHS_UNCERTAIN_THRESHOLD`.
+* The notification bell badge in the header is still preview data from Page 1.

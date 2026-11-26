@@ -1,0 +1,129 @@
+import { useEffect, useRef, useState } from "preact/hooks";
+import { wsUrl } from "../api/client";
+import type { CameraServerMsg, DetectionsMsg, VisionInfo } from "../api/types";
+import { packFrame } from "./logic";
+
+export type LinkStatus = "off" | "connecting" | "ready" | "offline";
+
+export interface RecognitionState {
+  link: LinkStatus;
+  vision: VisionInfo | null;
+  detections: (DetectionsMsg & { receivedAt: number }) | null;
+  procFps: number; // frames the backend actually analysed per second
+  latencyMs: number | null;
+  lastError: string | null;
+  enrolledFaces: number | null;
+}
+
+const FRAME_WIDTH = 640;
+const SEND_INTERVAL_MS = 140; // about 7 fps, one frame in flight at a time
+
+/**
+ * Streams frames from the live <video> to the backend (/ws/camera) and receives the backend's
+ * detection / recognition / AccessEngine results. Nothing is computed or invented client-side.
+ */
+export function useRecognition(videoRef: { current: HTMLVideoElement | null }, active: boolean, cameraInfo: { label: string; width: number; height: number }) {
+  const [state, setState] = useState<RecognitionState>({
+    link: "off", vision: null, detections: null, procFps: 0, latencyMs: null, lastError: null, enrolledFaces: null,
+  });
+  const info = useRef(cameraInfo);
+  info.current = cameraInfo;
+
+  useEffect(() => {
+    if (!active) {
+      setState((s) => ({ ...s, link: "off", detections: null, procFps: 0 }));
+      return;
+    }
+    let ws: WebSocket | null = null;
+    let closed = false;
+    let retry = 0;
+    let reconnectTimer = 0;
+    let seq = 0;
+    let inFlight: { seq: number; at: number } | null = null;
+    let ready = false;
+    let processed = 0;
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d", { alpha: false });
+
+    const connect = () => {
+      if (closed) return;
+      setState((s) => ({ ...s, link: "connecting" }));
+      ws = new WebSocket(wsUrl("/ws/camera"));
+      ws.binaryType = "arraybuffer";
+      ws.onopen = () => {
+        retry = 0;
+        ws!.send(JSON.stringify({ type: "hello", camera_id: "front-door", ...info.current, fps: 30 }));
+      };
+      ws.onmessage = (m) => {
+        let msg: CameraServerMsg;
+        try {
+          msg = JSON.parse(m.data);
+        } catch {
+          return;
+        }
+        if (msg.type === "ready") {
+          ready = true;
+          setState((s) => ({ ...s, link: "ready", vision: msg.vision, enrolledFaces: msg.enrolled_faces, lastError: null }));
+        } else if (msg.type === "detections") {
+          if (inFlight && msg.seq === inFlight.seq) inFlight = null;
+          processed++;
+          setState((s) => ({
+            ...s,
+            vision: msg.vision,
+            detections: { ...msg, receivedAt: performance.now() },
+            latencyMs: msg.latency_ms,
+            enrolledFaces: msg.enrolled_faces ?? s.enrolledFaces,
+          }));
+        } else if (msg.type === "error") {
+          if (inFlight && msg.seq === inFlight.seq) inFlight = null;
+          setState((s) => ({ ...s, lastError: msg.error }));
+        }
+      };
+      ws.onclose = () => {
+        ready = false;
+        inFlight = null;
+        setState((s) => ({ ...s, link: "offline", detections: null, procFps: 0 }));
+        if (!closed) reconnectTimer = window.setTimeout(connect, Math.min(8000, 1000 * 2 ** retry++));
+      };
+    };
+
+    const sendFrame = () => {
+      const v = videoRef.current;
+      if (!ready || !ws || ws.readyState !== WebSocket.OPEN || !v || v.readyState < 2 || !v.videoWidth || !ctx) return;
+      if (inFlight && performance.now() - inFlight.at < 3000) return;
+      canvas.width = FRAME_WIDTH;
+      canvas.height = Math.round((FRAME_WIDTH * v.videoHeight) / v.videoWidth);
+      ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
+      const mySeq = ++seq;
+      inFlight = { seq: mySeq, at: performance.now() };
+      canvas.toBlob(
+        async (blob) => {
+          if (!blob || !ws || ws.readyState !== WebSocket.OPEN) {
+            inFlight = null;
+            return;
+          }
+          ws.send(packFrame(mySeq, Date.now() % 0xffffffff, await blob.arrayBuffer()));
+        },
+        "image/jpeg",
+        0.8,
+      );
+    };
+
+    connect();
+    const sendTimer = window.setInterval(sendFrame, SEND_INTERVAL_MS);
+    const fpsTimer = window.setInterval(() => {
+      const n = processed;
+      processed = 0;
+      setState((s) => ({ ...s, procFps: n }));
+    }, 1000);
+    return () => {
+      closed = true;
+      window.clearInterval(sendTimer);
+      window.clearInterval(fpsTimer);
+      window.clearTimeout(reconnectTimer);
+      ws?.close();
+    };
+  }, [active]);
+
+  return state;
+}

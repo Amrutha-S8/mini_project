@@ -2,6 +2,7 @@ import { Sidebar } from "./components/Sidebar";
 import { Header } from "./components/Header";
 import { AccessOverviewCard, QuickActionsCard, RecentActivityCard, SecurityStatusCard, TotalEventsCard } from "./components/Cards";
 import { PlaceholderPage } from "./components/PlaceholderPage";
+import { LiveMonitoring } from "./pages/LiveMonitoring";
 import { HologramStage } from "./scene/HologramStage";
 import { dashboardPreview } from "./data/preview";
 import { routes, useRoute, useTheme } from "./lib/hooks";
@@ -24,6 +25,12 @@ export function App() {
             <HologramStage theme={theme} active={isDashboard} />
           </div>
 
+          {route === "live-monitoring" ? (
+            <div class="live-grid">
+              <Header title={title} theme={theme} onThemeChange={setTheme} notifications={data.notifications} showPreviewChip={false} />
+              <LiveMonitoring />
+            </div>
+          ) : (
           <div class="main-grid">
             <Header title={isDashboard ? "Dashboard" : title} theme={theme} onThemeChange={setTheme} notifications={data.notifications} />
 
@@ -44,6 +51,7 @@ export function App() {
               <PlaceholderPage title={title} />
             )}
           </div>
+          )}
         </main>
       </div>
     </div>

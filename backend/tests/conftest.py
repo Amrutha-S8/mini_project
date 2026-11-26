@@ -1,0 +1,99 @@
+"""Shared fixtures.
+
+`FakeAnalyzer` is a TEST DOUBLE for the ONNX face models: it reads a JSON description of the faces in a
+"frame" and returns fixed embeddings. It exists only under tests/ and is never used by the running app.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+os.environ["SHS_NO_AUTOAPP"] = "1"
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from app.config import AccessPolicy, Settings  # noqa: E402
+from app.vision.runtime import DetectedFace, FrameAnalysis, InvalidImage  # noqa: E402
+
+DIM = 512
+
+
+def unit(i: int) -> list[float]:
+    v = [0.0] * DIM
+    v[i] = 1.0
+    return v
+
+
+def mix(i: int, sim: float, other: int) -> list[float]:
+    """Unit vector with cosine similarity `sim` to unit(i)."""
+    v = [0.0] * DIM
+    v[i] = sim
+    v[other] = math.sqrt(1 - sim * sim)
+    return v
+
+
+EMB = {
+    "amrutha": unit(0),
+    "ravi": unit(1),
+    "stranger": unit(2),
+    "amrutha_uncertain": mix(0, 0.42, 3),  # between uncertain (0.35) and match (0.50)
+    "amrutha_close": mix(0, 0.62, 4),  # a clear match at a realistic similarity
+}
+
+
+class Clock:
+    def __init__(self, t: float = 1_750_000_000.0):
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+    def advance(self, s: float) -> None:
+        self.t += s
+
+
+class FakeAnalyzer:
+    def analyze(self, data: bytes) -> FrameAnalysis:
+        try:
+            spec = json.loads(data.decode())
+        except Exception:
+            raise InvalidImage("could not decode image (expected JPEG or PNG)")
+        faces = []
+        for f in spec.get("faces", []):
+            ok = f.get("ok", True)
+            faces.append(DetectedFace(tuple(f.get("box", [100, 80, 120, 120])), f.get("score", 0.9),
+                                      EMB[f["who"]] if ok else None, ok, None if ok else "image too blurry (12)", 120.0))
+        fa = FrameAnalysis(640, 360, faces, None)
+        fa.crop_jpeg = lambda box, pad=0.25: b"\xff\xd8fake-jpeg-crop\xff\xd9"  # type: ignore[method-assign]
+        return fa
+
+
+def frame(*who: str, ok: bool = True, boxes=None) -> bytes:
+    faces = []
+    for i, w in enumerate(who):
+        faces.append({"who": w, "ok": ok, "box": (boxes[i] if boxes else [100 + 200 * i, 80, 120, 120])})
+    return json.dumps({"faces": faces}).encode()
+
+
+@pytest.fixture
+def clock():
+    return Clock()
+
+
+@pytest.fixture
+def settings(tmp_path):
+    return Settings(
+        data_dir=tmp_path, db_path=tmp_path / "test.db", models_dir=tmp_path / "models", frontend_dist=tmp_path / "no-frontend",
+        admin_token="test-admin-token", policy=AccessPolicy(), unlock_seconds=5.0,
+    )
+
+
+@pytest.fixture
+def make_settings(settings):
+    return lambda **kw: replace(settings, **kw)
