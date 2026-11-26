@@ -19,19 +19,28 @@ A rejected socket is closed with code 1008.
 |---|---|---|---|
 | GET | `/api/health` | public | Liveness check |
 | GET | `/api/system/status` | reader | Vision readiness and reason, enrolled face count, door state, notification channels |
-| GET | `/api/members` | admin | List members |
+| GET | `/api/members` | reader | List members with `has_photo`, `enrolled` (has a face embedding), `face_count`, `enroll_error` |
 | POST | `/api/members` | admin | Create a member: `{"name", "relation"?, "schedule"?}`. Schedule: `{"days": [0-6, Mon=0], "start": "HH:MM", "end": "HH:MM"}` |
+| POST | `/api/members/register` | admin | Add Member form (`multipart/form-data`: `name`, `relation`, optional `photo`). With face recognition running, a photo without exactly one usable face is rejected (422) and nothing is saved. Without it, the photo is saved and the member is not enrolled (`enroll_error` says why) |
+| PUT | `/api/members/{id}/photo` | admin | Replace the profile photo (field `photo`, JPEG/PNG/WebP, max 5 MB). Enrolled photo is swapped atomically; a rejected photo keeps the old one |
+| DELETE | `/api/members/{id}/photo` | admin | Remove the profile photo and its face embedding (default avatar is shown) |
+| POST | `/api/members/{id}/enroll` | admin | Enrol the stored photo again (e.g. after face recognition became available). 503 if still unavailable |
+| GET | `/api/members/{id}/photo` | reader | The stored photo. Photos live in `data/photos` with random names and are not served statically |
 | GET | `/api/members/{id}` | admin | Member with enrolled faces |
 | PATCH | `/api/members/{id}` | admin | Change `name`, `relation`, `active`, `schedule` |
 | DELETE | `/api/members/{id}` | admin | Delete a member and their face embeddings |
 | POST | `/api/members/{id}/faces` | admin | Enrol 1–10 photos (`multipart/form-data`, field `files`). Each photo must contain exactly one usable face. 503 if vision is unavailable |
 | DELETE | `/api/members/{id}/faces/{face_id}` | admin | Remove one enrolled face |
-| GET | `/api/access/decisions` | reader | `?limit&outcome=ALLOW\|DENY\|HOLD&pending_holds=true` |
-| POST | `/api/access/holds/{id}/resolve` | admin | `{"action": "ALLOW"\|"DENY", "note"?}`. AccessEngine records a MANUAL decision; ALLOW unlocks the virtual door |
+| GET | `/api/access/decisions` | reader | `?limit&outcome=ALLOW\|DENY\|HOLD&pending_holds=true&before_id&since` |
+| GET | `/api/access/stats` | reader | `?range=today\|week\|month` (laptop's local calendar). `{total, authorized, denied, suspicious, hold}`. One attempt = a decision that does not resolve an earlier HOLD; a resolved HOLD counts once under its final outcome. Suspicious = unknown person denied |
+| POST | `/api/access/holds/{id}/resolve` | admin | `{"action": "ALLOW"\|"DENY", "note"?}`. AccessEngine records a MANUAL decision; ALLOW unlocks the virtual door. ALLOW is refused (409) while Manual Override is off |
+| POST | `/api/access/manual-unlock` | admin | Manual override: `{"note": "reason (3-200 chars)"}`. AccessEngine records a MANUAL ALLOW, then unlocks; the homeowner is notified. 409 while Manual Override is off. This is the only route that can lead to an unlock without camera evidence |
+| GET | `/api/access/settings` | reader | `{face_access_enabled, manual_override_enabled, auto_relock_enabled, relock_seconds}` |
+| PATCH | `/api/access/settings` | admin | Change any of the above (`relock_seconds` 3–300). Saved in SQLite, logged as `settings` events. Face access off: a recognised member gets HOLD instead of ALLOW. Auto relock off: the door stays unlocked until `POST /api/door/lock` |
 | GET | `/api/events` | reader | `?limit&since&type&before_id` |
 | GET | `/api/events/{id}/snapshot` | reader | JPEG snapshot of an `unknown_person` event (404 if none) |
-| GET | `/api/door` | reader | Virtual door state |
-| POST | `/api/door/lock` | admin | Lock the virtual door now. There is **no unlock endpoint** |
+| GET | `/api/door` | reader | Virtual door state, including `auto_relock` and `relock_seconds` |
+| POST | `/api/door/lock` | admin | Lock the virtual door now. There is no direct door-unlock endpoint; see manual override above |
 | POST | `/api/notifications/test` | admin | Send a test WhatsApp/SMS message |
 
 ## WebSocket `/ws/camera`

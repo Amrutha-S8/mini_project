@@ -80,6 +80,7 @@ export type EventType =
   | "notification_failed"
   | "notification_not_configured"
   | "enrollment"
+  | "settings"
   | "system";
 
 export interface EventDto {
@@ -112,4 +113,59 @@ export interface SystemStatusDto {
   door: DoorDto;
   notifications: { whatsapp: boolean; sms: boolean };
   admin_enabled: boolean;
+}
+
+/* ---------- Page 3: Access Management ---------- */
+
+export interface MemberDto {
+  id: number;
+  name: string;
+  relation: string;
+  active: boolean;
+  schedule: { days?: number[]; start?: string; end?: string } | null;
+  created_at: number;
+  updated_at: number;
+  photo_updated_at: number | null;
+  has_photo: boolean;
+  /** true when at least one face embedding is stored (the member can be recognised) */
+  enrolled: boolean;
+  face_count: number;
+  /** why the current photo is not enrolled, e.g. "face recognition unavailable: ..." */
+  enroll_error: string | null;
+}
+
+export interface EnrollmentResult {
+  enrolled: boolean;
+  reason: string | null;
+  det_score?: number;
+}
+
+export interface MemberPhotoResult {
+  member: MemberDto;
+  enrollment: EnrollmentResult;
+}
+
+export interface AccessDecisionRow extends DecisionDto {
+  hold_state: "pending" | "resolved" | "expired" | null;
+}
+
+export type StatsRange = "today" | "week" | "month";
+
+export interface AccessStatsDto {
+  range: StatsRange;
+  since: number;
+  until: number;
+  total: number;
+  authorized: number;
+  denied: number;
+  suspicious: number;
+  hold: number;
+}
+
+export interface AccessSettingsDto {
+  face_access_enabled: boolean;
+  manual_override_enabled: boolean;
+  auto_relock_enabled: boolean;
+  relock_seconds: number;
+  relock_seconds_range: [number, number];
 }

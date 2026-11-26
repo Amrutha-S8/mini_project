@@ -77,9 +77,16 @@ class Settings:
     twilio_sms_from: str | None = None
     homeowner_phone: str | None = None
 
+    max_photo_bytes: int = 5_000_000  # member profile / enrolment photos
+
     @property
     def snapshots_dir(self) -> Path:
         return self.data_dir / "snapshots"
+
+    @property
+    def photos_dir(self) -> Path:
+        """Member profile photos. Not served statically; only through GET /api/members/{id}/photo."""
+        return self.data_dir / "photos"
 
 
 def load_settings() -> Settings:

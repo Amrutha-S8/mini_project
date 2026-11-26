@@ -14,6 +14,7 @@ from .db import Database
 log = logging.getLogger("shs.events")
 
 EVENT_TYPES = {
+    "settings",  # homeowner changed an Access Control setting (audit trail)
     "camera_connected",
     "camera_disconnected",
     "camera_error",

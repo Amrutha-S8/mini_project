@@ -3,6 +3,7 @@ import { Header } from "./components/Header";
 import { AccessOverviewCard, QuickActionsCard, RecentActivityCard, SecurityStatusCard, TotalEventsCard } from "./components/Cards";
 import { PlaceholderPage } from "./components/PlaceholderPage";
 import { LiveMonitoring } from "./pages/LiveMonitoring";
+import { AccessManagement } from "./pages/AccessManagement";
 import { HologramStage } from "./scene/HologramStage";
 import { dashboardPreview } from "./data/preview";
 import { routes, useRoute, useTheme } from "./lib/hooks";
@@ -29,6 +30,11 @@ export function App() {
             <div class="live-grid">
               <Header title={title} theme={theme} onThemeChange={setTheme} notifications={data.notifications} showPreviewChip={false} />
               <LiveMonitoring />
+            </div>
+          ) : route === "access-management" ? (
+            <div class="access-grid">
+              <Header title={title} theme={theme} onThemeChange={setTheme} notifications={data.notifications} showPreviewChip={false} titleIcon="users" />
+              <AccessManagement />
             </div>
           ) : (
           <div class="main-grid">

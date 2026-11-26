@@ -75,13 +75,36 @@ def test_only_access_engine_issues_decisions():
     assert users == ["access/decision.py", "access/engine.py"]
 
 
-def test_faces_are_enrolled_only_by_the_explicit_upload_endpoint():
+def test_faces_are_enrolled_only_by_explicit_admin_upload_endpoints():
+    """Faces are stored only from homeowner-uploaded photos, through admin-token routes. Camera frames never are."""
     callers = sorted(p.relative_to(APP).as_posix() for p, s in _sources().items() if "add_face(" in s and "def add_face" not in s)
     assert callers == ["main.py"]
     main = (APP / "main.py").read_text()
-    route = main[main.index('@app.post("/api/members/{member_id}/faces"'):]
-    route = route[: route.index("@app.", 10)]
-    assert "require_admin" in route and "UploadFile" in route
+    tree = ast.parse(main)
+
+    def calls(fn: ast.AST, names: set[str]) -> bool:
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Call):
+                f = n.func
+                if (isinstance(f, ast.Attribute) and f.attr in names) or (isinstance(f, ast.Name) and f.id in names):
+                    return True
+        return False
+
+    funcs = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    # helpers that store faces, and everything that calls them
+    storing = {"add_face"}
+    changed = True
+    while changed:
+        changed = False
+        for fn in funcs:
+            if fn.name not in storing and calls(fn, storing):
+                storing.add(fn.name)
+                changed = True
+    routes = [fn for fn in funcs if fn.name in storing and fn.decorator_list]
+    assert {fn.name for fn in routes} == {"enroll_faces", "register_member", "set_member_photo", "retry_enrollment"}
+    for fn in routes:
+        src = ast.get_source_segment(main, fn.decorator_list[0])
+        assert "require_admin" in src, fn.name
     assert "add_face" not in (APP / "camera.py").read_text()
 
 

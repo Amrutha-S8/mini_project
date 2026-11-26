@@ -1,4 +1,15 @@
-import type { DoorDto, EventDto, SystemStatusDto } from "./types";
+import type {
+  AccessDecisionRow,
+  AccessSettingsDto,
+  AccessStatsDto,
+  DoorDto,
+  EventDto,
+  MemberDto,
+  MemberPhotoResult,
+  StatsRange,
+  SystemStatusDto,
+} from "./types";
+import { getAdminToken, requestAdminToken, setAdminToken } from "./admin";
 
 /**
  * Backend base URL.
@@ -51,8 +62,84 @@ async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
   return (await res.json()) as T;
 }
 
+async function errorDetail(res: Response): Promise<string> {
+  try {
+    const body = await res.json();
+    const d = body.detail;
+    if (Array.isArray(d)) return d.map((x: { msg?: string }) => x.msg ?? String(x)).join("; ");
+    return String(d ?? res.statusText);
+  } catch {
+    return res.statusText;
+  }
+}
+
+/**
+ * Change request with the admin token. Asks for the token when it is missing or rejected (401), then retries.
+ * Throws ApiError(401, "cancelled") if the user cancels the prompt.
+ */
+async function admin<T>(method: string, path: string, body?: unknown): Promise<T> {
+  let token = getAdminToken() ?? (await requestAdminToken("missing"));
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (!token) throw new ApiError(401, "Admin token required. The change was not made.");
+    const headers: Record<string, string> = { Accept: "application/json", Authorization: `Bearer ${token}` };
+    let payload: BodyInit | undefined;
+    if (body instanceof FormData) payload = body;
+    else if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      payload = JSON.stringify(body);
+    }
+    let res: Response;
+    try {
+      res = await fetch(apiBase() + path, { method, headers, body: payload });
+    } catch {
+      throw new ApiError(0, "Backend unreachable. Is it running at " + apiBase() + "?");
+    }
+    if (res.status === 401) {
+      setAdminToken(null);
+      token = await requestAdminToken("rejected");
+      continue;
+    }
+    if (!res.ok) throw new ApiError(res.status, await errorDetail(res));
+    return (res.status === 204 ? undefined : await res.json()) as T;
+  }
+  throw new ApiError(401, "Admin token rejected. The change was not made.");
+}
+
 export const api = {
   status: (signal?: AbortSignal) => get<SystemStatusDto>("/api/system/status", signal),
+  /* ---- Page 3: members ---- */
+  members: (signal?: AbortSignal) => get<{ items: MemberDto[] }>("/api/members", signal).then((r) => r.items),
+  registerMember: (name: string, relation: string, photo: Blob | null) => {
+    const fd = new FormData();
+    fd.append("name", name);
+    fd.append("relation", relation);
+    if (photo) fd.append("photo", photo, "photo.jpg");
+    return admin<MemberPhotoResult>("POST", "/api/members/register", fd);
+  },
+  updateMember: (id: number, fields: { name?: string; relation?: string }) => admin<MemberDto>("PATCH", `/api/members/${id}`, fields),
+  setMemberPhoto: (id: number, photo: Blob) => {
+    const fd = new FormData();
+    fd.append("photo", photo, "photo.jpg");
+    return admin<MemberPhotoResult>("PUT", `/api/members/${id}/photo`, fd);
+  },
+  removeMemberPhoto: (id: number) => admin<MemberDto>("DELETE", `/api/members/${id}/photo`),
+  retryEnrollment: (id: number) => admin<MemberPhotoResult>("POST", `/api/members/${id}/enroll`),
+  deleteMember: (id: number) => admin<void>("DELETE", `/api/members/${id}`),
+  /** `v` busts the browser cache when the photo changes. */
+  memberPhotoUrl: (id: number, v: number | null) => `${apiBase()}/api/members/${id}/photo?v=${v ?? 0}`,
+  /* ---- Page 3: access ---- */
+  decisions: (params: { limit?: number; beforeId?: number; outcome?: string } = {}, signal?: AbortSignal) => {
+    const q = new URLSearchParams({ limit: String(params.limit ?? 20) });
+    if (params.beforeId) q.set("before_id", String(params.beforeId));
+    if (params.outcome) q.set("outcome", params.outcome);
+    return get<{ items: AccessDecisionRow[] }>(`/api/access/decisions?${q}`, signal).then((r) => r.items);
+  },
+  stats: (range: StatsRange, signal?: AbortSignal) => get<AccessStatsDto>(`/api/access/stats?range=${range}`, signal),
+  accessSettings: (signal?: AbortSignal) => get<AccessSettingsDto>("/api/access/settings", signal),
+  updateAccessSettings: (changes: Partial<Omit<AccessSettingsDto, "relock_seconds_range">>) => admin<AccessSettingsDto>("PATCH", "/api/access/settings", changes),
+  /** Manual override: the backend's AccessEngine records the decision and decides; this only asks. */
+  manualOverride: (note: string) => admin<{ door: DoorDto }>("POST", "/api/access/manual-unlock", { note }),
+  resolveHold: (id: number, action: "ALLOW" | "DENY") => admin<unknown>("POST", `/api/access/holds/${id}/resolve`, { action }),
   door: (signal?: AbortSignal) => get<DoorDto>("/api/door", signal),
   events: (params: { limit?: number; types?: string[] } = {}, signal?: AbortSignal) => {
     const q = new URLSearchParams({ limit: String(params.limit ?? 30) });

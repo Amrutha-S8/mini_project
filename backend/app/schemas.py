@@ -35,5 +35,16 @@ class LockRequest(BaseModel):
     reason: Optional[str] = Field(None, max_length=200)
 
 
+class AccessSettingsUpdate(BaseModel):
+    face_access_enabled: Optional[bool] = None
+    manual_override_enabled: Optional[bool] = None
+    auto_relock_enabled: Optional[bool] = None
+    relock_seconds: Optional[float] = Field(None, ge=3, le=300)
+
+
+class ManualUnlock(BaseModel):
+    note: str = Field(..., min_length=3, max_length=200, description="Why the homeowner is unlocking (stored in the audit log)")
+
+
 class TestNotification(BaseModel):
     message: Optional[str] = Field(None, max_length=300)

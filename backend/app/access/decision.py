@@ -20,7 +20,7 @@ class Outcome(str, Enum):
 
 class Kind(str, Enum):
     AUTO = "AUTO"  # from camera evidence
-    MANUAL = "MANUAL"  # homeowner resolved a HOLD
+    MANUAL = "MANUAL"  # homeowner resolved a HOLD, or used manual override (admin token)
     TIMEOUT = "TIMEOUT"  # HOLD expired
 
 

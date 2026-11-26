@@ -23,6 +23,7 @@ from ..config import AccessPolicy
 from ..db import Database
 from .decision import Decision, Kind, Outcome, _issue
 from .door import VirtualDoor
+from .settings import AccessSettings
 
 
 class FaceStatus(str, Enum):
@@ -136,8 +137,23 @@ def within_schedule(schedule: dict | None, when: datetime) -> bool:
     return s <= minutes < e if s <= e else (minutes >= s or minutes < e)
 
 
-def evaluate(assessment: Assessment, member: dict | None, when: datetime) -> Proposal | None:
-    """Map a recognition assessment to an access outcome. Returns None while still analyzing."""
+def evaluate(assessment: Assessment, member: dict | None, when: datetime, face_access_enabled: bool = True) -> Proposal | None:
+    """Map a recognition assessment to an access outcome. Returns None while still analyzing.
+
+    With face_access_enabled=False a recognised, permitted member gets HOLD (homeowner decides) instead of ALLOW.
+    """
+    proposal = _evaluate(assessment, member, when)
+    if proposal is not None and proposal.outcome is Outcome.ALLOW and not face_access_enabled:
+        return Proposal(
+            Outcome.HOLD,
+            f"{member['name'] if member else 'member'} recognized, but face recognition access is turned off; homeowner approval needed",
+            proposal.member_id,
+            proposal.similarity,
+        )
+    return proposal
+
+
+def _evaluate(assessment: Assessment, member: dict | None, when: datetime) -> Proposal | None:
     st = assessment.status
     if st is FaceStatus.ANALYZING:
         return None
@@ -162,6 +178,10 @@ class HoldError(Exception):
     pass
 
 
+class OverrideError(Exception):
+    pass
+
+
 class AccessEngine:
     def __init__(
         self,
@@ -171,6 +191,7 @@ class AccessEngine:
         events=None,
         clock: Callable[[], float] = time.time,
         local_time: Callable[[float], datetime] = datetime.fromtimestamp,
+        settings: Callable[[], AccessSettings] = AccessSettings,
     ):
         self.db = db
         self.door = door
@@ -178,6 +199,7 @@ class AccessEngine:
         self.events = events
         self.clock = clock
         self.local_time = local_time
+        self.settings = settings  # current homeowner switches (AccessSettingsStore.get)
         self._lock = threading.RLock()
         self._last: dict[tuple[str, int], tuple[Outcome, float]] = {}
 
@@ -187,7 +209,7 @@ class AccessEngine:
         now = self.clock()
         assessment = assess(history, now, self.policy)
         member = self.db.get_member(assessment.member_id) if assessment.member_id is not None else None
-        proposal = evaluate(assessment, member, self.local_time(now))
+        proposal = evaluate(assessment, member, self.local_time(now), self.settings().face_access_enabled)
         if proposal is None:
             return assessment, None
         key = (camera_id, track_id)
@@ -212,6 +234,8 @@ class AccessEngine:
     def resolve_hold(self, hold_id: int, action: Outcome, actor: str, note: str | None = None) -> Decision:
         if action not in (Outcome.ALLOW, Outcome.DENY):
             raise HoldError("a HOLD can only be resolved to ALLOW or DENY")
+        if action is Outcome.ALLOW and not self.settings().manual_override_enabled:
+            raise HoldError("manual override is turned off in Access Control Settings; a HOLD can only be denied")
         with self._lock:
             hold = self.db.one("SELECT * FROM access_decisions WHERE id = ?", (hold_id,))
             if hold is None or hold["outcome"] != "HOLD":
@@ -225,6 +249,18 @@ class AccessEngine:
             reason = f"homeowner resolved HOLD #{hold_id} as {action.value}" + (f": {note}" if note else "")
             proposal = Proposal(action, reason, hold["member_id"], hold["similarity"])
             return self._record(proposal, Kind.MANUAL, hold["camera_id"], hold["track_id"], hold_id, actor, member, close_hold="resolved")
+
+    # --- manual override (homeowner, admin token checked by the API layer)
+    def manual_unlock(self, actor: str, note: str) -> Decision:
+        """Record a MANUAL ALLOW for the homeowner and unlock through the normal path. Refused when the switch is off."""
+        note = (note or "").strip()
+        if not self.settings().manual_override_enabled:
+            raise OverrideError("manual override is turned off in Access Control Settings")
+        if len(note) < 3:
+            raise OverrideError("a reason is required for a manual unlock")
+        proposal = Proposal(Outcome.ALLOW, f"manual override by {actor}: {note}", None, None)
+        with self._lock:
+            return self._record(proposal, Kind.MANUAL, None, None, None, actor, None)
 
     def expire_holds(self) -> list[Decision]:
         cutoff = self.clock() - self.policy.hold_timeout_s

@@ -11,8 +11,9 @@ smart-home-security/
 | Page | Status |
 |---|---|
 | 1. Dashboard | Done (approved design, preview data, labelled `PREVIEW`) |
-| 2. Live Monitoring | Done, waiting for approval. Connected to the backend |
-| 3–7. Access Management, Security Events, AI Assistant, Analytics, Settings | Not started |
+| 2. Live Monitoring | Done. Connected to the backend |
+| 3. Access Management | Done, waiting for approval. Members, photo enrolment, access activity, settings, statistics |
+| 4–7. Security Events, AI Assistant, Analytics, Settings | Not started |
 
 ## How access decisions work
 
@@ -70,7 +71,13 @@ Use `127.0.0.1` or `localhost`: browsers only allow webcam access on secure orig
 
 ## Enrol a family member
 
-Use 3–10 clear, well-lit, front-facing photos with one face each.
+Open **http://127.0.0.1:8000/#/access-management**, click **Add Member**, enter the name and relationship,
+then **Upload Photo** or **Capture Photo** (webcam), and **Register Member**. The first change asks for the
+admin token (`SHS_ADMIN_TOKEN` from `backend\.env`). The card shows **Enrolled** only after the backend found
+exactly one usable face in the photo and stored its ArcFace embedding. The illustrated default avatars are
+placeholders and are never used for recognition.
+
+More photos per member can be added through the API. Use 3–10 clear, well-lit, front-facing photos with one face each.
 
 ```bash
 TOKEN=<your SHS_ADMIN_TOKEN>

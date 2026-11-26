@@ -60,6 +60,8 @@ class Clock:
 
 class FakeAnalyzer:
     def analyze(self, data: bytes) -> FrameAnalysis:
+        if data[:3] == JPEG_MAGIC:  # photo uploads must look like real JPEGs to pass validation
+            data = data[3:]
         try:
             spec = json.loads(data.decode())
         except Exception:
@@ -72,6 +74,14 @@ class FakeAnalyzer:
         fa = FrameAnalysis(640, 360, faces, None)
         fa.crop_jpeg = lambda box, pad=0.25: b"\xff\xd8fake-jpeg-crop\xff\xd9"  # type: ignore[method-assign]
         return fa
+
+
+JPEG_MAGIC = b"\xff\xd8\xff"
+
+
+def photo(*who: str, ok: bool = True) -> bytes:
+    """A 'photo' for the FakeAnalyzer: JPEG signature + the JSON face description."""
+    return JPEG_MAGIC + frame(*who, ok=ok)
 
 
 def frame(*who: str, ok: bool = True, boxes=None) -> bytes:

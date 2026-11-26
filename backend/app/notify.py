@@ -84,6 +84,11 @@ class Notifier:
             key = f"hold:{event.get('decision_id')}"
             who = (event.get("data") or {}).get("member_name") or "a person"
             text = f"Smart Home Security: access ON HOLD for {who} ({_fmt(event['created_at'])}). Review it in the app."
+        elif (etype == "access_decision" and (event.get("data") or {}).get("outcome") == "ALLOW"
+              and (event.get("data") or {}).get("kind") == "MANUAL" and not (event.get("data") or {}).get("parent_id")):
+            # a manual-override unlock is security-relevant even when the homeowner did it
+            key = f"override:{event.get('decision_id')}"
+            text = f"Smart Home Security: door unlocked by MANUAL OVERRIDE ({_fmt(event['created_at'])})."
         else:
             return
         now = self.clock()

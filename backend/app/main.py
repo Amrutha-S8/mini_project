@@ -14,21 +14,26 @@ import time
 from contextlib import asynccontextmanager
 from typing import Callable, List, Optional
 
-from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
+from datetime import datetime, timedelta
+
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from . import photos
 from .access.decision import Outcome
 from .access.door import VirtualDoor
-from .access.engine import AccessEngine, HoldError
+from .access.engine import AccessEngine, HoldError, OverrideError
+from .access.settings import AccessSettings, AccessSettingsStore, SettingsError
 from .camera import CameraService
 from .config import Settings, load_settings
-from .db import Database
+from .db import Database, member_photo_file
 from .events import EventLog
 from .notify import Notifier, Transport, twilio_transport
-from .schemas import HoldResolve, LockRequest, MemberCreate, MemberUpdate, Schedule, TestNotification
+from .schemas import (AccessSettingsUpdate, HoldResolve, LockRequest, ManualUnlock, MemberCreate, MemberUpdate, Schedule,
+                      TestNotification)
 from .vision.matcher import Gallery
 
 log = logging.getLogger("shs")
@@ -81,8 +86,11 @@ def create_app(
     settings = settings or load_settings()
     db = Database(settings.db_path)
     events = EventLog(db, clock=clock)
-    door = VirtualDoor(db, settings.unlock_seconds, events=events, clock=clock)
-    engine = AccessEngine(db, door, settings.policy, events=events, clock=clock)
+    # .env values are the defaults; the homeowner's saved choices (Access Control Settings) override them.
+    access_settings = AccessSettingsStore(db, AccessSettings(relock_seconds=settings.unlock_seconds))
+    cur = access_settings.get()
+    door = VirtualDoor(db, cur.relock_seconds, events=events, clock=clock, auto_relock=cur.auto_relock_enabled)
+    engine = AccessEngine(db, door, settings.policy, events=events, clock=clock, settings=access_settings.get)
     gallery = Gallery()
     gallery.load(db.all_embeddings())
     vision = VisionState()
@@ -149,7 +157,7 @@ def create_app(
     app.state.engine, app.state.gallery, app.state.vision, app.state.notifier, app.state.camera = engine, gallery, vision, notifier, camera
     app.state.load_vision = load_vision
     app.add_middleware(
-        CORSMiddleware, allow_origins=list(settings.allowed_origins), allow_methods=["GET", "POST", "PATCH", "DELETE"],
+        CORSMiddleware, allow_origins=list(settings.allowed_origins), allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
         allow_headers=["Authorization", "Content-Type"],
     )
 
@@ -213,9 +221,146 @@ def create_app(
         }
 
     # ------------------------------------------------------------ members & enrolment
-    @app.get("/api/members", dependencies=[Depends(require_admin)])
+    async def _one_face(analyzer, data: bytes):
+        """(face, None) when the image holds exactly one usable face, else (None, reason). Real model output only."""
+        try:
+            analysis = await run_in_threadpool(analyzer.analyze, data)
+        except ValueError as e:
+            return None, str(e)
+        if len(analysis.faces) != 1:
+            return None, f"expected exactly one face, found {len(analysis.faces)}"
+        face = analysis.faces[0]
+        if not face.quality_ok or face.embedding is None:
+            return None, face.quality_reason or "face not clear enough"
+        return face, None
+
+    async def _check_photo(data: bytes):
+        """Validate a profile photo and, when face recognition is running, find its face *before* anything is saved.
+
+        Returns (kind, face, unavailable_reason). Raises 422 if the photo is invalid or has no usable face.
+        """
+        try:
+            kind = photos.validate(data, settings.max_photo_bytes)
+        except photos.PhotoError as e:
+            raise HTTPException(422, str(e))
+        analyzer, reason = vision()
+        if analyzer is None:
+            return kind, None, reason
+        face, err = await _one_face(analyzer, data)
+        if face is None:
+            raise HTTPException(422, f"photo not enrolled: {err}. Use a clear, front-facing photo with only one face.")
+        return kind, face, None
+
+    def _apply_photo(member: dict, data: bytes, kind: str, face, unavailable_reason: Optional[str]) -> dict:
+        """Save the checked photo and, if its face was found, enrol it (replacing the previous profile-photo face)."""
+        try:
+            cleaned, ext = photos.clean(data, kind)
+        except photos.PhotoError as e:
+            raise HTTPException(422, str(e))
+        old = member_photo_file(db, member["id"])
+        name = photos.store(settings.photos_dir, member["id"], cleaned, ext)
+        try:
+            if face is not None:
+                db.add_face(member["id"], face.embedding, face.det_score, "profile", replace_source=True)
+                db.set_photo(member["id"], name, None)
+            else:
+                # The old profile-photo face belonged to the photo being replaced; it must not stay enrolled.
+                db.delete_faces_from(member["id"], "profile")
+                db.set_photo(member["id"], name, f"face recognition unavailable: {unavailable_reason}")
+        except Exception:
+            photos.remove(settings.photos_dir, name)
+            raise
+        if old and old != name:
+            photos.remove(settings.photos_dir, old)
+        gallery.load(db.all_embeddings())
+        if face is not None:
+            events.emit("enrollment", "info", f"Profile photo enrolled for {member['name']}", member_id=member["id"],
+                        data={"det_score": round(face.det_score, 3)})
+            enrollment = {"enrolled": True, "reason": None, "det_score": round(face.det_score, 3)}
+        else:
+            events.emit("enrollment", "warning", f"Photo saved for {member['name']} but not enrolled: face recognition unavailable",
+                        member_id=member["id"], data={"reason": unavailable_reason})
+            enrollment = {"enrolled": False, "reason": f"face recognition unavailable: {unavailable_reason}"}
+        return {"member": db.get_member(member["id"]), "enrollment": enrollment}
+
+    def _clean_text(value: str, field: str, max_len: int, required: bool) -> str:
+        v = " ".join((value or "").split())
+        if required and not v:
+            raise HTTPException(422, f"{field} is required")
+        if len(v) > max_len:
+            raise HTTPException(422, f"{field} must be at most {max_len} characters")
+        return v
+
+    @app.get("/api/members", dependencies=[Depends(require_reader)])
     def list_members():
         return {"items": db.list_members()}
+
+    @app.post("/api/members/register", status_code=201, dependencies=[Depends(require_admin)])
+    async def register_member(name: str = Form(...), relation: str = Form("family"), photo: Optional[UploadFile] = File(None)):
+        """Add Member form: details plus an optional photo, checked before the member is created.
+
+        With face recognition running, a photo without exactly one usable face is rejected (422) and nothing is
+        saved. Without a photo the member is created un-enrolled and the frontend shows the default avatar.
+        """
+        name = _clean_text(name, "Full name", 80, True)
+        relation = _clean_text(relation, "Relationship", 40, False) or "family"
+        data = await photo.read(settings.max_photo_bytes + 1) if photo is not None else b""
+        checked = await _check_photo(data) if data else None
+        m = db.create_member(name, relation, None)
+        events.emit("enrollment", "info", f"Member registered: {m['name']}", member_id=m["id"])
+        if checked is None:
+            return {"member": m, "enrollment": {"enrolled": False, "reason": "no photo provided"}}
+        return _apply_photo(m, data, *checked)
+
+    @app.put("/api/members/{member_id}/photo", dependencies=[Depends(require_admin)])
+    async def set_member_photo(member_id: int, photo: UploadFile = File(...)):
+        member = db.get_member(member_id)
+        if not member:
+            raise HTTPException(404, "member not found")
+        data = await photo.read(settings.max_photo_bytes + 1)
+        return _apply_photo(member, data, *(await _check_photo(data)))
+
+    @app.delete("/api/members/{member_id}/photo", dependencies=[Depends(require_admin)])
+    def delete_member_photo(member_id: int):
+        member = db.get_member(member_id)
+        if not member:
+            raise HTTPException(404, "member not found")
+        old = member_photo_file(db, member_id)
+        db.delete_faces_from(member_id, "profile")
+        db.set_photo(member_id, None, None)
+        photos.remove(settings.photos_dir, old)
+        gallery.load(db.all_embeddings())
+        events.emit("enrollment", "warning", f"Profile photo and its face data removed for {member['name']}", member_id=member_id)
+        return db.get_member(member_id)
+
+    @app.post("/api/members/{member_id}/enroll", dependencies=[Depends(require_admin)])
+    async def retry_enrollment(member_id: int):
+        """Enrol the stored profile photo again (for example after face recognition was unavailable)."""
+        member = db.get_member(member_id)
+        if not member:
+            raise HTTPException(404, "member not found")
+        path = photos.resolve(settings.photos_dir, member_photo_file(db, member_id))
+        if path is None:
+            raise HTTPException(409, "this member has no photo; add one first")
+        analyzer, reason = vision()
+        if analyzer is None:
+            raise HTTPException(503, f"face recognition unavailable: {reason}")
+        face, err = await _one_face(analyzer, path.read_bytes())
+        if face is None:
+            db.set_enroll_error(member_id, f"photo not enrolled: {err}")
+            raise HTTPException(422, f"photo not enrolled: {err}. Use a clear, front-facing photo with only one face.")
+        db.add_face(member_id, face.embedding, face.det_score, "profile", replace_source=True)
+        db.set_enroll_error(member_id, None)
+        gallery.load(db.all_embeddings())
+        events.emit("enrollment", "info", f"Profile photo enrolled for {member['name']}", member_id=member_id)
+        return {"member": db.get_member(member_id), "enrollment": {"enrolled": True, "reason": None, "det_score": round(face.det_score, 3)}}
+
+    @app.get("/api/members/{member_id}/photo", dependencies=[Depends(require_reader)])
+    def member_photo(member_id: int):
+        path = photos.resolve(settings.photos_dir, member_photo_file(db, member_id))
+        if path is None:
+            raise HTTPException(404, "no photo for this member")
+        return FileResponse(path, media_type=photos.MEDIA_TYPES.get(path.suffix, "image/jpeg"), headers={"Cache-Control": "private, no-cache"})
 
     @app.post("/api/members", status_code=201, dependencies=[Depends(require_admin)])
     def create_member(body: MemberCreate):
@@ -241,8 +386,10 @@ def create_app(
 
     @app.delete("/api/members/{member_id}", status_code=204, dependencies=[Depends(require_admin)])
     def delete_member(member_id: int):
+        photo = member_photo_file(db, member_id)
         if not db.delete_member(member_id):
             raise HTTPException(404, "member not found")
+        photos.remove(settings.photos_dir, photo)
         gallery.load(db.all_embeddings())
         events.emit("enrollment", "warning", f"Member #{member_id} and their face data deleted", data={"member_id": member_id})
 
@@ -263,17 +410,9 @@ def create_app(
             if len(data) > settings.max_frame_bytes * 5:
                 results.append({"file": f.filename, "enrolled": False, "reason": "file larger than 10 MB"})
                 continue
-            try:
-                analysis = await run_in_threadpool(analyzer.analyze, data)
-            except ValueError as e:
-                results.append({"file": f.filename, "enrolled": False, "reason": str(e)})
-                continue
-            if len(analysis.faces) != 1:
-                results.append({"file": f.filename, "enrolled": False, "reason": f"expected exactly one face, found {len(analysis.faces)}"})
-                continue
-            face = analysis.faces[0]
-            if not face.quality_ok or face.embedding is None:
-                results.append({"file": f.filename, "enrolled": False, "reason": face.quality_reason})
+            face, err = await _one_face(analyzer, data)
+            if face is None:
+                results.append({"file": f.filename, "enrolled": False, "reason": err})
                 continue
             fid = db.add_face(member_id, face.embedding, face.det_score, "upload")
             results.append({"file": f.filename, "enrolled": True, "face_id": fid, "det_score": round(face.det_score, 3)})
@@ -290,16 +429,64 @@ def create_app(
 
     # ------------------------------------------------------------ access decisions
     @app.get("/api/access/decisions", dependencies=[Depends(require_reader)])
-    def list_decisions(limit: int = Query(50, ge=1, le=500), outcome: Optional[str] = None, pending_holds: bool = False):
+    def list_decisions(limit: int = Query(50, ge=1, le=500), outcome: Optional[str] = None, pending_holds: bool = False,
+                       before_id: Optional[int] = None, since: Optional[float] = None):
         sql, params = "SELECT * FROM access_decisions WHERE 1=1", []
         if outcome:
+            if outcome.upper() not in ("ALLOW", "DENY", "HOLD"):
+                raise HTTPException(422, "outcome must be ALLOW, DENY or HOLD")
             sql += " AND outcome = ?"
             params.append(outcome.upper())
         if pending_holds:
             sql += " AND hold_state = 'pending'"
+        if before_id is not None:
+            sql += " AND id < ?"
+            params.append(before_id)
+        if since is not None:
+            sql += " AND created_at >= ?"
+            params.append(since)
         sql += " ORDER BY id DESC LIMIT ?"
         params.append(limit)
         return {"items": db.query(sql, tuple(params))}
+
+    def _range_start(rng: str) -> float:
+        now = datetime.fromtimestamp(clock())
+        day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        if rng == "today":
+            start = day
+        elif rng == "week":
+            start = day - timedelta(days=day.weekday())  # Monday 00:00, laptop's local time
+        else:
+            start = day.replace(day=1)
+        return start.timestamp()
+
+    @app.get("/api/access/stats", dependencies=[Depends(require_reader)])
+    def access_stats(range: str = Query("week", pattern="^(today|week|month)$")):  # noqa: A002 - query name
+        """Counts of access attempts from recorded AccessEngine decisions.
+
+        One attempt = one decision that does not resolve an earlier HOLD. A HOLD later resolved by the
+        homeowner or by the timeout counts once, under its final outcome.
+        authorized: final ALLOW · suspicious: unknown person denied · denied: other DENY · hold: still undecided.
+        """
+        since = _range_start(range)
+        rows = db.query(
+            """SELECT a.outcome, a.member_id,
+                      (SELECT c.outcome FROM access_decisions c WHERE c.parent_id = a.id ORDER BY c.id DESC LIMIT 1) AS final
+               FROM access_decisions a WHERE a.parent_id IS NULL AND a.created_at >= ?""",
+            (since,),
+        )
+        counts = {"authorized": 0, "denied": 0, "suspicious": 0, "hold": 0}
+        for r in rows:
+            final = r["final"] or r["outcome"]
+            if final == "ALLOW":
+                counts["authorized"] += 1
+            elif final == "HOLD":
+                counts["hold"] += 1
+            elif r["outcome"] == "DENY" and r["member_id"] is None:
+                counts["suspicious"] += 1
+            else:
+                counts["denied"] += 1
+        return {"range": range, "since": since, "until": clock(), "total": len(rows), **counts}
 
     @app.post("/api/access/holds/{hold_id}/resolve", dependencies=[Depends(require_admin)])
     def resolve_hold(hold_id: int, body: HoldResolve):
@@ -308,6 +495,35 @@ def create_app(
         except HoldError as e:
             raise HTTPException(409, str(e))
         return decision.to_dict()
+
+    @app.post("/api/access/manual-unlock", dependencies=[Depends(require_admin)])
+    def manual_unlock(body: ManualUnlock):
+        """Manual override: AccessEngine records a MANUAL ALLOW (with the reason) and only then unlocks.
+
+        Needs the admin token and Manual Override switched on. It is logged, and the homeowner is notified.
+        """
+        try:
+            decision = engine.manual_unlock("homeowner", body.note)
+        except OverrideError as e:
+            raise HTTPException(409, str(e))
+        return {"decision": decision.to_dict(), "door": door.snapshot()}
+
+    # ------------------------------------------------------------ access control settings
+    @app.get("/api/access/settings", dependencies=[Depends(require_reader)])
+    def get_access_settings():
+        return {**access_settings.get().to_dict(), "relock_seconds_range": [3, 300]}
+
+    @app.patch("/api/access/settings", dependencies=[Depends(require_admin)])
+    def update_access_settings(body: AccessSettingsUpdate):
+        try:
+            new, diff = access_settings.update(**_dump(body))
+        except SettingsError as e:
+            raise HTTPException(422, str(e))
+        door.configure(new.auto_relock_enabled, new.relock_seconds)
+        for key, (old, value) in diff.items():
+            sev = "warning" if key == "auto_relock_enabled" and value is False else "info"  # door may stay unlocked
+            events.emit("settings", sev, f"Access setting changed by homeowner: {key} {old} -> {value}", data={"key": key, "old": old, "new": value})
+        return {**new.to_dict(), "relock_seconds_range": [3, 300]}
 
     # ------------------------------------------------------------ events
     @app.get("/api/events", dependencies=[Depends(require_reader)])

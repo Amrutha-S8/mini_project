@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from "preact/hooks";
-import { Icon } from "./Icon";
+import { Icon, type IconName } from "./Icon";
 import { formatClock, useClock, useDismiss, type Theme } from "../lib/hooks";
 import { formatAgo, type PreviewNotification } from "../data/preview";
 
@@ -10,14 +10,17 @@ interface HeaderProps {
   notifications: PreviewNotification[];
   /** Pages showing real backend data hide the page-level "Preview data" chip. */
   showPreviewChip?: boolean;
+  /** Optional icon inside the title pill (Access Management). Dashboard and Live Monitoring pass none. */
+  titleIcon?: IconName;
 }
 
-export function Header({ title, theme, onThemeChange, notifications, showPreviewChip = true }: HeaderProps) {
+export function Header({ title, theme, onThemeChange, notifications, showPreviewChip = true, titleIcon }: HeaderProps) {
   const now = useClock();
   return (
     <header class="header-area relative col-span-3 flex items-start justify-between">
       <div class="pt-4">
         <h1 class="title-pill rise-in m-0 inline-flex h-36 items-center rounded-10 px-14 text-24 font-bold tracking-[-0.01em]">
+          {titleIcon && <Icon name={titleIcon} size="1.375rem" strokeWidth={2.3} class="mr-10" />}
           {title}
         </h1>
         {showPreviewChip && (

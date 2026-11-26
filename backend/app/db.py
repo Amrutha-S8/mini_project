@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS members (
@@ -21,6 +21,14 @@ CREATE TABLE IF NOT EXISTS members (
   active INTEGER NOT NULL DEFAULT 1,
   schedule_json TEXT,
   created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  photo TEXT,               -- file name in data/photos, NULL = default illustrated avatar
+  photo_updated_at REAL,
+  enroll_error TEXT         -- why the current photo is not enrolled (NULL when it is, or when there is no photo)
+);
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
   updated_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS face_embeddings (
@@ -102,7 +110,15 @@ class Database:
             if self.path != ":memory:":
                 self._conn.execute("PRAGMA journal_mode = WAL")
             self._conn.executescript(SCHEMA)
+            self._migrate()
             self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    def _migrate(self) -> None:
+        """Add columns introduced after v1 to an existing database (CREATE TABLE IF NOT EXISTS skips them)."""
+        have = {r["name"] for r in self._conn.execute("PRAGMA table_info(members)").fetchall()}
+        for col, decl in (("photo", "TEXT"), ("photo_updated_at", "REAL"), ("enroll_error", "TEXT")):
+            if col not in have:
+                self._conn.execute(f"ALTER TABLE members ADD COLUMN {col} {decl}")
 
     def close(self) -> None:
         with self._lock:
@@ -173,13 +189,46 @@ class Database:
         with self.tx() as c:
             return c.execute("DELETE FROM members WHERE id = ?", (member_id,)).rowcount > 0
 
-    def add_face(self, member_id: int, embedding: list[float], det_score: float | None, source: str) -> int:
+    def add_face(self, member_id: int, embedding: list[float], det_score: float | None, source: str, replace_source: bool = False) -> int:
+        """Store one embedding. With replace_source, earlier embeddings from the same source are removed in the same transaction."""
         with self.tx() as c:
+            if replace_source:
+                c.execute("DELETE FROM face_embeddings WHERE member_id = ? AND source = ?", (member_id, source))
             cur = c.execute(
                 "INSERT INTO face_embeddings (member_id, embedding, dim, det_score, source, created_at) VALUES (?,?,?,?,?,?)",
                 (member_id, pack_embedding(embedding), len(embedding), det_score, source, time.time()),
             )
             return int(cur.lastrowid)
+
+    def delete_faces_from(self, member_id: int, source: str) -> int:
+        with self.tx() as c:
+            return c.execute("DELETE FROM face_embeddings WHERE member_id = ? AND source = ?", (member_id, source)).rowcount
+
+    def set_photo(self, member_id: int, photo: str | None, enroll_error: str | None) -> None:
+        now = time.time()
+        with self.tx() as c:
+            c.execute(
+                "UPDATE members SET photo = ?, photo_updated_at = ?, enroll_error = ?, updated_at = ? WHERE id = ?",
+                (photo, now if photo else None, enroll_error, now, member_id),
+            )
+
+    def set_enroll_error(self, member_id: int, enroll_error: str | None) -> None:
+        with self.tx() as c:
+            c.execute("UPDATE members SET enroll_error = ?, updated_at = ? WHERE id = ?", (enroll_error, time.time(), member_id))
+
+    # ---------- settings (key/value, JSON values) ----------
+    def get_settings(self) -> dict[str, Any]:
+        return {r["key"]: json.loads(r["value"]) for r in self.query("SELECT key, value FROM settings")}
+
+    def put_settings(self, values: dict[str, Any]) -> None:
+        now = time.time()
+        with self.tx() as c:
+            for k, v in values.items():
+                c.execute(
+                    "INSERT INTO settings (key, value, updated_at) VALUES (?,?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    (k, json.dumps(v), now),
+                )
 
     def delete_face(self, member_id: int, face_id: int) -> bool:
         with self.tx() as c:
@@ -198,5 +247,13 @@ class Database:
 def _member(row: dict) -> dict:
     out = dict(row)
     out["active"] = bool(out["active"])
-    out["schedule"] = json.loads(out.pop("schedule_json")) if out.get("schedule_json") else None
+    raw = out.pop("schedule_json", None)
+    out["schedule"] = json.loads(raw) if raw else None
+    out["has_photo"] = bool(out.pop("photo", None))  # the file name itself stays internal
+    out["enrolled"] = out.get("face_count", 0) > 0  # recognisable = at least one stored face embedding
     return out
+
+
+def member_photo_file(db: "Database", member_id: int) -> str | None:
+    row = db.one("SELECT photo FROM members WHERE id = ?", (member_id,))
+    return row["photo"] if row else None

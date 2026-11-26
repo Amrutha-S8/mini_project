@@ -56,9 +56,15 @@ def test_health_and_status_hide_secrets(client):
 
 
 def test_admin_endpoints_need_token(client):
-    assert client.get("/api/members").status_code == 401
-    assert client.get("/api/members", headers={"Authorization": "Bearer wrong"}).status_code == 401
-    assert client.get("/api/members", headers=ADMIN).status_code == 200
+    # Changes always need the token, even from this machine (blocks cross-site form posts from other web pages).
+    assert client.post("/api/members", json={"name": "X"}).status_code == 401
+    assert client.post("/api/members", json={"name": "X"}, headers={"Authorization": "Bearer wrong"}).status_code == 401
+    assert client.post("/api/members", json={"name": "X"}, headers=ADMIN).status_code == 201
+    for method, path in (("post", "/api/members/register"), ("put", "/api/members/1/photo"), ("delete", "/api/members/1/photo"),
+                         ("post", "/api/members/1/enroll"), ("patch", "/api/access/settings"), ("post", "/api/access/manual-unlock")):
+        assert getattr(client, method)(path).status_code == 401, path
+    # Reading the member list is allowed from this machine (like events and decisions) so the page can show it.
+    assert client.get("/api/members").status_code == 200
 
 
 def test_admin_disabled_without_configured_token(make_settings, clock):
@@ -67,10 +73,13 @@ def test_admin_disabled_without_configured_token(make_settings, clock):
         assert c.post("/api/members", json={"name": "X"}).status_code == 503
 
 
-def test_there_is_no_unlock_endpoint(client):
+def test_only_unlock_route_is_the_guarded_manual_override(client):
     paths = {r.path for r in client.app.routes}
-    assert not any("unlock" in p for p in paths)
+    assert [p for p in paths if "unlock" in p] == ["/api/access/manual-unlock"]
     assert client.post("/api/door/unlock", headers=ADMIN).status_code in (404, 405)
+    assert client.post("/api/access/manual-unlock", json={"note": "letting the plumber in"}).status_code == 401  # token required
+    assert client.post("/api/access/manual-unlock", json={"note": ""}, headers=ADMIN).status_code == 422  # reason required
+    assert client.get("/api/door").json()["state"] == "LOCKED"
 
 
 # ------------------------------------------------------------ members & enrolment
