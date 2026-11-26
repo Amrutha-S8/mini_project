@@ -1,4 +1,7 @@
-# Python 3.10 - 3.12 recommended (ONNX Runtime and OpenCV wheels).
+# Python 3.11 or 3.12 recommended (64-bit).
+#   3.10 works but gets an older ONNX Runtime (1.24+ needs Python >= 3.11).
+#   3.13 and 3.14 are untested with pydantic 1.10.21; avoid them for now.
+# Windows: ONNX Runtime needs the Microsoft Visual C++ Redistributable (x64).
 #
 # API layer: these exact versions are the ones the test suite was run with.
 fastapi==0.115.12

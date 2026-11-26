@@ -33,7 +33,9 @@ Unknown faces are **never enrolled automatically**. Members are enrolled only th
 
 ## Requirements
 
-* Python **3.10–3.12** (ONNX Runtime and OpenCV wheels), about 1 GB of free disk space for packages and models.
+* Python **3.11 or 3.12**, 64-bit (3.10 works with an older ONNX Runtime; 3.13 and 3.14 are untested), about 1 GB of
+  free disk space for packages and models. Windows also needs the Microsoft Visual C++ Redistributable (x64).
+  Step-by-step Windows instructions: [`docs/windows-setup.md`](docs/windows-setup.md).
 * [Bun](https://bun.sh) 1.1+ to build the frontend.
 * A webcam and a Chromium-based browser, Firefox or Safari.
 

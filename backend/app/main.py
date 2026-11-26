@@ -32,6 +32,13 @@ from .schemas import HoldResolve, LockRequest, MemberCreate, MemberUpdate, Sched
 from .vision.matcher import Gallery
 
 log = logging.getLogger("shs")
+if not log.handlers:
+    # uvicorn only configures its own loggers; without this, INFO lines from the app never reach the terminal.
+    _h = logging.StreamHandler()
+    _h.setFormatter(logging.Formatter("%(levelname)s:     [%(name)s] %(message)s"))
+    log.addHandler(_h)
+    log.setLevel(logging.INFO)
+    log.propagate = False
 API_VERSION = "1.0"
 _HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
@@ -95,6 +102,10 @@ def create_app(
         if analyzer is None:
             log.warning("face recognition unavailable: %s", reason)
             events.emit("system", "warning", f"Face recognition unavailable: {reason}")
+        else:
+            log.info("face recognition ready (%s), %d enrolled face(s)",
+                     "TEST DOUBLE" if getattr(analyzer, "is_test_double", False) else f"models: {settings.models_dir}",
+                     len(gallery))
 
     def cleanup_snapshots():
         cutoff = time.time() - settings.snapshot_retention_days * 86400
@@ -105,6 +116,13 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        dist_ok = (settings.frontend_dist / "index.html").is_file()
+        log.info("database: %s", settings.db_path)
+        log.info("frontend: %s", f"serving {settings.frontend_dist}" if dist_ok else f"NOT FOUND at {settings.frontend_dist} (API only)")
+        log.info("admin token: %s", "set" if settings.admin_token else "NOT SET (admin endpoints return 503; see .env.example)")
+        ch = notifier.channels()
+        log.info("notifications: %s", ", ".join(k for k, v in ch.items() if v) or "not configured")
+        log.info("loading face recognition models...")
         cleanup_snapshots()
         notifier.start()
         if background:
