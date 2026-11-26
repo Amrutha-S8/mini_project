@@ -27,6 +27,7 @@ const browser = await chromium.launch({
 });
 const context = await browser.newContext({ viewport: { width: 1920, height: 1080 } });
 if (deny) await context.grantPermissions([]); // no grant: the request is rejected
+else if (url.startsWith("file:")) await context.grantPermissions(["camera"]); // file:// has no origin
 else await context.grantPermissions(["camera"], { origin: new URL(url).origin });
 const page = await context.newPage();
 const errors = [];
