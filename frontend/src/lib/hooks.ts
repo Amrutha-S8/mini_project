@@ -14,22 +14,61 @@ export const routes = [
 
 export type RouteId = (typeof routes)[number]["id"];
 
-function readRoute(): RouteId {
-  const id = window.location.hash.replace(/^#\/?/, "");
+export function parseRoute(hash: string): RouteId {
+  const id = hash.replace(/^#\/?/, "").split(/[?/]/)[0];
   return (routes.find((r) => r.id === id)?.id ?? "dashboard") as RouteId;
+}
+
+function readHash(): string {
+  try {
+    return window.location.hash;
+  } catch {
+    return "";
+  }
+}
+
+/*
+ * The current route lives in memory and the URL hash only mirrors it. Navigation must never depend on
+ * assigning `location.hash`: inside sandboxed iframes / embedded previews (about:srcdoc, blob:, some
+ * file viewers) that assignment can reload the whole document, which restarts the app on the Dashboard.
+ * `history.pushState` changes the URL without a reload; if it is not allowed, the in-memory route still works.
+ */
+let current: RouteId = parseRoute(readHash());
+const listeners = new Set<(r: RouteId) => void>();
+
+function setCurrent(next: RouteId) {
+  if (next === current) return;
+  current = next;
+  listeners.forEach((l) => l(next));
 }
 
 export function navigate(id: RouteId) {
   const next = `#/${id}`;
-  if (window.location.hash !== next) window.location.hash = next;
+  if (readHash() !== next) {
+    try {
+      window.history.pushState(null, "", next);
+    } catch {
+      /* URL not writable here (opaque origin); the in-memory route below is enough */
+    }
+  }
+  setCurrent(id);
+}
+
+if (typeof window !== "undefined") {
+  // Back/forward buttons and links typed into the address bar.
+  const sync = () => setCurrent(parseRoute(readHash()));
+  window.addEventListener("hashchange", sync);
+  window.addEventListener("popstate", sync);
 }
 
 export function useRoute(): RouteId {
-  const [route, setRoute] = useState<RouteId>(readRoute);
+  const [route, setRoute] = useState<RouteId>(current);
   useEffect(() => {
-    const onHash = () => setRoute(readRoute());
-    window.addEventListener("hashchange", onHash);
-    return () => window.removeEventListener("hashchange", onHash);
+    listeners.add(setRoute);
+    setRoute(current); // in case it changed between first render and subscription
+    return () => {
+      listeners.delete(setRoute);
+    };
   }, []);
   return route;
 }

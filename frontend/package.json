@@ -9,7 +9,8 @@
     "build": "tsc --noEmit && bun run scripts/build.ts",
     "preview": "bun run scripts/serve.ts",
     "typecheck": "tsc --noEmit",
-    "test": "bun test tests"
+    "test": "bun test tests",
+    "build:standalone": "bun run build && bun run scripts/build-standalone.ts"
   },
   "dependencies": {
     "preact": "file:./vendor/preact",
