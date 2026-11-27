@@ -1010,3 +1010,66 @@ button {
 .am-toast-bad svg {
   color: #ff3d5e;
 }
+
+/* Page 3 offline / empty states */
+/* The unlayered base `button { font: inherit }` beats Tailwind's layered text-* utilities, so
+   Page 3 buttons rendered at the inherited size. Scoped to Page 3 so other pages are untouched. */
+.access-grid button {
+  font: revert-layer;
+}
+/* Placeholder row: exactly four equal cards filling the card width. */
+.am-members.am-members-4 {
+  grid-auto-flow: row;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  overflow-x: hidden;
+}
+.am-member-preview {
+  border-style: dashed;
+  border-color: rgba(8, 123, 255, 0.55);
+}
+.am-member-preview .am-avatar-ring {
+  opacity: 0.9;
+}
+.am-preview-tag {
+  color: var(--chip-text);
+  /* opaque so it reads cleanly over the avatar */
+  background: linear-gradient(var(--chip-bg), var(--chip-bg)), #06122e;
+  border: 0.0625rem solid color-mix(in srgb, var(--chip-text) 45%, transparent);
+}
+.am-badge-preview {
+  color: #a9bfeb;
+  background: rgba(120, 160, 230, 0.1);
+  border: 0.0625rem solid rgba(120, 160, 230, 0.5);
+}
+.am-badge-preview:hover {
+  color: #fff;
+  border-color: rgba(8, 123, 255, 0.9);
+  box-shadow: 0 0 0.5rem rgba(8, 123, 255, 0.5);
+}
+.am-note {
+  color: var(--text-muted);
+}
+.am-chip-warn {
+  color: #ffc53d;
+  background: rgba(255, 197, 61, 0.1);
+  border: 0.0625rem solid rgba(255, 197, 61, 0.55);
+}
+[data-theme="light"] .am-chip-warn {
+  color: #9a6a00;
+}
+.am-dot-hollow {
+  border: 0.125rem solid rgba(120, 160, 230, 0.7);
+  background: var(--card-bg, #020a1e);
+  box-sizing: border-box;
+}
+.am-dot-warn {
+  border-color: #ffc53d;
+  box-shadow: 0 0 0.45rem rgba(255, 197, 61, 0.6);
+}
+.am-skel {
+  background: linear-gradient(90deg, rgba(90, 140, 230, 0.28), rgba(90, 140, 230, 0.12));
+}
+.am-switch:disabled:not(.am-switch-on) {
+  opacity: 0.4;
+  cursor: not-allowed;
+}

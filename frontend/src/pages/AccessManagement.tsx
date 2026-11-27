@@ -74,9 +74,24 @@ function usePageData() {
         if (e.type === "enrollment") loadMembers().catch(() => {});
         if (e.type === "settings") loadSettings().catch(() => {});
       },
-      (connected) => { if (connected) loadAll(); },
+      (connected) => {
+        if (connected) loadAll();
+        else setError((e) => e ?? "Backend offline"); // live link lost: stop presenting the shown data as current
+      },
     );
-    const poll = window.setInterval(() => loadStatus().catch(() => {}), 15000);
+    // Also check every 10 s, so the page notices the backend going away or coming back.
+    const poll = window.setInterval(() => {
+      api.status().then(
+        (s) => {
+          setStatus(s);
+          setError((e) => {
+            if (e) loadAll();
+            return e;
+          });
+        },
+        (e) => setError(errText(e)),
+      );
+    }, 10000);
     return () => {
       unsub();
       window.clearTimeout(timer);
@@ -176,22 +191,52 @@ function FamilyCard({ members, error, onAdd, onEdit, onRemove, onRetry }: {
           <Icon name="plus" size="0.875rem" strokeWidth={2.6} /> Add Member
         </button>
       </div>
-      <div class="am-members mt-14 min-h-0 flex-1" role="list">
-        {members === null ? (
-          <div class="col-span-4 self-center text-12 text-(color:--text-muted)">{error ? `${error}: members unavailable.` : "Loading members…"}</div>
-        ) : members.length === 0 ? (
-          <div role="listitem">
-            <button type="button" class="am-member am-member-empty flex cursor-pointer flex-col items-center justify-center gap-8 rounded-10 text-12" onClick={onAdd}>
-              <Icon name="userPlus" size="1.75rem" class="glow-icon text-[#9fd0ff]" />
-              <span class="font-semibold">No family members yet</span>
-              <span class="px-8 text-center text-10 text-(color:--text-muted)">Add a member with a clear photo to enroll their face.</span>
-            </button>
+      {/* No registered members to show (offline, loading, or none yet): four labelled placeholders. */}
+      {members === null || members.length === 0 ? (
+        <>
+          <div class="am-members am-members-4 mt-14 flex-none" role="list" aria-label="Preview placeholders, not registered members">
+            {[1, 2, 3, 4].map((n) => <PreviewMemberCard key={n} n={n} onAdd={onAdd} />)}
           </div>
-        ) : (
-          members.map((m, i) => <MemberCard key={m.id} member={m} index={i} onEdit={onEdit} onRemove={onRemove} onRetry={onRetry} />)
-        )}
-      </div>
+          <p class="am-note m-0 mt-auto flex items-center gap-6 text-11" role="status">
+            <Icon name="circleAlert" size="0.85rem" class="shrink-0" />
+            {members === null
+              ? error
+                ? `${error}: registered members can't be loaded. These are preview placeholders only.`
+                : "Loading registered members…"
+              : "No family members registered yet. These are preview placeholders: click Add Member to register a real person."}
+          </p>
+        </>
+      ) : (
+        <>
+          <div class="am-members mt-14 flex-none" role="list">
+            {members.map((m, i) => <MemberCard key={m.id} member={m} index={i} onEdit={onEdit} onRemove={onRemove} onRetry={onRetry} />)}
+          </div>
+          {error && (
+            <p class="am-note m-0 mt-auto flex items-center gap-6 text-11" role="status">
+              <Icon name="circleAlert" size="0.85rem" class="shrink-0" /> {error}: showing the last loaded members; changes can't be saved right now.
+            </p>
+          )}
+        </>
+      )}
     </Card>
+  );
+}
+
+/** Illustrated placeholder card. Not a member: no id, no menu, never sent to the backend. */
+function PreviewMemberCard({ n, onAdd }: { n: number; onAdd: () => void }) {
+  return (
+    <div role="listitem" class="am-member am-member-preview rise-in relative flex flex-col items-center justify-center rounded-10 px-6 pt-10 pb-10"
+      style={{ "--d": `${120 + n * 50}ms` }} data-preview="true">
+      <div class="am-avatar-ring relative grid h-72 w-72 shrink-0 place-items-center rounded-full">
+        <MemberAvatar seed={n - 1} class="h-66 w-66 rounded-full" />
+        <span class="am-preview-tag absolute -bottom-4 left-1/2 -translate-x-1/2 rounded-full px-6 text-[0.5rem] leading-[0.875rem] font-semibold tracking-[0.06em] uppercase">Preview</span>
+      </div>
+      <div class="mt-9 w-full shrink-0 truncate text-center text-12 leading-[1.25] font-semibold" title={`Family Member ${n} (preview, not registered)`}>Family Member {n}</div>
+      <button type="button" class="am-badge am-badge-preview mt-8 inline-flex h-22 shrink-0 cursor-pointer items-center gap-5 rounded-full px-10 text-11 font-medium whitespace-nowrap"
+        title="Placeholder only, not a registered member. Click to register a real family member." onClick={onAdd}>
+        <Icon name="circleAlert" size="0.8rem" strokeWidth={2.4} /> Not Registered
+      </button>
+    </div>
   );
 }
 
@@ -279,9 +324,13 @@ function ActivityCard({ decisions, error, onViewAll }: { decisions: AccessDecisi
       </div>
       <ul class="am-timeline m-0 mt-12 min-h-0 flex-1 list-none overflow-y-auto p-0 pr-4">
         {decisions === null ? (
-          <li class="text-12 text-(color:--text-muted)">{error ? `${error}: no records available.` : "Loading…"}</li>
+          <TimelineEmpty
+            tone={error ? "warn" : "info"}
+            title={error ? "No access records available" : "Loading access records…"}
+            text={error ? `${error}. Real access records appear here once the backend is running.` : "Reading the access log from the backend."}
+          />
         ) : items.length === 0 ? (
-          <li class="text-12 leading-relaxed text-(color:--text-muted)">No access attempts recorded yet. Records appear here when AccessEngine makes a decision at the door.</li>
+          <TimelineEmpty tone="info" title="No access attempts recorded yet" text="Records appear here when AccessEngine makes a decision at the door." />
         ) : (
           items.map((a) => (
             <li key={a.id} class="am-tl-row relative flex gap-12 pb-12" title={a.detail}>
@@ -295,6 +344,30 @@ function ActivityCard({ decisions, error, onViewAll }: { decisions: AccessDecisi
         )}
       </ul>
     </Card>
+  );
+}
+
+/** Empty timeline: a message plus faded, text-free timeline rows (layout only, no invented events). */
+function TimelineEmpty({ tone, title, text }: { tone: "warn" | "info"; title: string; text: string }) {
+  return (
+    <>
+      <li class="am-tl-row am-tl-empty relative flex gap-12 pb-14" role="status">
+        <span class={`am-dot-hollow relative z-10 mt-3 grid h-11 w-11 shrink-0 place-items-center rounded-full ${tone === "warn" ? "am-dot-warn" : ""}`} aria-hidden="true" />
+        <div class="min-w-0">
+          <div class="text-12 font-semibold">{title}</div>
+          <div class="mt-2 text-11 leading-relaxed text-(color:--text-muted)">{text}</div>
+        </div>
+      </li>
+      {[0.42, 0.3, 0.2].map((o, i) => (
+        <li key={i} class="am-tl-row relative flex gap-12 pb-14" aria-hidden="true" style={{ opacity: o }}>
+          <span class="am-dot-hollow relative z-10 mt-3 h-11 w-11 shrink-0 rounded-full" />
+          <div class="flex-1 pt-2">
+            <div class="am-skel h-8 rounded-full" style={{ width: `${[72, 58, 66][i]}%` }} />
+            <div class="am-skel mt-7 h-6 w-64 rounded-full" />
+          </div>
+        </li>
+      ))}
+    </>
   );
 }
 
@@ -422,9 +495,24 @@ function SettingsCard({ settings, status, error, onChange, onOverride }: {
   const visionDown = status && !status.vision.ready;
   return (
     <Card label="Access control settings" class="am-settings-card flex min-h-0 flex-col px-16 pt-14 pb-6" delay={160}>
-      <CardTitle icon="shieldCheck" tone="text-ok">Access Control Settings</CardTitle>
-      {!s ? (
-        <div class="mt-12 text-12 text-(color:--text-muted)">{error ? `${error}: settings unavailable.` : "Loading…"}</div>
+      <div class="flex items-center justify-between">
+        <CardTitle icon="shieldCheck" tone="text-ok">Access Control Settings</CardTitle>
+        {error && <span class="am-chip-warn rounded-full px-8 py-2 text-10 font-semibold">Backend unavailable</span>}
+      </div>
+      {!s || error ? (
+        // Same three rows, but disabled: the real values are unknown, so no switch is shown as on.
+        <div class="am-settings mt-4 min-h-0 flex-1 overflow-y-auto pl-4" aria-disabled="true">
+          {([
+            ["scanFace", "Face Recognition", "Face recognition access"],
+            ["tabletDoor", "Manual Override", "Manual Override"],
+            ["lock", "Auto Lock", "Auto Lock"],
+          ] as const).map(([icon, title, label]) => (
+            <SettingRow key={title} icon={icon} title={title}
+              subtitle={error ? <span class="am-warn-text">Backend unavailable: setting can't be read or changed</span> : "Loading…"}>
+              <Toggle label={`${label} (unavailable)`} checked={false} disabled onChange={() => {}} />
+            </SettingRow>
+          ))}
+        </div>
       ) : (
         <div class="am-settings mt-4 min-h-0 flex-1 overflow-y-auto pl-4">
           <SettingRow icon="scanFace" title="Face Recognition"
@@ -515,19 +603,35 @@ function StatsCard({ stats, range, onRange, error }: { stats: AccessStatsDto | n
         <CardTitle icon="chartNoAxesColumn">Access Statistics</CardTitle>
         <label class="am-range relative inline-flex items-center">
           <span class="sr-only">Time range</span>
-          <select class="am-input am-select-sm" value={range} onChange={(e) => onRange((e.target as HTMLSelectElement).value as StatsRange)}>
+          <select class="am-input am-select-sm" value={range} disabled={!!error} onChange={(e) => onRange((e.target as HTMLSelectElement).value as StatsRange)}>
             {(Object.keys(RANGE_LABEL) as StatsRange[]).map((r) => <option key={r} value={r}>{RANGE_LABEL[r]}</option>)}
           </select>
         </label>
       </div>
-      {!stats ? (
-        <div class="mt-12 text-12 text-(color:--text-muted)">{error ? `${error}: statistics unavailable.` : "Loading…"}</div>
+      {!stats || error ? (
+        // Empty chart: grey track only, no totals or percentages.
+        <div class="flex min-h-0 flex-1 items-center gap-18 pl-6" role="status">
+          <DonutChart data={[]} size={112} thickness={12} class="shrink-0 opacity-70">
+            <Icon name="chartNoAxesColumn" size="1.1rem" class="text-(color:--text-muted)" />
+            <div class="mt-4 max-w-72 text-center text-10 leading-tight text-(color:--text-muted)">{error ? "No statistics available" : "Loading…"}</div>
+          </DonutChart>
+          <ul class="m-0 flex flex-1 list-none flex-col gap-10 p-0 text-12">
+            {statSlices({ total: 0, authorized: 0, denied: 0, suspicious: 0, hold: 0 }).map((s) => (
+              <li key={s.key} class="flex items-center gap-8 opacity-60">
+                <span class="h-9 w-9 shrink-0 rounded-full" style={{ background: s.color }} />
+                <span class="flex-1">{s.label}</span>
+                <span class="w-40 text-right text-(color:--text-muted)">–</span>
+              </li>
+            ))}
+            {error && <li class="am-warn-text text-10">{error}: statistics can't be loaded.</li>}
+          </ul>
+        </div>
       ) : (
         <div class="flex min-h-0 flex-1 items-center gap-18 pl-6">
           {/* shared Dashboard donut (unchanged); its key type lists the Dashboard's categories, hence the cast */}
           <DonutChart key={`${range}-${stats.total}`} data={slices.map((s) => ({ key: s.key, label: s.label, count: s.count, color: s.color })) as unknown as AccessBreakdown[]} size={112} thickness={12} class="shrink-0">
             <div class="text-24 leading-none font-bold tabular-nums" data-testid="stats-total">{stats.total}</div>
-            <div class="mt-4 text-10 text-(color:--text-muted)">Total Access</div>
+            <div class="mt-4 text-10 text-(color:--text-muted)" title={stats.total === 0 ? `No access attempts ${RANGE_LABEL[range].toLowerCase()}` : undefined}>Total Access</div>
           </DonutChart>
           <ul class="m-0 flex flex-1 list-none flex-col gap-10 p-0 text-12">
             {slices.map((s) => (
@@ -538,7 +642,6 @@ function StatsCard({ stats, range, onRange, error }: { stats: AccessStatsDto | n
                 <span class="w-40 text-right text-(color:--text-muted) tabular-nums">({s.percent}%)</span>
               </li>
             ))}
-            {stats.total === 0 && <li class="text-10 text-(color:--text-muted)">No access attempts {RANGE_LABEL[range].toLowerCase()}.</li>}
           </ul>
         </div>
       )}
