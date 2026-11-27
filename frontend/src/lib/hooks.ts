@@ -1,13 +1,12 @@
 import { useEffect, useState } from "preact/hooks";
 
-/* ---------- Routes (hash based placeholders until the other pages exist) ---------- */
+/* ---------- Routes: the six pages of the app (an old "#/ai-assistant" link falls back to the Dashboard) ---------- */
 
 export const routes = [
   { id: "dashboard", label: "Dashboard" },
   { id: "live-monitoring", label: "Live Monitoring" },
   { id: "access-management", label: "Access Management" },
   { id: "security-events", label: "Security Events" },
-  { id: "ai-assistant", label: "AI Assistant" },
   { id: "analytics", label: "Analytics" },
   { id: "settings", label: "Settings" },
 ] as const;

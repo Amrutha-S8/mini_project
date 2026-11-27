@@ -7,7 +7,6 @@ const navIcons: Record<RouteId, IconName> = {
   "live-monitoring": "video",
   "access-management": "users",
   "security-events": "shieldCheck",
-  "ai-assistant": "sparkles",
   analytics: "chartNoAxesColumn",
   settings: "settings",
 };

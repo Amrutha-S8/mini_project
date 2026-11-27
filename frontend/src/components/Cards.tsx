@@ -116,7 +116,7 @@ export function AccessOverviewCard({ access }: { access: DashboardData["access"]
 const quickActions: { label: string; icon: IconName; to: RouteId }[] = [
   { label: "View Live Feed", icon: "camera", to: "live-monitoring" },
   { label: "Check Reports", icon: "fileChartColumn", to: "analytics" },
-  { label: "Ask AI Assistant", icon: "bot", to: "ai-assistant" },
+  { label: "AI Event Analysis", icon: "bot", to: "security-events" },
 ];
 
 export function QuickActionsCard() {

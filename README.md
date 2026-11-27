@@ -12,16 +12,23 @@ smart-home-security/
 |---|---|
 | 1. Dashboard | Done (approved design, preview data, labelled `PREVIEW`) |
 | 2. Live Monitoring | Done. Connected to the backend |
-| 3. Access Management | Done, waiting for approval. Members, photo enrolment, access activity, settings, statistics |
-| 4–7. Security Events, AI Assistant, Analytics, Settings | Not started |
+| 3. Access Management | Done, waiting for approval. Family members only: registration, photo upload, webcam capture, face enrollment, edit, remove |
+| 4. Security Events | Not built. Will hold the full event history, member filters, AI security analysis and notification history. Until then the route shows the access activity card (with HOLD resolution) moved from Page 3 |
+| 5. Analytics | Not built. Until then the route shows the access statistics card moved from Page 3 |
+| 6. Settings | Not built. Until then the route shows the access control settings card (Face Recognition, Manual Override, Auto Lock) moved from Page 3 |
+
+The app has exactly these six pages. There is no separate AI Assistant, notification centre or access-history
+page: AI security analysis and notifications belong to Security Events, and member access records are filtered there.
+AI may analyse and flag events; it can never authorize access or unlock the door.
 
 ## How access decisions work
 
 * The browser streams webcam frames to the backend over `/ws/camera`.
 * The backend detects faces (SCRFD), computes ArcFace embeddings and matches them against enrolled members.
 * **`AccessEngine` (`backend/app/access/engine.py`) is the only code that decides ALLOW, DENY or HOLD**, and
-  the only code that can unlock the virtual door. There is no "unlock" API endpoint, and the face detector,
-  the frontend and the AI assistant cannot unlock the door. Architecture tests enforce this.
+  the only code that can unlock the virtual door. The only unlock route is the admin-only
+  `POST /api/access/manual-unlock`, which needs the Manual Override setting, a reason, and is recorded by AccessEngine
+  as a MANUAL ALLOW. The face detector, the frontend and AI analysis cannot unlock the door. Architecture tests enforce this.
 * Every decision is written to the database before the door is unlocked. If the write fails, the door stays locked.
 
 | Face result | Box on Page 2 | AccessEngine |

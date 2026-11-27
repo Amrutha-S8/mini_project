@@ -1,9 +1,9 @@
 import { Sidebar } from "./components/Sidebar";
 import { Header } from "./components/Header";
 import { AccessOverviewCard, QuickActionsCard, RecentActivityCard, SecurityStatusCard, TotalEventsCard } from "./components/Cards";
-import { PlaceholderPage } from "./components/PlaceholderPage";
 import { LiveMonitoring } from "./pages/LiveMonitoring";
 import { AccessManagement } from "./pages/AccessManagement";
+import { InterimAnalytics, InterimSecurityEvents, InterimSettings } from "./pages/Interim";
 import { HologramStage } from "./scene/HologramStage";
 import { dashboardPreview } from "./data/preview";
 import { routes, useRoute, useTheme } from "./lib/hooks";
@@ -36,12 +36,18 @@ export function App() {
               <Header title={title} theme={theme} onThemeChange={setTheme} notifications={data.notifications} showPreviewChip={false} titleIcon="users" />
               <AccessManagement />
             </div>
+          ) : route === "security-events" || route === "analytics" || route === "settings" ? (
+            <div class={`interim-grid interim-${route}`}>
+              <Header title={title} theme={theme} onThemeChange={setTheme} notifications={data.notifications} showPreviewChip={false}
+                titleIcon={route === "security-events" ? "shieldCheck" : route === "analytics" ? "chartNoAxesColumn" : "settings"} />
+              {route === "security-events" ? <InterimSecurityEvents /> : route === "analytics" ? <InterimAnalytics /> : <InterimSettings />}
+            </div>
           ) : (
           <div class="main-grid">
             <Header title={isDashboard ? "Dashboard" : title} theme={theme} onThemeChange={setTheme} notifications={data.notifications} />
 
-            {isDashboard ? (
-              <>
+            {/* every other route has its own page above, so this branch is the Dashboard */}
+            <>
                 <div class="left-col flex flex-col">
                   <SecurityStatusCard data={data.securityStatus} />
                   <TotalEventsCard data={data.totalEvents} />
@@ -53,9 +59,6 @@ export function App() {
                   <QuickActionsCard />
                 </div>
               </>
-            ) : (
-              <PlaceholderPage title={title} />
-            )}
           </div>
           )}
         </main>

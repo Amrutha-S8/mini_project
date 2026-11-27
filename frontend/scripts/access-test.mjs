@@ -198,7 +198,19 @@ await page.waitForTimeout(1200);
 ms = await members();
 check("Member removed from database", !ms.find((m) => m.id === dhruv.id) && (await page.locator(`[data-member-id="${dhruv.id}"]`).count()) === 0);
 
-// ---------------------------------------------------------------- 14. access control settings
+// ---------------------------------------------------------------- Page 3 is member-only now
+const enr = async (id) => (await page.locator(`[data-testid="${id}"]`).textContent())?.trim();
+const expPending = String(ms.filter((m) => m.has_photo && !m.enrolled).length), expNoPhoto = String(ms.filter((m) => !m.has_photo).length);
+check("Enrollment Status counts match the database",
+  (await enr("enr-registered")) === String(ms.length) && (await enr("enr-enrolled")) === String(ms.filter((m) => m.enrolled).length) && (await enr("enr-pending")) === expPending && (await enr("enr-nophoto")) === expNoPhoto,
+  `${await enr("enr-registered")}/${await enr("enr-enrolled")}/${await enr("enr-pending")}/${await enr("enr-nophoto")}`);
+check("Access Management has no settings, statistics or activity cards",
+  (await page.locator(".am-settings-card, .am-stats-card, .am-activity-card").count()) === 0 && (await page.locator(".am-enroll-card, .am-guide-card").count()) === 2);
+await snap("members-page");
+
+// ---------------------------------------------------------------- 14. access control settings (Settings route)
+await page.locator("nav a", { hasText: "Settings" }).click();
+await page.waitForTimeout(1500);
 const s0 = await apiGet("/api/access/settings");
 await page.getByLabel("Seconds before the door relocks").selectOption("10");
 await page.waitForTimeout(800);
@@ -225,7 +237,6 @@ const dec = (await apiGet("/api/access/decisions?limit=1")).items[0];
 check("Manual override: AccessEngine recorded MANUAL ALLOW, then door unlocked",
   door1.state === "UNLOCKED" && dec?.outcome === "ALLOW" && dec?.kind === "MANUAL" && dec?.reason.includes("browser test"), `door=${door1.state} decision=${dec?.id} ${dec?.kind} ${dec?.outcome}`);
 await page.waitForTimeout(1500);
-check("Recent Access Activity shows the real record", /Door unlocked by manual override/.test(await page.locator(".am-activity-card").textContent()));
 await snap("after-override");
 
 // manual override off -> link hidden, backend refuses
@@ -240,20 +251,31 @@ await page.waitForTimeout(800);
 await page.waitForTimeout(9500);
 check("Door relocks automatically after the configured 10 s", (await apiGet("/api/door")).state === "LOCKED");
 
-// ---------------------------------------------------------------- 12-13. activity + statistics
+// ---------------------------------------------------------------- 12-13. activity (Security Events) + statistics (Analytics)
+await page.locator("nav a", { hasText: "Security Events" }).click();
+await page.waitForTimeout(1500);
+check("Recent Access Activity (Security Events) shows the real record", /Door unlocked by manual override/.test(await page.locator(".am-activity-card").textContent()));
+await page.getByRole("button", { name: "View All" }).click();
+await page.waitForTimeout(800);
+await snap("view-all");
+check("View All lists recorded decisions", (await dialog().locator(".am-all-row").count()) >= 1);
+await page.keyboard.press("Escape");
+await page.waitForTimeout(500);
+await snap("security-events-interim");
+await page.locator("nav a", { hasText: "Analytics" }).click();
+await page.waitForTimeout(1500);
 const stats = await apiGet("/api/access/stats?range=today");
 const uiTotal = await page.locator('[data-testid="stats-total"]').textContent();
 check("Statistics come from backend records", String(stats.total) === uiTotal?.trim() && stats.authorized >= 1, JSON.stringify(stats));
 await page.locator(".am-stats-card select").selectOption("today");
 await page.waitForTimeout(800);
 check("Time filter re-fetches statistics", (await page.locator('[data-testid="stats-total"]').textContent())?.trim() === String(stats.total));
-await page.getByRole("button", { name: "View All" }).click();
-await page.waitForTimeout(800);
-await snap("view-all");
-check("View All lists recorded decisions", (await dialog().locator(".am-all-row").count()) >= 1);
-await page.keyboard.press("Escape");
-
-await page.waitForTimeout(800);
+await snap("analytics-interim");
+await page.locator("nav a", { hasText: "Settings" }).click();
+await page.waitForTimeout(1500);
+await snap("settings-interim");
+await page.locator("nav a", { hasText: "Access Management" }).click();
+await page.waitForTimeout(1500);
 await snap("page-final");
 
 // ---------------------------------------------------------------- other pages still open

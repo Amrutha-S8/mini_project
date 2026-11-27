@@ -3,7 +3,7 @@
 `Decision` objects are only ever created by `app.access.engine.AccessEngine` (through `_issue`), after
 the decision row has been written to the database. `VirtualDoor.unlock()` refuses anything that is not
 a sealed, recorded ALLOW decision. Nothing else in the code base (camera pipeline, notifier, frontend,
-future AI assistant) can produce one; `tests/test_architecture.py` enforces that statically.
+AI security analysis on Security Events) can produce one; `tests/test_architecture.py` enforces that statically.
 """
 
 from __future__ import annotations

@@ -704,14 +704,55 @@ button {
 .access-grid > .family-card {
   grid-column: 1 / 3;
 }
-.access-grid > .am-activity-card {
+.access-grid > .am-enroll-card {
   grid-column: 3;
 }
-.access-grid > .am-settings-card {
+.access-grid > .am-guide-card {
+  grid-column: 1 / -1;
+}
+.am-guide {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-content: start;
+}
+@media not ((min-width: 900px) and (min-aspect-ratio: 5/4)) {
+  .am-guide {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Interim Security Events / Analytics / Settings: same frame, header, notice, then the moved card */
+.interim-grid {
+  position: relative;
+  z-index: 1;
+  height: 100%;
+  box-sizing: border-box;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-rows: 4.375rem auto minmax(0, 15.75rem) 1fr;
+  column-gap: 0.6875rem;
+  row-gap: 0.75rem;
+  padding: 0 0.9375rem 0.75rem;
+}
+.interim-grid > .header-area,
+.interim-grid > .interim-notice {
+  grid-column: 1 / -1;
+}
+.interim-grid > .glass-card:not(.interim-notice) {
   grid-column: 1;
 }
-.access-grid > .am-stats-card {
-  grid-column: 2 / 4;
+.interim-grid button {
+  font: revert-layer;
+}
+@media not ((min-width: 900px) and (min-aspect-ratio: 5/4)) {
+  .interim-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+    padding: 0 0.75rem 1rem;
+  }
+  .interim-grid > .glass-card:not(.interim-notice) {
+    min-height: 14rem;
+  }
 }
 @media not ((min-width: 900px) and (min-aspect-ratio: 5/4)) {
   .access-grid {
@@ -1072,4 +1113,20 @@ button {
 .am-switch:disabled:not(.am-switch-on) {
   opacity: 0.4;
   cursor: not-allowed;
+}
+
+/* Page 3 enrollment status */
+.am-engine {
+  border: 0.0625rem solid var(--c);
+  background: color-mix(in srgb, var(--c) 9%, transparent);
+}
+.am-engine-ok {
+  --c: #1fd68c;
+}
+.am-engine-warn {
+  --c: #ffc53d;
+}
+.am-engine-dot {
+  background: var(--c);
+  box-shadow: 0 0 0.4rem var(--c);
 }
