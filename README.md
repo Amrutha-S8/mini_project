@@ -14,8 +14,8 @@ smart-home-security/
 | 2. Live Monitoring | Done. Connected to the backend |
 | 3. Access Management | Done, approved. Family members only: registration, photo upload, webcam capture, face enrollment, edit, remove |
 | 4. Security Events | Done, approved. Event history with tabs, member and time filters, CSV export, HOLD resolution, advisory security analysis with explanations, notification history. The header bell shows real backend alerts on every page |
-| 5. Analytics | Done, waiting for approval. Read-only charts from recorded decisions: activity trend, ALLOW/DENY/HOLD distribution with HOLD outcomes, suspicious activity, attempts by time of day, per-member statistics, 24 h / 7 d / 30 d / all-time filters, CSV export. Empty and backend-offline states |
-| 6. Settings | Not built. Until then the route shows the access control settings card (Face Recognition, Manual Override, Auto Lock) moved from Page 3 |
+| 5. Analytics | Done, approved. Read-only charts from recorded decisions: activity trend, ALLOW/DENY/HOLD distribution with HOLD outcomes, suspicious activity, attempts by time of day, per-member statistics, 24 h / 7 d / 30 d / all-time filters, CSV export. Empty and backend-offline states |
+| 6. Settings | Done, waiting for approval. Face Recognition and Manual Override switches, automatic relock and duration, Lock now, camera status, frame rate and device, WhatsApp/SMS status (configured or which .env names are missing) with a test message, alert preferences, admin token status and check, read-only system values, theme. Everything loads from and saves to the backend with the admin token |
 
 The app has exactly these six pages. There is no separate AI Assistant, notification centre or access-history
 page: AI security analysis and notifications belong to Security Events, and member access records are filtered there.
@@ -149,5 +149,6 @@ Please run `python -m pytest -q tests/test_vision_runtime.py` on your machine an
 * The door is **virtual**. Nothing physical is controlled.
 * The InsightFace `buffalo_l` models are licensed for **non-commercial research use only**.
 * The thresholds (0.50 / 0.35) are starting values. Tune them with `SHS_MATCH_THRESHOLD` and `SHS_UNCERTAIN_THRESHOLD`.
-* The header's "System Online" label is fixed text from the approved Page 1 design. It does not check the
-  backend, so it still says "System Online" when the backend is down (the page cards do show "Backend offline").
+* The header status checks `GET /api/health` every 5 s: "System Online" only when the backend answers,
+  otherwise "Backend Offline". It does not say whether face recognition itself is running; the Settings page
+  Camera card shows that.

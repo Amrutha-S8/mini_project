@@ -34,8 +34,10 @@ from .config import Settings, load_settings
 from .db import Database, member_photo_file
 from .events import EventLog
 from .notify import Notifier, Transport, twilio_transport
-from .schemas import (AccessSettingsUpdate, HoldResolve, LockRequest, ManualUnlock, MemberCreate, MemberUpdate, Schedule,
-                      TestNotification)
+from .prefs import (ALERT_LEVELS, COOLDOWN_MAX_S, COOLDOWN_MIN_S, FRAME_RATE_MAX, FRAME_RATE_MIN, AlertPrefs, CameraPrefs,
+                    PrefsStore, mask_phone)
+from .schemas import (AccessSettingsUpdate, AlertPrefsUpdate, CameraPrefsUpdate, HoldResolve, LockRequest, ManualUnlock, MemberCreate,
+                      MemberUpdate, Schedule, TestNotification)
 from .vision.matcher import Gallery
 
 log = logging.getLogger("shs")
@@ -96,7 +98,10 @@ def create_app(
     gallery = Gallery()
     gallery.load(db.all_embeddings())
     vision = VisionState()
-    notifier = Notifier(settings, db, events, transport=notifier_transport, clock=clock)
+    # Settings page preferences. .env values are the defaults; saved choices override them. None of them decide access.
+    alert_prefs = PrefsStore(db, "alerts.", AlertPrefs(cooldown_seconds=min(COOLDOWN_MAX_S, max(COOLDOWN_MIN_S, settings.notify_cooldown_s))))
+    camera_prefs = PrefsStore(db, "camera.", CameraPrefs())
+    notifier = Notifier(settings, db, events, transport=notifier_transport, clock=clock, prefs=alert_prefs.get)
     events.add_listener(notifier.on_event)
     # advisory only: reads recorded decisions/events and logs security_alert events; it has no access to the door
     analyzer = SecurityAnalyzer(db, events, settings.policy, clock=clock)
@@ -162,6 +167,7 @@ def create_app(
     app.state.engine, app.state.gallery, app.state.vision, app.state.notifier, app.state.camera = engine, gallery, vision, notifier, camera
     app.state.load_vision = load_vision
     app.state.analyzer = analyzer
+    app.state.alert_prefs, app.state.camera_prefs = alert_prefs, camera_prefs
     app.add_middleware(
         CORSMiddleware, allow_origins=list(settings.allowed_origins), allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
         allow_headers=["Authorization", "Content-Type"],
@@ -514,6 +520,76 @@ def create_app(
             events.emit("settings", sev, f"Access setting changed by homeowner: {key} {old} -> {value}", data={"key": key, "old": old, "new": value})
         return {**new.to_dict(), "relock_seconds_range": [3, 300]}
 
+    # ------------------------------------------------------------ Settings page (Page 6)
+    def _setting_events(group: str, diff: dict) -> None:
+        for key, (old, value) in diff.items():
+            events.emit("settings", "info", f"{group} setting changed by homeowner: {key} {old} -> {value}", data={"key": f"{group.lower()}.{key}", "old": old, "new": value})
+
+    def _settings_view() -> dict:
+        analyzer, reason = vision()
+        p = settings.policy
+        return {
+            "access": {**access_settings.get().to_dict(), "relock_seconds_range": [3, 300]},
+            "door": door.snapshot(),
+            "alerts": {**alert_prefs.get().to_dict(), "levels": list(ALERT_LEVELS), "cooldown_seconds_range": [COOLDOWN_MIN_S, COOLDOWN_MAX_S]},
+            "camera": {
+                **camera_prefs.get().to_dict(), "frame_rate_range": [FRAME_RATE_MIN, FRAME_RATE_MAX],
+                "status": camera.status(),
+                "vision": {"ready": analyzer is not None, "reason": reason, "test_double": bool(getattr(analyzer, "is_test_double", False))},
+                "enrolled_faces": len(gallery),
+            },
+            # configured yes/no, missing variable NAMES and a masked recipient only: no credential or number is returned
+            "notifications": {
+                "channels": notifier.channels(),
+                "missing": notifier.missing(),
+                "recipient": mask_phone(settings.homeowner_phone),
+                "last_delivery": notifier.last_delivery(),
+            },
+            "admin": {
+                "admin_token_set": bool(settings.admin_token),
+                "remote_reads_need_token": True,
+                "allowed_origins": list(settings.allowed_origins),
+            },
+            # read-only startup values from backend/.env (shown so the homeowner can see what is in force)
+            "system": {
+                "recognized_at_similarity": p.match_threshold,
+                "unknown_below_similarity": p.uncertain_threshold,
+                "hold_timeout_s": p.hold_timeout_s,
+                "decision_cooldown_s": p.decision_cooldown_s,
+                "snapshot_retention_days": settings.snapshot_retention_days,
+                "decision_authority": "AccessEngine",
+                "security_analysis": "rule-based, advisory only",
+            },
+        }
+
+    @app.get("/api/settings", dependencies=[Depends(require_reader)])
+    def get_all_settings():
+        return _settings_view()
+
+    @app.patch("/api/settings/alerts", dependencies=[Depends(require_admin)])
+    def update_alert_prefs(body: AlertPrefsUpdate):
+        try:
+            _, diff = alert_prefs.update(**_dump(body))
+        except SettingsError as e:
+            raise HTTPException(422, str(e))
+        _setting_events("Alert", diff)
+        return _settings_view()["alerts"]
+
+    @app.patch("/api/settings/camera", dependencies=[Depends(require_admin)])
+    def update_camera_prefs(body: CameraPrefsUpdate):
+        try:
+            _, diff = camera_prefs.update(**_dump(body))
+        except SettingsError as e:
+            raise HTTPException(422, str(e))
+        _setting_events("Camera", diff)
+        v = _settings_view()["camera"]
+        return {k: v[k] for k in ("frame_rate", "frame_rate_range")}
+
+    @app.get("/api/settings/admin-check", dependencies=[Depends(require_admin)])
+    def admin_check():
+        """Lets the Settings page confirm the token in this browser tab is accepted. Changes nothing."""
+        return {"ok": True}
+
     # ------------------------------------------------------------ events
     @app.get("/api/events", dependencies=[Depends(require_reader)])
     def list_events(limit: int = Query(50, ge=1, le=500), since: Optional[float] = None, type: Optional[List[str]] = Query(None), before_id: Optional[int] = None):
@@ -667,7 +743,7 @@ def create_app(
             await ws.send_json({"type": "ready", "session": session.session_id, "camera_id": camera_id,
                                 "vision": {"ready": analyzer is not None, "reason": reason,
                                            "test_double": bool(getattr(analyzer, "is_test_double", False))},
-                                "enrolled_faces": len(gallery)})
+                                "enrolled_faces": len(gallery), "frame_rate": camera_prefs.get().frame_rate})
             while True:
                 msg = await ws.receive()
                 if msg.get("type") == "websocket.disconnect":

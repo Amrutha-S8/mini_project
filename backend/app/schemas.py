@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 
 
 class Schedule(BaseModel):
@@ -40,6 +40,18 @@ class AccessSettingsUpdate(BaseModel):
     manual_override_enabled: Optional[bool] = None
     auto_relock_enabled: Optional[bool] = None
     relock_seconds: Optional[float] = Field(None, ge=3, le=300)
+
+
+class AlertPrefsUpdate(BaseModel):
+    notify_unknown_person: Optional[bool] = None
+    notify_hold: Optional[bool] = None
+    notify_manual_override: Optional[bool] = None
+    security_alert_level: Optional[Literal["off", "high", "medium"]] = None
+    cooldown_seconds: Optional[float] = Field(None, ge=30, le=3600)
+
+
+class CameraPrefsUpdate(BaseModel):
+    frame_rate: Optional[StrictInt] = None  # range 1..10 checked by the store
 
 
 class ManualUnlock(BaseModel):

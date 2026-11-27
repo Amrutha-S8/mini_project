@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { describeCameraError, type CameraErrorKind } from "./logic";
+import { getCameraDevice } from "./cameraDevice";
 
 export type CameraStatus = "idle" | "starting" | "live" | "stopped" | "error";
 
@@ -34,7 +35,8 @@ export function useCamera(videoRef: { current: HTMLVideoElement | null }) {
       if (!navigator.mediaDevices?.getUserMedia) throw Object.assign(new Error("unsupported"), { name: "Unsupported" });
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: false,
-        video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
+        // camera chosen on the Settings page (falls back to the default camera if it is not connected)
+        video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 }, ...(getCameraDevice() ? { deviceId: { ideal: getCameraDevice() } } : {}) },
       });
       streamRef.current = stream;
       const track = stream.getVideoTracks()[0];

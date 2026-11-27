@@ -51,7 +51,18 @@ A rejected socket is closed with code 1008.
 | GET | `/api/analytics` | reader | Page 5. `?range=24h\|7d\|30d\|all` (default `7d`). One report: `totals` (attempt counts), `trend[]` buckets (per hour for 24h, per day for 7d/30d, per week for "all" spans over 62 days) with attempts and `alerts`/`alerts_high`, `by_hour[24]`, `members[]` (`kind` member, uncertain, unknown or manual; removed members show as "(removed)"), `hold_outcomes` (raised, approved, denied, expired, superseded, pending), `alerts` by severity, and `previous` totals for the period before (null for "all"). Uses the same attempt rules as `/api/security/summary`, so every series adds up to `totals` |
 | GET | `/api/analytics/export.csv` | reader | `?range=`. The same report as CSV (summary, trend, time of day, members, HOLD outcomes). Cells are escaped like `/api/security/export.csv` |
 
-All `/api/security/*` and `/api/analytics*` routes are read-only (GET), enforced by tests. Analytics never decides access and never touches the door.
+| GET | `/api/settings` | reader | Page 6. Everything the Settings page shows: `access` (same as `/api/access/settings`), `door`, `alerts` (alert preferences), `camera` (`frame_rate`, live `status`, `vision`), `notifications` (`channels` configured yes/no, `missing` .env variable **names**, `recipient` masked to the last 4 digits, `last_delivery`), `admin` (`admin_token_set`, `allowed_origins`) and read-only `system` values from `.env`. It never contains a token, Twilio credential or full phone number (tested) |
+| PATCH | `/api/settings/alerts` | admin | Partial `{notify_unknown_person, notify_hold, notify_manual_override: bool, security_alert_level: "off"\|"high"\|"medium", cooldown_seconds: 30..3600}`. Decides which recorded events also send WhatsApp/SMS. Events are always recorded. Each change is logged as a `settings` event |
+| PATCH | `/api/settings/camera` | admin | `{frame_rate: 1..10}` frames per second Live Monitoring sends; sent to the browser in the `/ws/camera` `ready` message. Logged as a `settings` event |
+| GET | `/api/settings/admin-check` | admin | `{ok: true}` when the token is accepted. Changes nothing; lets the Settings page verify the token in the tab |
+
+All `/api/security/*` and `/api/analytics*` routes are read-only (GET), enforced by tests. Every `/api/settings/*` change needs the admin token,
+and none of them can unlock the door or record an access decision (tested).
+
+Settings stay in two places on purpose:
+* `backend/.env` (read at startup, never returned by the API): admin token, Twilio credentials and numbers, recognition thresholds, HOLD timeout.
+* `settings` table (changed from the Settings page): `access.*` (face recognition, manual override, relock), `alerts.*` and `camera.*`.
+Provider error text is stored with the Twilio account SID and auth token replaced by `[redacted]`. Analytics never decides access and never touches the door.
 
 ### Security analysis (`app/security/analysis.py`)
 
@@ -75,7 +86,7 @@ medium/high findings once as `security_alert` events; `high` ones are also sent 
 ## WebSocket `/ws/camera`
 
 1. Client sends JSON: `{"type": "hello", "camera_id": "front-door", "label", "width", "height", "fps"}` within 10 s.
-2. Server replies: `{"type": "ready", "session", "camera_id", "vision": {"ready", "reason", "test_double"}, "enrolled_faces"}`.
+2. Server replies: `{"type": "ready", "session", "camera_id", "vision": {"ready", "reason", "test_double"}, "enrolled_faces", "frame_rate"}`. `frame_rate` is the saved Settings value; the browser sends frames at that rate.
 3. Client sends binary frames: 8-byte big-endian header `uint32 seq, uint32 client_ms`, then JPEG bytes (max 2 MB).
    The frontend sends 640-px-wide frames, one in flight at a time.
 4. Server replies to each frame:

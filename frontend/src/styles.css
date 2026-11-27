@@ -720,40 +720,6 @@ button {
   }
 }
 
-/* Interim Security Events / Analytics / Settings: same frame, header, notice, then the moved card */
-.interim-grid {
-  position: relative;
-  z-index: 1;
-  height: 100%;
-  box-sizing: border-box;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  grid-template-rows: 4.375rem auto minmax(0, 15.75rem) 1fr;
-  column-gap: 0.6875rem;
-  row-gap: 0.75rem;
-  padding: 0 0.9375rem 0.75rem;
-}
-.interim-grid > .header-area,
-.interim-grid > .interim-notice {
-  grid-column: 1 / -1;
-}
-.interim-grid > .glass-card:not(.interim-notice) {
-  grid-column: 1;
-}
-.interim-grid button {
-  font: revert-layer;
-}
-@media not ((min-width: 900px) and (min-aspect-ratio: 5/4)) {
-  .interim-grid {
-    display: flex;
-    flex-direction: column;
-    gap: 0.75rem;
-    padding: 0 0.75rem 1rem;
-  }
-  .interim-grid > .glass-card:not(.interim-notice) {
-    min-height: 14rem;
-  }
-}
 @media not ((min-width: 900px) and (min-aspect-ratio: 5/4)) {
   .access-grid {
     display: flex;
@@ -1433,6 +1399,96 @@ button.se-ai-alert:hover {
     min-height: 3.25rem;
   }
   .an-grid > .glass-card:not(.se-stat) {
+    min-height: 15rem;
+  }
+}
+
+/* ---------- Page 6: Settings ---------- */
+.st-grid {
+  position: relative;
+  z-index: 1;
+  height: 100%;
+  box-sizing: border-box;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-rows: 4.375rem 1.5rem minmax(0, 1fr) minmax(0, 1fr);
+  column-gap: 0.6875rem;
+  row-gap: 0.625rem;
+  padding: 0 0.9375rem 0.75rem;
+}
+.st-grid > .header-area,
+.st-grid > .st-toolbar {
+  grid-column: 1 / -1;
+}
+/* utility-styled buttons need their layered font back; .am-btn and .st-select set their own (unlayered) sizes */
+.st-grid button:not(.am-btn) {
+  font: revert-layer;
+}
+.st-row + .st-row {
+  border-top: 0.0625rem solid rgba(120, 160, 230, 0.12);
+}
+.st-select {
+  max-width: 8.5rem;
+  height: 1.5rem;
+  padding: 0 0.35rem;
+  border-radius: 0.375rem;
+  font: inherit;
+  font-size: 0.6875rem;
+  color: var(--text);
+  background: rgba(8, 30, 80, 0.6);
+  border: 0.0625rem solid rgba(8, 123, 255, 0.45);
+  cursor: pointer;
+}
+.st-select:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.st-select option {
+  color: #e8f1ff;
+  background: #071a44;
+}
+[data-theme="light"] .st-select {
+  background: rgba(235, 243, 255, 0.95);
+}
+[data-theme="light"] .st-select option {
+  color: #0b1f44;
+  background: #fff;
+}
+.st-state-ok {
+  color: #20f5a0;
+  background: rgba(32, 245, 160, 0.12);
+  border: 0.0625rem solid rgba(32, 245, 160, 0.35);
+}
+.st-state-bad {
+  color: #ffc53d;
+  background: rgba(255, 197, 61, 0.12);
+  border: 0.0625rem solid rgba(255, 197, 61, 0.35);
+}
+.st-state-muted {
+  color: var(--text-muted);
+  background: rgba(120, 160, 230, 0.1);
+  border: 0.0625rem solid rgba(120, 160, 230, 0.25);
+}
+[data-theme="light"] .st-state-ok {
+  color: #0a8a57;
+}
+[data-theme="light"] .st-state-bad {
+  color: #a86a00;
+}
+.st-rows {
+  scrollbar-width: thin;
+}
+@media not ((min-width: 900px) and (min-aspect-ratio: 5/4)) {
+  .st-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+    padding: 0 0.75rem 1rem;
+  }
+  .st-toolbar {
+    flex-wrap: wrap;
+  }
+  .st-card {
     min-height: 15rem;
   }
 }

@@ -16,7 +16,7 @@ export interface RecognitionState {
 }
 
 const FRAME_WIDTH = 640;
-const SEND_INTERVAL_MS = 140; // about 7 fps, one frame in flight at a time
+const DEFAULT_INTERVAL_MS = 140; // about 7 fps until the backend sends the saved frame rate (Settings → Camera); one frame in flight at a time
 
 /**
  * Streams frames from the live <video> to the backend (/ws/camera) and receives the backend's
@@ -42,6 +42,13 @@ export function useRecognition(videoRef: { current: HTMLVideoElement | null }, a
     let inFlight: { seq: number; at: number } | null = null;
     let ready = false;
     let processed = 0;
+    let intervalMs = DEFAULT_INTERVAL_MS;
+    let sendTimer = 0;
+    const schedule = (ms: number) => {
+      intervalMs = ms;
+      window.clearInterval(sendTimer);
+      sendTimer = window.setInterval(sendFrame, ms);
+    };
     const canvas = document.createElement("canvas");
     const ctx = canvas.getContext("2d", { alpha: false });
 
@@ -63,6 +70,7 @@ export function useRecognition(videoRef: { current: HTMLVideoElement | null }, a
         }
         if (msg.type === "ready") {
           ready = true;
+          if (typeof msg.frame_rate === "number" && msg.frame_rate >= 1 && Math.round(1000 / msg.frame_rate) !== intervalMs) schedule(Math.round(1000 / msg.frame_rate));
           setState((s) => ({ ...s, link: "ready", vision: msg.vision, enrolledFaces: msg.enrolled_faces, lastError: null }));
         } else if (msg.type === "detections") {
           if (inFlight && msg.seq === inFlight.seq) inFlight = null;
@@ -110,7 +118,7 @@ export function useRecognition(videoRef: { current: HTMLVideoElement | null }, a
     };
 
     connect();
-    const sendTimer = window.setInterval(sendFrame, SEND_INTERVAL_MS);
+    schedule(DEFAULT_INTERVAL_MS);
     const fpsTimer = window.setInterval(() => {
       const n = processed;
       processed = 0;

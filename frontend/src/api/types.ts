@@ -55,6 +55,8 @@ export interface ReadyMsg {
   session: string;
   camera_id: string;
   vision: VisionInfo;
+  /** frames per second to send, saved on the Settings page */
+  frame_rate?: number;
   enrolled_faces: number;
 }
 
@@ -103,6 +105,8 @@ export interface DoorDto {
   unlocked_until: number | null;
   last_decision_id: number | null;
   virtual: boolean;
+  auto_relock?: boolean;
+  relock_seconds?: number;
 }
 
 export interface SystemStatusDto {
@@ -285,4 +289,73 @@ export interface AnalyticsDto {
   members: AnalyticsPerson[];
   pending_holds_now: number;
   alerts: { total: number; high: number; medium: number };
+}
+
+/* ---------- Page 6: Settings ---------- */
+
+export type AlertLevel = "off" | "high" | "medium";
+
+export interface AlertPrefsDto {
+  notify_unknown_person: boolean;
+  notify_hold: boolean;
+  notify_manual_override: boolean;
+  security_alert_level: AlertLevel;
+  cooldown_seconds: number;
+  levels: AlertLevel[];
+  cooldown_seconds_range: [number, number];
+}
+
+export interface CameraSessionDto {
+  session: string;
+  camera_id: string;
+  started: number;
+  frames: number;
+  last_frame_at: number | null;
+  label: string | null;
+  width: number | null;
+  height: number | null;
+}
+
+export interface CameraPrefsDto {
+  frame_rate: number;
+  frame_rate_range: [number, number];
+}
+
+export interface DeliveryDto {
+  created_at: number;
+  event_id: number | null;
+  channel: string;
+  status: "sent" | "failed" | "not_configured";
+  detail: string | null;
+}
+
+/** GET /api/settings. Never contains credentials, tokens or full phone numbers. */
+export interface SettingsDto {
+  access: AccessSettingsDto;
+  door: DoorDto;
+  alerts: AlertPrefsDto;
+  camera: CameraPrefsDto & { status: { active_sessions: CameraSessionDto[] }; vision: VisionInfo; enrolled_faces: number };
+  notifications: {
+    channels: { whatsapp: boolean; sms: boolean };
+    missing: { whatsapp: string[]; sms: string[] };
+    recipient: string | null;
+    last_delivery: DeliveryDto | null;
+  };
+  admin: { admin_token_set: boolean; remote_reads_need_token: boolean; allowed_origins: string[] };
+  system: {
+    recognized_at_similarity: number;
+    unknown_below_similarity: number;
+    hold_timeout_s: number;
+    decision_cooldown_s: number;
+    snapshot_retention_days: number;
+    decision_authority: string;
+    security_analysis: string;
+  };
+}
+
+export interface TestNotificationResult {
+  status: "sent" | "failed" | "not_configured";
+  channel: string | null;
+  errors?: string[];
+  channels: { whatsapp: boolean; sms: boolean };
 }

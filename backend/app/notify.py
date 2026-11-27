@@ -19,6 +19,7 @@ from typing import Callable
 
 from .config import Settings
 from .db import Database
+from .prefs import AlertPrefs
 
 log = logging.getLogger("shs.notify")
 
@@ -39,8 +40,11 @@ def twilio_transport(url: str, form: dict, auth: tuple[str, str]) -> tuple[int, 
 
 
 class Notifier:
-    def __init__(self, settings: Settings, db: Database, events, transport: Transport = twilio_transport, clock=time.time):
+    def __init__(self, settings: Settings, db: Database, events, transport: Transport = twilio_transport, clock=time.time,
+                 prefs: Callable[[], AlertPrefs] | None = None):
         self.s = settings
+        # homeowner alert preferences (Settings page); without a store, the .env cooldown and the original rules apply
+        self.prefs = prefs or (lambda: AlertPrefs(cooldown_seconds=settings.notify_cooldown_s))
         self.db = db
         self.events = events
         self.transport = transport
@@ -64,6 +68,25 @@ class Notifier:
     def channels(self) -> dict:
         return {"whatsapp": self.whatsapp_configured, "sms": self.sms_configured}
 
+    def missing(self) -> dict:
+        """Names of the .env variables each channel still needs. Names only, never values."""
+        s = self.s
+        shared = [n for n, v in (("TWILIO_ACCOUNT_SID", s.twilio_account_sid), ("TWILIO_AUTH_TOKEN", s.twilio_auth_token),
+                                 ("HOMEOWNER_PHONE", s.homeowner_phone)) if not v]
+        return {"whatsapp": shared + ([] if s.twilio_whatsapp_from else ["TWILIO_WHATSAPP_FROM"]),
+                "sms": shared + ([] if s.twilio_sms_from else ["TWILIO_SMS_FROM"])}
+
+    def last_delivery(self) -> dict | None:
+        r = self.db.one("SELECT created_at, event_id, channel, status, detail FROM notifications ORDER BY id DESC LIMIT 1")
+        return dict(r) if r else None
+
+    def _redact(self, text: str) -> str:
+        """Remove credentials from provider error text before it is stored or shown."""
+        for secret in (self.s.twilio_auth_token, self.s.twilio_account_sid):
+            if secret:
+                text = text.replace(secret, "[redacted]")
+        return text
+
     # --- lifecycle
     def start(self) -> None:
         if self._thread is None:
@@ -77,27 +100,35 @@ class Notifier:
     # --- event listener
     def on_event(self, event: dict) -> None:
         etype = event["type"]
+        prefs = self.prefs()
         if etype == "unknown_person":
+            if not prefs.notify_unknown_person:
+                return
             key = f"unknown:{event.get('camera_id')}:{(event.get('data') or {}).get('track_id')}"
             text = f"Smart Home Security alert: unknown person detected at {event.get('camera_id') or 'camera'} ({_fmt(event['created_at'])})."
         elif etype == "access_decision" and (event.get("data") or {}).get("outcome") == "HOLD":
+            if not prefs.notify_hold:
+                return
             key = f"hold:{event.get('decision_id')}"
             who = (event.get("data") or {}).get("member_name") or "a person"
             text = f"Smart Home Security: access ON HOLD for {who} ({_fmt(event['created_at'])}). Review it in the app."
         elif (etype == "access_decision" and (event.get("data") or {}).get("outcome") == "ALLOW"
               and (event.get("data") or {}).get("kind") == "MANUAL" and not (event.get("data") or {}).get("parent_id")):
             # a manual-override unlock is security-relevant even when the homeowner did it
+            if not prefs.notify_manual_override:
+                return
             key = f"override:{event.get('decision_id')}"
             text = f"Smart Home Security: door unlocked by MANUAL OVERRIDE ({_fmt(event['created_at'])})."
-        elif etype == "security_alert" and event.get("severity") == "critical":
-            # high-severity analysis finding, e.g. repeated failed attempts (advisory: it cannot change access)
+        elif etype == "security_alert" and (event.get("severity") == "critical" and prefs.security_alert_level in ("high", "medium")
+                                             or event.get("severity") == "warning" and prefs.security_alert_level == "medium"):
+            # analysis finding (critical = high, warning = medium), e.g. repeated failed attempts. Advisory: it cannot change access
             key = f"alert:{(event.get('data') or {}).get('fingerprint')}"
             text = f"Smart Home Security alert: {event['message']} ({_fmt(event['created_at'])})."
         else:
             return
         now = self.clock()
         last = self._last_sent.get(key)
-        if last is not None and now - last < self.s.notify_cooldown_s:
+        if last is not None and now - last < prefs.cooldown_seconds:
             return
         self._last_sent[key] = now
         try:
@@ -129,7 +160,7 @@ class Notifier:
                 if self.events:
                     self.events.emit("notification_sent", "info", f"Homeowner notified via {channel.upper()}", data={"for_event": event_id, "channel": channel})
                 return {"status": "sent", "channel": channel}
-            detail = f"HTTP {status}: {body[:300]}"
+            detail = self._redact(f"HTTP {status}: {body[:300]}")
             errors.append(f"{channel}: {detail}")
             self._record(event_id, channel, "failed", detail)
         if self.events:

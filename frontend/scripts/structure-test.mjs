@@ -31,7 +31,7 @@ const PAGE_MARK = {
   "Access Management": ".family-card",
   "Security Events": ".se-grid .se-table-card",
   Analytics: ".an-trend-card",
-  Settings: ".interim-settings .am-settings-card",
+  Settings: ".st-grid .st-access-card",
 };
 const noAssistantLinks = () =>
   page.evaluate(() => ![...document.querySelectorAll("a[href], button")].some((el) => /ai-assistant|AI Assistant/i.test((el.getAttribute("href") ?? "") + el.textContent)));
@@ -63,10 +63,10 @@ check("Dashboard quick action 'AI Event Analysis' opens Security Events", (await
 const settingsText = async () => {
   await page.locator("nav a", { hasText: "Settings" }).click();
   await page.waitForTimeout(1500);
-  return page.locator(".am-settings-card").textContent();
+  return page.locator(".st-access-card").textContent();
 };
 const st = await settingsText();
-check("Settings holds Face Recognition, Manual Override and Auto Lock", /Face Recognition/.test(st) && /Manual Override/.test(st) && /Auto Lock/.test(st));
+check("Settings holds Face Recognition, Manual Override and Automatic Relock", /Face Recognition/.test(st) && /Manual Override/.test(st) && /Automatic Relock/.test(st));
 
 check("No page errors", errors.length === 0, errors.join(" | "));
 console.log(JSON.stringify({ results }, null, 1));

@@ -214,11 +214,11 @@ await page.waitForTimeout(1500);
 const s0 = await apiGet("/api/access/settings");
 await page.getByLabel("Seconds before the door relocks").selectOption("10");
 await page.waitForTimeout(800);
-await page.getByRole("switch", { name: "Face Recognition access" }).click();
+await page.getByRole("switch", { name: "Face Recognition access", exact: true }).click();
 await page.waitForTimeout(800);
 const s1 = await apiGet("/api/access/settings");
-const faceOffText = await page.locator(".am-settings-card").textContent();
-await page.getByRole("switch", { name: "Face Recognition access" }).click();
+const faceOffText = await page.locator(".st-access-card").textContent();
+await page.getByRole("switch", { name: "Face Recognition access", exact: true }).click();
 await page.waitForTimeout(800);
 const s2 = await apiGet("/api/access/settings");
 check("Auto Lock seconds saved in backend", s0.relock_seconds === 5 && s1.relock_seconds === 10 && (await apiGet("/api/door")).relock_seconds === 10, `${s0.relock_seconds} -> ${s1.relock_seconds}`);
@@ -240,11 +240,11 @@ await page.waitForTimeout(1500);
 await snap("after-override");
 
 // manual override off -> link hidden, backend refuses
-await page.getByRole("switch", { name: "Manual Override" }).click();
+await page.getByRole("switch", { name: "Manual Override", exact: true }).click();
 await page.waitForTimeout(800);
 const refused = await page.request.post(`${base}/api/access/manual-unlock`, { headers: { Authorization: `Bearer ${TOKEN}` }, data: { note: "should be refused" } });
 check("Manual Override off: backend refuses manual unlock", refused.status() === 409 && (await page.getByRole("button", { name: "Unlock now…" }).count()) === 0, `HTTP ${refused.status()}`);
-await page.getByRole("switch", { name: "Manual Override" }).click();
+await page.getByRole("switch", { name: "Manual Override", exact: true }).click();
 await page.waitForTimeout(800);
 
 // auto relock after 10 s
@@ -276,7 +276,7 @@ check("Time filter re-fetches statistics", (await page.locator('[data-testid="an
 await snap("analytics");
 await page.locator("nav a", { hasText: "Settings" }).click();
 await page.waitForTimeout(1500);
-await snap("settings-interim");
+await snap("settings");
 await page.locator("nav a", { hasText: "Access Management" }).click();
 await page.waitForTimeout(1500);
 await snap("page-final");

@@ -13,6 +13,10 @@ import type {
   SecurityEventsPage,
   SecurityRange,
   SecuritySummaryDto,
+  SettingsDto,
+  AlertPrefsDto,
+  CameraPrefsDto,
+  TestNotificationResult,
   StatsRange,
   SystemStatusDto,
 } from "./types";
@@ -166,7 +170,32 @@ export const api = {
   // Page 5: Analytics (read-only)
   analytics: (range: SecurityRange, signal?: AbortSignal) => get<AnalyticsDto>(`/api/analytics?range=${range}`, signal),
   analyticsExport: (range: SecurityRange) => download(`/api/analytics/export.csv?range=${range}`, "analytics.csv"),
+
+  // Page 6: Settings. Every change goes through admin() (admin token) and returns the saved values.
+  settings: (signal?: AbortSignal) => get<SettingsDto>("/api/settings", signal),
+  updateAlertPrefs: (changes: Partial<Omit<AlertPrefsDto, "levels" | "cooldown_seconds_range">>) => admin<AlertPrefsDto>("PATCH", "/api/settings/alerts", changes),
+  updateCameraPrefs: (changes: { frame_rate: number }) => admin<CameraPrefsDto>("PATCH", "/api/settings/camera", changes),
+  adminCheck: () => admin<{ ok: true }>("GET", "/api/settings/admin-check"),
+  lockDoor: () => admin<DoorDto>("POST", "/api/door/lock", { reason: "from Settings" }),
+  testNotification: () => admin<TestNotificationResult>("POST", "/api/notifications/test"),
 };
+
+/**
+ * Can this page use the backend? A normal (CORS) request to GET /api/health, so the answer matches what the
+ * pages can actually load: a page opened from a file, which the backend does not allow, counts as offline.
+ */
+export async function pingBackend(timeoutMs = 4000): Promise<boolean> {
+  const ctl = new AbortController();
+  const t = window.setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const res = await fetch(apiBase() + "/api/health", { cache: "no-store", signal: ctl.signal });
+    return res.ok;
+  } catch {
+    return false;
+  } finally {
+    window.clearTimeout(t);
+  }
+}
 
 /** Subscribes to /ws/events with automatic reconnect. Returns an unsubscribe function. */
 export function subscribeEvents(onEvent: (e: EventDto) => void, onState: (connected: boolean) => void): () => void {

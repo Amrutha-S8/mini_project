@@ -3,7 +3,7 @@ import { Header } from "./components/Header";
 import { AccessOverviewCard, QuickActionsCard, RecentActivityCard, SecurityStatusCard, TotalEventsCard } from "./components/Cards";
 import { LiveMonitoring } from "./pages/LiveMonitoring";
 import { AccessManagement } from "./pages/AccessManagement";
-import { InterimSettings } from "./pages/Interim";
+import { Settings } from "./pages/Settings";
 import { Analytics } from "./pages/Analytics";
 import { SecurityEvents } from "./pages/SecurityEvents";
 import { HologramStage } from "./scene/HologramStage";
@@ -49,9 +49,9 @@ export function App() {
               <Analytics />
             </div>
           ) : route === "settings" ? (
-            <div class="interim-grid interim-settings">
+            <div class="st-grid">
               <Header title={title} theme={theme} onThemeChange={setTheme} showPreviewChip={false} titleIcon="settings" />
-              <InterimSettings />
+              <Settings theme={theme} onThemeChange={setTheme} />
             </div>
           ) : (
           <div class="main-grid">
