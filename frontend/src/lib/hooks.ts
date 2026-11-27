@@ -18,6 +18,12 @@ export function parseRoute(hash: string): RouteId {
   return (routes.find((r) => r.id === id)?.id ?? "dashboard") as RouteId;
 }
 
+/** Query part of the hash, e.g. "#/security-events?event=12" -> { event: "12" }. */
+export function parseQuery(hash: string): Record<string, string> {
+  const i = hash.indexOf("?");
+  return i < 0 ? {} : Object.fromEntries(new URLSearchParams(hash.slice(i + 1)));
+}
+
 function readHash(): string {
   try {
     return window.location.hash;
@@ -33,16 +39,24 @@ function readHash(): string {
  * `history.pushState` changes the URL without a reload; if it is not allowed, the in-memory route still works.
  */
 let current: RouteId = parseRoute(readHash());
+let currentQuery: Record<string, string> = parseQuery(readHash());
 const listeners = new Set<(r: RouteId) => void>();
+const queryListeners = new Set<(q: Record<string, string>) => void>();
 
-function setCurrent(next: RouteId) {
-  if (next === current) return;
+function setCurrent(next: RouteId, query: Record<string, string> = {}) {
+  const queryChanged = JSON.stringify(query) !== JSON.stringify(currentQuery);
+  if (next === current && !queryChanged) return;
+  const routeChanged = next !== current;
   current = next;
-  listeners.forEach((l) => l(next));
+  currentQuery = query;
+  if (routeChanged) listeners.forEach((l) => l(next));
+  if (queryChanged) queryListeners.forEach((l) => l(query));
 }
 
-export function navigate(id: RouteId) {
-  const next = `#/${id}`;
+/** Go to a page. `query` (optional) tells the page what to show, e.g. { event: "12" } on Security Events. */
+export function navigate(id: RouteId, query?: Record<string, string>) {
+  const qs = query && Object.keys(query).length ? `?${new URLSearchParams(query)}` : "";
+  const next = `#/${id}${qs}`;
   if (readHash() !== next) {
     try {
       window.history.pushState(null, "", next);
@@ -50,12 +64,12 @@ export function navigate(id: RouteId) {
       /* URL not writable here (opaque origin); the in-memory route below is enough */
     }
   }
-  setCurrent(id);
+  setCurrent(id, query ?? {});
 }
 
 if (typeof window !== "undefined") {
   // Back/forward buttons and links typed into the address bar.
-  const sync = () => setCurrent(parseRoute(readHash()));
+  const sync = () => setCurrent(parseRoute(readHash()), parseQuery(readHash()));
   window.addEventListener("hashchange", sync);
   window.addEventListener("popstate", sync);
 }
@@ -70,6 +84,29 @@ export function useRoute(): RouteId {
     };
   }, []);
   return route;
+}
+
+/** Drop the query from the URL (e.g. after the linked event was closed) without adding a history entry. */
+export function clearRouteQuery() {
+  if (!Object.keys(currentQuery).length) return;
+  try {
+    window.history.replaceState(null, "", `#/${current}`);
+  } catch {
+    /* URL not writable here */
+  }
+  setCurrent(current, {});
+}
+
+export function useRouteQuery(): Record<string, string> {
+  const [query, setQuery] = useState<Record<string, string>>(currentQuery);
+  useEffect(() => {
+    queryListeners.add(setQuery);
+    setQuery(currentQuery);
+    return () => {
+      queryListeners.delete(setQuery);
+    };
+  }, []);
+  return query;
 }
 
 /* ---------- Live clock ---------- */

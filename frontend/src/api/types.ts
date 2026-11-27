@@ -81,7 +81,8 @@ export type EventType =
   | "notification_not_configured"
   | "enrollment"
   | "settings"
-  | "system";
+  | "system"
+  | "security_alert";
 
 export interface EventDto {
   id: number;
@@ -168,4 +169,79 @@ export interface AccessSettingsDto {
   auto_relock_enabled: boolean;
   relock_seconds: number;
   relock_seconds_range: [number, number];
+}
+
+/* ---------- Page 4: Security Events ---------- */
+
+export type SecurityRange = "24h" | "7d" | "30d" | "all";
+export type SecurityCategory = "all" | "access" | "suspicious" | "alerts" | "notifications";
+
+/** An event from /api/security/events (an EventDto plus the decision's current HOLD state). */
+export interface SecurityEventDto extends EventDto {
+  hold_state?: "pending" | "resolved" | "expired" | null;
+  /** notification events: the message of the alert they were sent for */
+  for_message?: string;
+}
+
+export interface SecurityEventsPage {
+  range: SecurityRange;
+  category: SecurityCategory;
+  items: SecurityEventDto[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export interface SecuritySummaryDto {
+  range: SecurityRange;
+  total: number;
+  authorized: number;
+  denied: number;
+  suspicious: number;
+  hold: number;
+  pending_holds: number;
+}
+
+export type FindingSeverity = "low" | "medium" | "high";
+
+export interface SecurityFinding {
+  fingerprint: string;
+  kind: string;
+  severity: FindingSeverity;
+  title: string;
+  explanation: string;
+  recommendation: string;
+  points: string[];
+  first_at: number;
+  last_at: number;
+  count: number;
+  member_id: number | null;
+  member_name: string | null;
+  decision_ids: number[];
+  event_ids: number[];
+  /** events in the feed that show this finding's evidence (decision events + linked events) */
+  evidence_events?: number[];
+}
+
+export interface SecurityAnalysisDto {
+  range: SecurityRange;
+  generated_at: number;
+  advisory_only: true;
+  method: string;
+  threat_level: FindingSeverity | "none";
+  findings: SecurityFinding[];
+  summary: SecuritySummaryDto & { findings: number; by_severity: Record<FindingSeverity, number> };
+}
+
+export interface SecurityEventDetail {
+  event: SecurityEventDto;
+  decision: AccessDecisionRow | null;
+  chain: AccessDecisionRow[];
+  evidence: { event_id: number; message: string; created_at: number } | null;
+  notifications: EventDto[];
+  door: EventDto[];
+  findings: SecurityFinding[];
+  /** plain-language reading of the similarity, written by the backend (the browser holds no thresholds) */
+  similarity_note?: string;
+  hold_timeout_s: number;
 }

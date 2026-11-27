@@ -29,6 +29,7 @@ EVENT_TYPES = {
     "notification_not_configured",
     "enrollment",
     "system",
+    "security_alert",  # advisory finding from app.security.analysis (never an access decision)
 }
 SEVERITIES = {"info", "warning", "critical"}
 

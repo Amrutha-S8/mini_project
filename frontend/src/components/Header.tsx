@@ -1,20 +1,20 @@
 import { useCallback, useRef, useState } from "preact/hooks";
 import { Icon, type IconName } from "./Icon";
-import { formatClock, useClock, useDismiss, type Theme } from "../lib/hooks";
-import { formatAgo, type PreviewNotification } from "../data/preview";
+import { formatClock, navigate, useClock, useDismiss, type Theme } from "../lib/hooks";
+import { useAlerts } from "../events/alerts";
+import { BADGE_COLOR, eventRow, fmtEventTime, isUnread } from "../events/logic";
 
 interface HeaderProps {
   title: string;
   theme: Theme;
   onThemeChange: (t: Theme) => void;
-  notifications: PreviewNotification[];
   /** Pages showing real backend data hide the page-level "Preview data" chip. */
   showPreviewChip?: boolean;
   /** Optional icon inside the title pill (Access Management). Dashboard and Live Monitoring pass none. */
   titleIcon?: IconName;
 }
 
-export function Header({ title, theme, onThemeChange, notifications, showPreviewChip = true, titleIcon }: HeaderProps) {
+export function Header({ title, theme, onThemeChange, showPreviewChip = true, titleIcon }: HeaderProps) {
   const now = useClock();
   return (
     <header class="header-area relative col-span-3 flex items-start justify-between">
@@ -41,83 +41,105 @@ export function Header({ title, theme, onThemeChange, notifications, showPreview
       </div>
 
       <div class="flex items-center gap-26 pt-20 pr-13">
-        <Notifications items={notifications} />
+        <Notifications />
         <ThemeSelector theme={theme} onChange={onThemeChange} />
       </div>
     </header>
   );
 }
 
-function Notifications({ items }: { items: PreviewNotification[] }) {
+function Notifications() {
   const [open, setOpen] = useState(false);
-  const [unread, setUnread] = useState(() => new Set(items.map((n) => n.id)));
+  const alerts = useAlerts();
   const ref = useRef<HTMLDivElement>(null);
   const close = useCallback(() => setOpen(false), []);
   useDismiss(open, ref, close);
-
-  const toneColor = { ok: "bg-ok", bad: "bg-bad", hold: "bg-hold" } as const;
+  const now = useClock().getTime();
+  const rows = (alerts.items ?? []).map((e) => ({ e, v: eventRow(e) }));
+  const unread = rows.filter(({ e }) => isUnread(e.id, alerts.read)).length;
+  const go = (query: Record<string, string>) => {
+    setOpen(false);
+    navigate("security-events", { ...query, n: String(Date.now()) }); // n: reopen even if the same entry was opened before
+  };
 
   return (
     <div class="relative" ref={ref}>
       <button
         type="button"
         class="relative grid h-30 w-30 cursor-pointer place-items-center rounded-full border-0 bg-transparent transition-transform hover:scale-110"
-        aria-label={`Notifications, ${unread.size} unread`}
+        aria-label={alerts.error ? "Notifications, backend offline" : `Notifications, ${unread} unread`}
         aria-expanded={open}
         aria-haspopup="dialog"
         onClick={() => setOpen((o) => !o)}
       >
         <Icon name="bell" size="1.375rem" class="glow-icon" strokeWidth={2.2} />
-        {unread.size > 0 && (
-          <span class="absolute -top-3 -right-2 grid h-14 min-w-14 place-items-center rounded-full bg-bad px-3 text-9 leading-none font-bold text-white shadow-[0_0_0.5rem_rgba(255,61,94,0.9)]">
-            {unread.size}
+        {unread > 0 && (
+          <span class="absolute -top-3 -right-2 grid h-14 min-w-14 place-items-center rounded-full bg-bad px-3 text-9 leading-none font-bold text-white shadow-[0_0_0.5rem_rgba(255,61,94,0.9)]" data-testid="bell-count">
+            {unread > 9 ? "9+" : unread}
           </span>
         )}
       </button>
 
       {open && (
-        <div role="dialog" aria-label="Notifications" class="menu pop absolute top-38 right-0 z-30 w-260 rounded-12 p-10">
+        <div role="dialog" aria-label="Notifications" class="menu pop absolute top-38 right-0 z-30 w-280 rounded-12 p-10">
           <div class="mb-8 flex items-center justify-between px-4">
-            <span class="text-13 font-semibold">Notifications</span>
-            <span class="preview-chip rounded-full px-6 py-1 text-9 font-semibold uppercase">Preview</span>
+            <span class="text-13 font-semibold">Security Alerts</span>
+            <span class="text-10 text-(color:--text-muted)">from the backend</span>
           </div>
-          <ul class="m-0 flex list-none flex-col gap-4 p-0">
-            {items.map((n) => {
-              const isUnread = unread.has(n.id);
-              return (
-                <li key={n.id}>
-                  <button
-                    type="button"
-                    class="flex w-full cursor-pointer items-start gap-8 rounded-8 border-0 bg-transparent px-6 py-6 text-left hover:bg-[rgba(70,140,255,0.15)]"
-                    onClick={() =>
-                      setUnread((s) => {
-                        const next = new Set(s);
-                        next.delete(n.id);
-                        return next;
-                      })
-                    }
-                  >
-                    <span class={`status-dot mt-4 h-7 w-7 shrink-0 rounded-full ${toneColor[n.tone]}`} />
-                    <span class="flex-1">
-                      <span class={`block text-12 ${isUnread ? "font-semibold" : "font-normal opacity-70"}`}>{n.title}</span>
-                      <span class="block text-10 text-(color:--text-muted)">
-                        {n.detail} · {formatAgo(n.minutesAgo)}
+          {alerts.error ? (
+            <p class="m-0 px-6 py-8 text-11 leading-relaxed text-(color:--text-muted)" role="status">
+              {alerts.error}: alerts can't be loaded. Real alerts appear here once the backend is running.
+            </p>
+          ) : alerts.items === null ? (
+            <p class="m-0 px-6 py-8 text-11 text-(color:--text-muted)">Loading alerts…</p>
+          ) : rows.length === 0 ? (
+            <p class="m-0 px-6 py-8 text-11 text-(color:--text-muted)" role="status">No security alerts in the last 30 days.</p>
+          ) : (
+            <ul class="m-0 flex max-h-280 list-none flex-col gap-2 overflow-y-auto p-0">
+              {rows.map(({ e, v }) => {
+                const isNew = isUnread(e.id, alerts.read);
+                return (
+                  <li key={e.id}>
+                    <button
+                      type="button"
+                      class="flex w-full cursor-pointer items-start gap-8 rounded-8 border-0 bg-transparent px-6 py-6 text-left hover:bg-[rgba(70,140,255,0.15)]"
+                      data-alert-id={e.id}
+                      onClick={() => {
+                        alerts.markRead(e.id);
+                        go({ event: String(e.id) });
+                      }}
+                    >
+                      <span class="status-dot mt-4 h-7 w-7 shrink-0 rounded-full" style={{ background: BADGE_COLOR[v.badge], color: BADGE_COLOR[v.badge] }} />
+                      <span class="min-w-0 flex-1">
+                        <span class={`block truncate text-12 ${isNew ? "font-semibold" : "font-normal opacity-70"}`}>{v.title}</span>
+                        <span class="block truncate text-10 text-(color:--text-muted)">
+                          {v.who !== "–" ? `${v.who} · ` : ""}{fmtEventTime(v.at, now)}
+                        </span>
                       </span>
-                    </span>
-                    {isUnread && <span class="mt-4 h-6 w-6 rounded-full bg-cyan" aria-label="unread" />}
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-          <button
-            type="button"
-            class="mt-8 w-full cursor-pointer rounded-8 border border-(color:--card-border) bg-transparent py-6 text-11 font-medium hover:bg-[rgba(70,140,255,0.15)] disabled:cursor-default disabled:opacity-50"
-            disabled={unread.size === 0}
-            onClick={() => setUnread(new Set())}
-          >
-            Mark all as read
-          </button>
+                      {isNew && <span class="mt-4 h-6 w-6 shrink-0 rounded-full bg-cyan" aria-label="unread" />}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+          <div class="mt-8 flex gap-6">
+            <button
+              type="button"
+              class="flex-1 cursor-pointer rounded-8 border border-(color:--card-border) bg-transparent py-6 text-11 font-medium hover:bg-[rgba(70,140,255,0.15)] disabled:cursor-default disabled:opacity-50"
+              disabled={unread === 0}
+              onClick={() => alerts.markAllRead()}
+            >
+              Mark all as read
+            </button>
+            <button
+              type="button"
+              class="flex-1 cursor-pointer rounded-8 border border-(color:--card-border) bg-transparent py-6 text-11 font-medium hover:bg-[rgba(70,140,255,0.15)]"
+              onClick={() => go({ tab: "alerts" })}
+            >
+              View all alerts
+            </button>
+          </div>
         </div>
       )}
     </div>

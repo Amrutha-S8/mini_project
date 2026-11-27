@@ -89,6 +89,10 @@ class Notifier:
             # a manual-override unlock is security-relevant even when the homeowner did it
             key = f"override:{event.get('decision_id')}"
             text = f"Smart Home Security: door unlocked by MANUAL OVERRIDE ({_fmt(event['created_at'])})."
+        elif etype == "security_alert" and event.get("severity") == "critical":
+            # high-severity analysis finding, e.g. repeated failed attempts (advisory: it cannot change access)
+            key = f"alert:{(event.get('data') or {}).get('fingerprint')}"
+            text = f"Smart Home Security alert: {event['message']} ({_fmt(event['created_at'])})."
         else:
             return
         now = self.clock()

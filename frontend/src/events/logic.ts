@@ -1,0 +1,181 @@
+/**
+ * Security Events display logic (pure functions, unit-tested in tests/security-logic.test.ts).
+ * Everything here describes records that the backend already stored; nothing is invented.
+ */
+import type { IconName } from "../components/Icon";
+import type { EventDto, FindingSeverity, SecurityCategory, SecurityEventDto } from "../api/types";
+
+export type StatusBadge = "ALLOW" | "DENY" | "HOLD" | "ALERT" | "WARN" | "INFO";
+
+export interface EventRowView {
+  id: number;
+  at: number; // ms
+  title: string;
+  icon: IconName;
+  badge: StatusBadge;
+  who: string;
+  details: string;
+  /** a HOLD that is still waiting for the homeowner */
+  pending: boolean;
+}
+
+export const BADGE_COLOR: Record<StatusBadge, string> = {
+  ALLOW: "#1fd68c",
+  DENY: "#ff3d5e",
+  HOLD: "#ffb020",
+  ALERT: "#b56cff",
+  WARN: "#ffc53d",
+  INFO: "#4aa8ff",
+};
+
+export const BADGE_ICON: Record<StatusBadge, IconName> = {
+  ALLOW: "circleCheck",
+  DENY: "circleX",
+  HOLD: "circlePause",
+  ALERT: "triangleAlert",
+  WARN: "circleAlert",
+  INFO: "info",
+};
+
+export const TABS: { id: SecurityCategory; label: string; icon: IconName }[] = [
+  { id: "all", label: "All Events", icon: "layoutGrid" },
+  { id: "access", label: "Access Decisions", icon: "circleCheck" },
+  { id: "suspicious", label: "Suspicious Activity", icon: "triangleAlert" },
+  { id: "alerts", label: "Alerts", icon: "bell" },
+  { id: "notifications", label: "Notifications", icon: "mail" },
+];
+
+interface DecisionData {
+  outcome?: "ALLOW" | "DENY" | "HOLD";
+  kind?: "AUTO" | "MANUAL" | "TIMEOUT";
+  reason?: string;
+  member_id?: number | null;
+  member_name?: string | null;
+  similarity?: number | null;
+  parent_id?: number | null;
+}
+
+const cap = (s: string) => (s ? s[0].toUpperCase() + s.slice(1) : s);
+
+function decisionRow(e: SecurityEventDto, d: DecisionData) {
+  const reason = d.reason ?? e.message;
+  const sim = typeof d.similarity === "number" ? ` (${d.similarity.toFixed(2)})` : "";
+  const name = d.member_name ?? (d.member_id ? `Member #${d.member_id}` : null);
+  if (d.outcome === "ALLOW") {
+    if (d.kind === "MANUAL" && d.parent_id) return { title: "HOLD Approved", who: name ?? "Visitor", details: "Approved by homeowner", badge: "ALLOW" as const };
+    if (d.kind === "MANUAL") return { title: "Manual Override Unlock", who: "Homeowner", details: reason.replace(/^manual override by [^:]+:\s*/, "Reason: "), badge: "ALLOW" as const };
+    return { title: "Access Granted", who: name ?? "Family member", details: `Face recognized${sim}`, badge: "ALLOW" as const };
+  }
+  if (d.outcome === "DENY") {
+    if (d.kind === "TIMEOUT") return { title: "HOLD Expired", who: name ?? "Unknown Visitor", details: "Not answered in time", badge: "DENY" as const };
+    if (d.kind === "MANUAL") return { title: "HOLD Denied", who: name ?? "Unknown Visitor", details: "Denied by homeowner", badge: "DENY" as const };
+    if (!d.member_id) return { title: "Access Denied", who: "Unknown Visitor", details: `Face not recognized${sim}`, badge: "DENY" as const };
+    return { title: "Access Denied", who: name ?? "Member", details: cap(reason.replace(new RegExp(`^${escapeRe(name ?? "")}\\s*`), "")), badge: "DENY" as const };
+  }
+  const uncertain = reason.startsWith("recognition uncertain");
+  return {
+    title: "Access On Hold",
+    who: uncertain ? (name ? `Possibly ${name}` : "Unconfirmed face") : name ?? "Visitor",
+    details: uncertain ? `Recognition uncertain${sim}` : "Face access off: approval needed",
+    badge: "HOLD" as const,
+  };
+}
+
+function escapeRe(s: string) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function eventRow(e: SecurityEventDto): EventRowView {
+  const d = (e.data ?? {}) as Record<string, unknown>;
+  const base = { id: e.id, at: e.created_at * 1000, pending: false };
+  const sevBadge: StatusBadge = e.severity === "critical" ? "ALERT" : e.severity === "warning" ? "WARN" : "INFO";
+  const row = (title: string, who: string, details: string, badge: StatusBadge, icon?: IconName): EventRowView => ({
+    ...base, title, who, details, badge, icon: icon ?? BADGE_ICON[badge],
+  });
+  switch (e.type) {
+    case "access_decision": {
+      const r = decisionRow(e, d as DecisionData);
+      const pending = (d as DecisionData).outcome === "HOLD" && e.hold_state === "pending";
+      const details = (d as DecisionData).outcome === "HOLD" && e.hold_state && e.hold_state !== "pending" ? `${r.details} · ${e.hold_state}` : r.details;
+      return { ...row(r.title, r.who, details, r.badge), pending };
+    }
+    case "security_alert": {
+      const points = (d.points as string[] | undefined) ?? [];
+      const who = (d.member_name as string | null) ?? (["repeated_denied", "night_unknown"].includes(String(d.kind)) ? "Unknown Visitor" : "–");
+      return row(String(d.title ?? "Suspicious Activity"), who, points[0] ?? e.message, "ALERT", "shieldAlert");
+    }
+    case "unknown_person":
+      return row("Unknown Person Detected", "Unknown Visitor", e.camera_id ? `At ${e.camera_id}` : "At the camera", "ALERT");
+    case "recognition_uncertain": {
+      const sim = typeof d.similarity === "number" ? ` (${(d.similarity as number).toFixed(2)})` : "";
+      return row("Recognition Uncertain", "Unconfirmed face", `Similarity between thresholds${sim}`, "WARN");
+    }
+    case "notification_sent":
+      return row(`Alert Sent via ${String(d.channel ?? "").toUpperCase() === "SMS" ? "SMS" : "WhatsApp"}`, "Homeowner", e.for_message ?? "Homeowner notified", "INFO", "mail");
+    case "notification_failed":
+      return row("Alert Delivery Failed", "Homeowner", e.for_message ?? "Every channel failed", "WARN", "mail");
+    case "notification_not_configured":
+      return row("Alert Not Sent", "Homeowner", `WhatsApp/SMS not configured${e.for_message ? ` · ${e.for_message}` : ""}`, "WARN", "mail");
+    case "door_state": {
+      const unlocked = d.state === "UNLOCKED";
+      return row(unlocked ? "Door Unlocked" : "Door Locked", "Virtual door", e.message.replace(/^Door (locked|unlocked):\s*/i, ""), "INFO", unlocked ? "lockOpen" : "lock");
+    }
+    case "camera_connected":
+    case "camera_disconnected":
+    case "camera_error":
+      return row(e.type === "camera_connected" ? "Camera Connected" : e.type === "camera_error" ? "Camera Error" : "Camera Disconnected", e.camera_id ?? "Camera", e.message, sevBadge, "camera");
+    case "settings":
+      return row("Setting Changed", "Homeowner", `${String(d.key ?? "setting")}: ${String(d.old)} → ${String(d.new)}`, sevBadge, "settings");
+    case "enrollment":
+      return row("Enrollment", e.member_id ? `Member #${e.member_id}` : "–", e.message, sevBadge, "scanFace");
+    default:
+      return row(e.type === "system" ? (e.severity === "info" ? "System" : "System Warning") : cap(e.type.replace(/_/g, " ")), "System", e.message, sevBadge);
+  }
+}
+
+/** Same rule as the backend "alerts" category: what the header bell shows. */
+export function isAlert(e: Pick<EventDto, "type" | "severity">): boolean {
+  return (e.severity === "warning" || e.severity === "critical") && !["notification_not_configured", "notification_sent", "camera_disconnected"].includes(e.type);
+}
+
+/** Read state for the bell: everything up to `upTo` plus individually opened ids. */
+export interface ReadState {
+  upTo: number;
+  ids: number[];
+}
+
+export function isUnread(id: number, s: ReadState): boolean {
+  return id > s.upTo && !s.ids.includes(id);
+}
+
+export function markRead(s: ReadState, id: number): ReadState {
+  return isUnread(id, s) ? { upTo: s.upTo, ids: [...s.ids, id].slice(-200) } : s;
+}
+
+export function markAllRead(s: ReadState, ids: number[]): ReadState {
+  return { upTo: Math.max(s.upTo, ...ids), ids: [] };
+}
+
+export function pct(n: number, total: number): string {
+  return total > 0 ? `${Math.round((n / total) * 100)}%` : "";
+}
+
+export const SEVERITY_COLOR: Record<FindingSeverity | "none", string> = { high: "#ff3d5e", medium: "#ffb020", low: "#4aa8ff", none: "#1fd68c" };
+
+/** "14:35:12" today, "21 Nov 14:35" on other days. */
+export function fmtEventTime(ms: number, now: number): string {
+  const d = new Date(ms);
+  const sameDay = new Date(now).toDateString() === d.toDateString();
+  const time = d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", second: sameDay ? "2-digit" : undefined, hour12: false });
+  return sameDay ? time : `${d.toLocaleDateString("en-GB", { day: "2-digit", month: "short" })} ${time}`;
+}
+
+export function fmtFull(ms: number): string {
+  return new Date(ms).toLocaleString("en-GB", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+}
+
+export function pageWindow(page: number, pages: number, size = 5): number[] {
+  if (pages <= 0) return [];
+  const start = Math.max(1, Math.min(page - Math.floor(size / 2), pages - size + 1));
+  return Array.from({ length: Math.min(size, pages) }, (_, i) => start + i);
+}

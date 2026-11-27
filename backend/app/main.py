@@ -19,7 +19,7 @@ from datetime import datetime, timedelta
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import photos
@@ -28,6 +28,8 @@ from .access.door import VirtualDoor
 from .access.engine import AccessEngine, HoldError, OverrideError
 from .access.settings import AccessSettings, AccessSettingsStore, SettingsError
 from .camera import CameraService
+from .security import feed
+from .security.analysis import SecurityAnalyzer, attempt_counts
 from .config import Settings, load_settings
 from .db import Database, member_photo_file
 from .events import EventLog
@@ -96,6 +98,9 @@ def create_app(
     vision = VisionState()
     notifier = Notifier(settings, db, events, transport=notifier_transport, clock=clock)
     events.add_listener(notifier.on_event)
+    # advisory only: reads recorded decisions/events and logs security_alert events; it has no access to the door
+    analyzer = SecurityAnalyzer(db, events, settings.policy, clock=clock)
+    events.add_listener(analyzer.on_event)
     camera = CameraService(vision, gallery, engine, events, db, settings.snapshots_dir, clock=clock)
 
     def load_vision():
@@ -156,6 +161,7 @@ def create_app(
     app.state.settings, app.state.db, app.state.events, app.state.door = settings, db, events, door
     app.state.engine, app.state.gallery, app.state.vision, app.state.notifier, app.state.camera = engine, gallery, vision, notifier, camera
     app.state.load_vision = load_vision
+    app.state.analyzer = analyzer
     app.add_middleware(
         CORSMiddleware, allow_origins=list(settings.allowed_origins), allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
         allow_headers=["Authorization", "Content-Type"],
@@ -469,24 +475,7 @@ def create_app(
         authorized: final ALLOW · suspicious: unknown person denied · denied: other DENY · hold: still undecided.
         """
         since = _range_start(range)
-        rows = db.query(
-            """SELECT a.outcome, a.member_id,
-                      (SELECT c.outcome FROM access_decisions c WHERE c.parent_id = a.id ORDER BY c.id DESC LIMIT 1) AS final
-               FROM access_decisions a WHERE a.parent_id IS NULL AND a.created_at >= ?""",
-            (since,),
-        )
-        counts = {"authorized": 0, "denied": 0, "suspicious": 0, "hold": 0}
-        for r in rows:
-            final = r["final"] or r["outcome"]
-            if final == "ALLOW":
-                counts["authorized"] += 1
-            elif final == "HOLD":
-                counts["hold"] += 1
-            elif r["outcome"] == "DENY" and r["member_id"] is None:
-                counts["suspicious"] += 1
-            else:
-                counts["denied"] += 1
-        return {"range": range, "since": since, "until": clock(), "total": len(rows), **counts}
+        return {"range": range, "since": since, "until": clock(), **attempt_counts(db, since)}
 
     @app.post("/api/access/holds/{hold_id}/resolve", dependencies=[Depends(require_admin)])
     def resolve_hold(hold_id: int, body: HoldResolve):
@@ -539,6 +528,78 @@ def create_app(
         if path.parent != settings.snapshots_dir.resolve() or not path.is_file():
             raise HTTPException(404, "snapshot file missing")
         return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
+
+    # ------------------------------------------------------------ security events (read-only + advisory analysis)
+    RANGE_PATTERN = "^(24h|7d|30d|all)$"
+    CATEGORY_PATTERN = "^(" + "|".join(feed.CATEGORIES) + ")$"
+
+    def _since(rng: str) -> Optional[float]:
+        return None if rng == "all" else clock() - feed.RANGES[rng]
+
+    @app.get("/api/security/summary", dependencies=[Depends(require_reader)])
+    def security_summary(range: str = Query("24h", pattern=RANGE_PATTERN)):  # noqa: A002
+        since = _since(range)
+        pending = db.one("SELECT COUNT(*) AS n FROM access_decisions WHERE hold_state = 'pending'")["n"]
+        return {"range": range, "since": since, "until": clock(), **attempt_counts(db, since or 0), "pending_holds": pending}
+
+    @app.get("/api/security/analysis", dependencies=[Depends(require_reader)])
+    def security_analysis(range: str = Query("24h", pattern=RANGE_PATTERN)):  # noqa: A002
+        result = analyzer.analyze(_since(range) or 0)
+        _with_evidence(result["findings"])
+        return {"range": range, **result}
+
+    def _with_evidence(findings: list[dict]) -> list[dict]:
+        """Add the feed events that show each finding's evidence, so the page can open them."""
+        dids = sorted({d for f in findings for d in f.get("decision_ids") or []})
+        by_decision: dict[int, int] = {}
+        if dids:
+            for r in db.query(f"SELECT id, decision_id FROM events WHERE type = 'access_decision' AND decision_id IN ({','.join('?' * len(dids))})", tuple(dids)):
+                by_decision[r["decision_id"]] = r["id"]
+        for f in findings:
+            f["evidence_events"] = [by_decision[d] for d in f.get("decision_ids") or [] if d in by_decision] + list(f.get("event_ids") or [])
+        return findings
+
+    def _feed_args(category: str, member: Optional[str]):
+        if member is not None and not (member == "unknown" or member.isdigit()):
+            raise HTTPException(422, "member must be a member id or 'unknown'")
+        return category, member
+
+    @app.get("/api/security/events", dependencies=[Depends(require_reader)])
+    def security_events(range: str = Query("24h", pattern=RANGE_PATTERN), category: str = Query("all", pattern=CATEGORY_PATTERN),  # noqa: A002
+                        member: Optional[str] = None, page: int = Query(1, ge=1, le=100000), page_size: int = Query(7, ge=1, le=100),
+                        after_id: Optional[int] = None):
+        category, member = _feed_args(category, member)
+        return {"range": range, "category": category, **feed.list_events(db, category, _since(range), member, page, page_size, after_id)}
+
+    @app.get("/api/security/export.csv", dependencies=[Depends(require_reader)])
+    def security_export(range: str = Query("24h", pattern=RANGE_PATTERN), category: str = Query("all", pattern=CATEGORY_PATTERN),  # noqa: A002
+                        member: Optional[str] = None):
+        category, member = _feed_args(category, member)
+        body = feed.export_csv(db, category, _since(range), member)
+        name = f"security-events-{category}-{range}-{datetime.fromtimestamp(clock()).strftime('%Y%m%d-%H%M')}.csv"
+        return Response(body, media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+    @app.get("/api/security/events/{event_id}", dependencies=[Depends(require_reader)])
+    def security_event_detail(event_id: int):
+        detail = feed.event_detail(db, event_id)
+        if detail is None:
+            raise HTTPException(404, "event not found")
+        ev = detail["event"]
+        if ev["type"] == "security_alert":
+            detail["findings"] = [dict(ev["data"])] if ev.get("data") else []
+        else:
+            did = detail["decision"]["id"] if detail["decision"] else None
+            detail["findings"] = analyzer.findings_for(did, ev["id"], ev["created_at"])
+        _with_evidence(detail["findings"])
+        dec, pol = detail["decision"], settings.policy
+        if dec and dec["similarity"] is not None:
+            sim = dec["similarity"]
+            band = ("at or above the match threshold" if sim >= pol.match_threshold
+                    else "between the uncertain and match thresholds" if sim >= pol.uncertain_threshold else "below the uncertain threshold")
+            detail["similarity_note"] = (f"{sim:.2f}: {band} (match {pol.match_threshold:.2f}, uncertain {pol.uncertain_threshold:.2f}). "
+                                         "The thresholds are applied by AccessEngine.")
+        detail["hold_timeout_s"] = pol.hold_timeout_s
+        return detail
 
     # ------------------------------------------------------------ door
     @app.get("/api/door", dependencies=[Depends(require_reader)])

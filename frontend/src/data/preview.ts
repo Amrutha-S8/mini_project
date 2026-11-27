@@ -21,21 +21,12 @@ export interface RecentActivity {
   location: string;
 }
 
-export interface PreviewNotification {
-  id: string;
-  title: string;
-  detail: string;
-  minutesAgo: number;
-  tone: "ok" | "bad" | "hold";
-}
-
 export interface DashboardData {
   isPreview: true;
   securityStatus: { state: "secure" | "alert"; activeThreats: number };
   totalEvents: { count: number; changePercent: number; period: string };
   recentActivity: RecentActivity;
   access: AccessBreakdown[];
-  notifications: PreviewNotification[];
 }
 
 export const dashboardPreview: DashboardData = {
@@ -47,11 +38,6 @@ export const dashboardPreview: DashboardData = {
     { key: "allowed", label: "Allowed", count: 22, color: "#20F5A0" },
     { key: "denied", label: "Denied", count: 1, color: "#ff3d5e" },
     { key: "hold", label: "Hold", count: 1, color: "#ffc53d" },
-  ],
-  notifications: [
-    { id: "n1", title: "Face recognized", detail: "Front door camera", minutesAgo: 2, tone: "ok" },
-    { id: "n2", title: "Access on hold", detail: "Unknown visitor at gate", minutesAgo: 18, tone: "hold" },
-    { id: "n3", title: "Access denied", detail: "Garage keypad, 3 failed attempts", minutesAgo: 64, tone: "bad" },
   ],
 };
 

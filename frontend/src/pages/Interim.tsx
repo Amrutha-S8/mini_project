@@ -1,5 +1,5 @@
 /**
- * Interim views for Security Events (Page 4), Analytics (Page 5) and Settings (Page 6).
+ * Interim views for Analytics (Page 5) and Settings (Page 6).
  *
  * Those pages are not built yet. The access activity, statistics and access control settings cards that used
  * to sit on Access Management are shown here unchanged, so nothing that already worked is lost while the
@@ -9,7 +9,7 @@ import { useState } from "preact/hooks";
 import { Icon } from "../components/Icon";
 import { api } from "../api/client";
 import { Card, useAccessData } from "../access/shared";
-import { ActivityCard, ActivityDialog, OverrideDialog, SettingsCard, StatsCard } from "../access/sections";
+import { OverrideDialog, SettingsCard, StatsCard } from "../access/sections";
 import { AdminTokenDialog, Toasts, useToasts } from "../access/ui";
 
 function InterimNotice({ page, later }: { page: string; later: string }) {
@@ -21,19 +21,6 @@ function InterimNotice({ page, later }: { page: string; later: string }) {
         <span class="text-(color:--text-muted)">The card below moved here from Access Management and works with the real backend. {later}</span>
       </div>
     </Card>
-  );
-}
-
-export function InterimSecurityEvents() {
-  const d = useAccessData();
-  const [all, setAll] = useState(false);
-  return (
-    <>
-      <InterimNotice page="Security Events" later="The full event history, member filters, AI security analysis and notification history come with Page 4." />
-      <ActivityCard decisions={d.decisions} error={d.error} onViewAll={() => setAll(true)} />
-      {all && <ActivityDialog settings={d.settings} onClose={() => setAll(false)} onChanged={() => { d.loadDecisions(); d.loadStats(); }} />}
-      <AdminTokenDialog />
-    </>
   );
 }
 

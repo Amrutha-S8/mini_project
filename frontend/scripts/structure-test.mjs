@@ -29,7 +29,7 @@ const PAGE_MARK = {
   Dashboard: '[aria-label="Quick actions"]',
   "Live Monitoring": '[aria-label="Front door camera"]',
   "Access Management": ".family-card",
-  "Security Events": ".interim-security-events .am-activity-card",
+  "Security Events": ".se-grid .se-table-card",
   Analytics: ".interim-analytics .am-stats-card",
   Settings: ".interim-settings .am-settings-card",
 };

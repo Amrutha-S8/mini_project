@@ -6,6 +6,12 @@ import type {
   EventDto,
   MemberDto,
   MemberPhotoResult,
+  SecurityAnalysisDto,
+  SecurityCategory,
+  SecurityEventDetail,
+  SecurityEventsPage,
+  SecurityRange,
+  SecuritySummaryDto,
   StatsRange,
   SystemStatusDto,
 } from "./types";
@@ -147,6 +153,24 @@ export const api = {
     return get<{ items: EventDto[] }>(`/api/events?${q}`, signal).then((r) => r.items);
   },
   snapshotUrl: (eventId: number) => `${apiBase()}/api/events/${eventId}/snapshot`,
+
+  // Page 4: Security Events (all read-only; HOLD resolution uses resolveHold above)
+  securityEvents: (q: SecurityQuery & { page?: number; pageSize?: number }, signal?: AbortSignal) =>
+    get<SecurityEventsPage>(`/api/security/events?${securityParams(q, { page: String(q.page ?? 1), page_size: String(q.pageSize ?? 7) })}`, signal),
+  securitySummary: (range: SecurityRange, signal?: AbortSignal) => get<SecuritySummaryDto>(`/api/security/summary?range=${range}`, signal),
+  securityAnalysis: (range: SecurityRange, signal?: AbortSignal) => get<SecurityAnalysisDto>(`/api/security/analysis?range=${range}`, signal),
+  securityEvent: (id: number, signal?: AbortSignal) => get<SecurityEventDetail>(`/api/security/events/${id}`, signal),
+  securityExport: async (q: SecurityQuery): Promise<{ blob: Blob; filename: string }> => {
+    let res: Response;
+    try {
+      res = await fetch(`${apiBase()}/api/security/export.csv?${securityParams(q)}`, { headers: { Accept: "text/csv" } });
+    } catch {
+      throw new ApiError(0, "Backend offline");
+    }
+    if (!res.ok) throw new ApiError(res.status, await errorDetail(res));
+    const name = /filename="([^"]+)"/.exec(res.headers.get("content-disposition") ?? "")?.[1] ?? "security-events.csv";
+    return { blob: await res.blob(), filename: name };
+  },
 };
 
 /** Subscribes to /ws/events with automatic reconnect. Returns an unsubscribe function. */
@@ -181,4 +205,16 @@ export function subscribeEvents(onEvent: (e: EventDto) => void, onState: (connec
     window.clearTimeout(timer);
     ws?.close();
   };
+}
+
+export interface SecurityQuery {
+  range: SecurityRange;
+  category: SecurityCategory;
+  member?: string;
+}
+
+function securityParams(q: SecurityQuery, extra: Record<string, string> = {}): string {
+  const p = new URLSearchParams({ range: q.range, category: q.category, ...extra });
+  if (q.member) p.set("member", q.member);
+  return p.toString();
 }

@@ -12,8 +12,8 @@ smart-home-security/
 |---|---|
 | 1. Dashboard | Done (approved design, preview data, labelled `PREVIEW`) |
 | 2. Live Monitoring | Done. Connected to the backend |
-| 3. Access Management | Done, waiting for approval. Family members only: registration, photo upload, webcam capture, face enrollment, edit, remove |
-| 4. Security Events | Not built. Will hold the full event history, member filters, AI security analysis and notification history. Until then the route shows the access activity card (with HOLD resolution) moved from Page 3 |
+| 3. Access Management | Done, approved. Family members only: registration, photo upload, webcam capture, face enrollment, edit, remove |
+| 4. Security Events | Done, waiting for approval. Event history with tabs, member and time filters, CSV export, HOLD resolution, advisory security analysis with explanations, notification history. The header bell shows real backend alerts on every page |
 | 5. Analytics | Not built. Until then the route shows the access statistics card moved from Page 3 |
 | 6. Settings | Not built. Until then the route shows the access control settings card (Face Recognition, Manual Override, Auto Lock) moved from Page 3 |
 

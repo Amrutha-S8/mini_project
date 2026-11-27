@@ -42,6 +42,32 @@ A rejected socket is closed with code 1008.
 | GET | `/api/door` | reader | Virtual door state, including `auto_relock` and `relock_seconds` |
 | POST | `/api/door/lock` | admin | Lock the virtual door now. There is no direct door-unlock endpoint; see manual override above |
 | POST | `/api/notifications/test` | admin | Send a test WhatsApp/SMS message |
+| GET | `/api/security/events` | reader | Security Events feed. `?range=24h\|7d\|30d\|all&category=all\|access\|suspicious\|alerts\|notifications&member=<id>\|unknown&page&page_size(≤100)&after_id`. Returns `{items, total, page, page_size}`; decision events carry their current `hold_state`, notification events the `for_message` they were sent for. `alerts` also feeds the header bell |
+| GET | `/api/security/events/{id}` | reader | One event with its AccessEngine decision, the HOLD chain (HOLD → resolution/expiry), door changes, notifications, linked camera snapshot, `findings` that include it, and a backend-written `similarity_note` |
+| GET | `/api/security/summary` | reader | `?range=`. Attempt counts `{total, authorized, denied, suspicious, hold, pending_holds}` (same rules as `/api/access/stats`) |
+| GET | `/api/security/analysis` | reader | `?range=`. Advisory analysis: `{threat_level, findings[], summary, method, advisory_only: true}`. Each finding has `severity`, `title`, `explanation` (why it was flagged), `recommendation`, `points`, evidence `decision_ids`/`event_ids`/`evidence_events` |
+| GET | `/api/security/export.csv` | reader | Same filters as the feed, as CSV (max 10 000 rows). Cells starting with `= + - @` are prefixed with `'` so spreadsheets don't run them |
+
+All `/api/security/*` routes are read-only (GET), enforced by a test.
+
+### Security analysis (`app/security/analysis.py`)
+
+Deterministic pattern detection over recorded decisions and events. No model or network call is made. It flags
+and explains; it never decides access, never writes `access_decisions`, and does not import AccessEngine or the
+door. After each new decision, unknown person or failed notification it re-checks the last hour and logs new
+medium/high findings once as `security_alert` events; `high` ones are also sent to the homeowner by WhatsApp/SMS.
+
+| Finding | Severity | Rule |
+|---|---|---|
+| Repeated failed access attempts | high | ≥ 3 unknown faces denied within 10 min |
+| Unknown visitor at night | medium | unknown face denied between 23:00 and 05:00 (not already in a burst) |
+| Repeated uncertain recognition | medium | ≥ 3 HOLD decisions within 15 min |
+| Registered member denied | medium (≥ 2) / low | recognised member denied (deactivated, outside schedule) within 30 min |
+| Unusual access time | medium | member allowed at an hour that held ≤ 5 % of their visits in the previous 30 days (needs ≥ 10 visits) |
+| Alerts could not be delivered | medium | `notification_failed` events |
+| HOLD requests not answered | low | HOLDs that expired |
+| Door unlocked by manual override | low | every manual override |
+| WhatsApp/SMS not set up | low | alerts recorded as not sent |
 
 ## WebSocket `/ws/camera`
 

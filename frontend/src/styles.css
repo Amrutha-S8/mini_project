@@ -1130,3 +1130,189 @@ button {
   background: var(--c);
   box-shadow: 0 0 0.4rem var(--c);
 }
+
+/* ---------- Page 4: Security Events ---------- */
+.se-grid {
+  position: relative;
+  z-index: 1;
+  height: 100%;
+  box-sizing: border-box;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 16.5rem;
+  grid-template-rows: 4.375rem 1.75rem 3.25rem minmax(0, 1fr);
+  column-gap: 0.6875rem;
+  row-gap: 0.625rem;
+  padding: 0 0.9375rem 0.75rem;
+}
+.se-grid > .header-area,
+.se-grid > .se-toolbar,
+.se-grid > .se-stats {
+  grid-column: 1 / -1;
+}
+.se-grid button {
+  font: revert-layer;
+}
+.se-stats {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+.se-stat {
+  border-color: color-mix(in srgb, var(--c) 35%, var(--card-border, rgba(8, 123, 255, 0.5)));
+}
+.se-stat-icon {
+  color: var(--c);
+  background: color-mix(in srgb, var(--c) 16%, transparent);
+  box-shadow: 0 0 0.6rem color-mix(in srgb, var(--c) 35%, transparent);
+}
+.se-tab {
+  color: var(--text);
+  background: rgba(8, 40, 110, 0.35);
+  border: 0.0625rem solid rgba(8, 123, 255, 0.35);
+  transition: background 0.15s ease, box-shadow 0.15s ease;
+}
+.se-tab:hover {
+  background: rgba(8, 80, 200, 0.35);
+}
+.se-tab-on {
+  color: #fff;
+  background: linear-gradient(180deg, #1e7bff, #0b55d8);
+  border-color: #4aa8ff;
+  box-shadow: 0 0 0.7rem rgba(30, 123, 255, 0.6);
+}
+[data-theme="light"] .se-tab:not(.se-tab-on) {
+  background: rgba(235, 243, 255, 0.9);
+}
+.se-select {
+  height: 1.75rem;
+  font-size: 0.6875rem;
+}
+.se-table {
+  table-layout: fixed;
+  border-collapse: collapse;
+}
+.se-table th {
+  padding: 0.3rem 0.5rem;
+  text-align: left;
+  font-size: 0.625rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  border-bottom: 0.0625rem solid rgba(120, 160, 230, 0.25);
+}
+.se-table td {
+  height: 1.95rem;
+  padding: 0 0.5rem;
+  border-bottom: 0.0625rem solid rgba(120, 160, 230, 0.12);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.se-table td.se-status {
+  overflow: visible;
+  text-overflow: clip;
+}
+.se-row:hover td {
+  background: rgba(70, 140, 255, 0.1);
+}
+.se-row-btn {
+  color: inherit;
+  font-size: inherit;
+}
+.se-empty-row td {
+  height: auto;
+  white-space: normal;
+  border-bottom: 0;
+}
+.se-badge {
+  color: var(--c);
+  background: color-mix(in srgb, var(--c) 14%, transparent);
+  border: 0.0625rem solid color-mix(in srgb, var(--c) 60%, transparent);
+}
+.se-pending {
+  background: var(--c);
+  animation: blink 1.4s ease-in-out infinite;
+}
+.se-page {
+  display: grid;
+  place-items: center;
+  min-width: 1.25rem;
+  height: 1.25rem;
+  padding: 0 0.25rem;
+  border-radius: 0.3rem;
+  font-size: 0.625rem;
+  color: var(--text);
+  background: rgba(8, 40, 110, 0.35);
+  border: 0.0625rem solid rgba(8, 123, 255, 0.35);
+  cursor: pointer;
+}
+.se-page:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.se-page-on {
+  color: #fff;
+  background: #1e7bff;
+  border-color: #4aa8ff;
+}
+.se-ai-chip {
+  color: #9fd0ff;
+  border: 0.0625rem solid rgba(120, 180, 255, 0.7);
+  box-shadow: 0 0 0.5rem rgba(80, 160, 255, 0.5);
+}
+.se-ai-alert,
+.se-finding {
+  border: 0.0625rem solid color-mix(in srgb, var(--c) 70%, transparent);
+  background: color-mix(in srgb, var(--c) 10%, transparent);
+}
+button.se-ai-alert {
+  color: inherit;
+  font: inherit;
+}
+button.se-ai-alert:hover {
+  box-shadow: 0 0 0.7rem color-mix(in srgb, var(--c) 45%, transparent);
+}
+.se-ai-list li {
+  position: relative;
+  padding-left: 0.7rem;
+}
+.se-ai-list li::before {
+  content: "";
+  position: absolute;
+  left: 0.15rem;
+  top: 0.4rem;
+  width: 0.25rem;
+  height: 0.25rem;
+  border-radius: 50%;
+  background: #4aa8ff;
+}
+.se-hold {
+  border: 0.0625rem solid rgba(255, 176, 32, 0.7);
+  background: rgba(255, 176, 32, 0.08);
+}
+@media not ((min-width: 900px) and (min-aspect-ratio: 5/4)) {
+  .se-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+    padding: 0 0.75rem 1rem;
+  }
+  .se-toolbar {
+    flex-wrap: wrap;
+  }
+  .se-toolbar > div:first-child {
+    overflow-x: auto;
+  }
+  .se-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .se-stat {
+    min-height: 3.25rem;
+  }
+  .se-table-card,
+  .se-ai-card {
+    min-height: 20rem;
+  }
+}
+
+/* Header bell dropdown: keep its button text sizes on every page (base `button { font: inherit }` is unlayered) */
+.header-area [role="dialog"][aria-label="Notifications"] button {
+  font: revert-layer;
+}

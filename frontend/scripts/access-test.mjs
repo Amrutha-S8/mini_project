@@ -254,14 +254,15 @@ check("Door relocks automatically after the configured 10 s", (await apiGet("/ap
 // ---------------------------------------------------------------- 12-13. activity (Security Events) + statistics (Analytics)
 await page.locator("nav a", { hasText: "Security Events" }).click();
 await page.waitForTimeout(1500);
-check("Recent Access Activity (Security Events) shows the real record", /Door unlocked by manual override/.test(await page.locator(".am-activity-card").textContent()));
-await page.getByRole("button", { name: "View All" }).click();
-await page.waitForTimeout(800);
-await snap("view-all");
-check("View All lists recorded decisions", (await dialog().locator(".am-all-row").count()) >= 1);
+await page.getByRole("tab", { name: "Access Decisions" }).click();
+await page.waitForTimeout(1200);
+check("Security Events shows the manual override record", /Manual Override Unlock/.test(await page.locator(".se-table-card").textContent()));
+await page.locator("tr.se-row", { hasText: "Manual Override Unlock" }).first().click();
+await page.waitForTimeout(1000);
+check("Its detail shows the AccessEngine decision", /MANUAL|manual/.test(await page.locator('[data-testid="se-detail"]').textContent()));
+await snap("security-events");
 await page.keyboard.press("Escape");
 await page.waitForTimeout(500);
-await snap("security-events-interim");
 await page.locator("nav a", { hasText: "Analytics" }).click();
 await page.waitForTimeout(1500);
 const stats = await apiGet("/api/access/stats?range=today");

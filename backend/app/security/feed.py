@@ -1,0 +1,145 @@
+"""Security Events feed: read-only queries over the recorded `events` and `access_decisions` tables.
+
+Categories (tabs on the Security Events page):
+  all            every security-relevant event (per-frame camera chatter is left out)
+  access         every AccessEngine decision: ALLOW, DENY, HOLD, HOLD resolutions and expiries
+  suspicious     security alerts, unknown persons, uncertain recognition, unknown faces denied
+  alerts         warning/critical events the homeowner should look at (also feeds the header bell)
+  notifications  WhatsApp/SMS delivery history
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+from datetime import datetime
+from typing import Optional
+
+from ..db import Database
+from ..events import event_row
+
+CATEGORIES = ("all", "access", "suspicious", "alerts", "notifications")
+RANGES = {"24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400}
+NOISE = ("face_detected", "member_recognized")  # one per camera track; the decision row says the same thing
+NOTIFICATION_TYPES = ("notification_sent", "notification_failed", "notification_not_configured")
+UNKNOWN_DENY = "(type = 'access_decision' AND member_id IS NULL AND json_extract(data_json, '$.outcome') = 'DENY' AND json_extract(data_json, '$.kind') = 'AUTO')"
+
+CATEGORY_SQL = {
+    "all": f"type NOT IN ({','.join(repr(t) for t in NOISE)})",
+    "access": "type = 'access_decision'",
+    "suspicious": f"(type IN ('security_alert','unknown_person','recognition_uncertain') OR {UNKNOWN_DENY})",
+    "alerts": "(severity IN ('warning','critical') AND type NOT IN ('notification_not_configured','notification_sent','camera_disconnected'))",
+    "notifications": f"type IN ({','.join(repr(t) for t in NOTIFICATION_TYPES)})",
+}
+
+
+def _where(category: str, since: Optional[float], member: Optional[str], after_id: Optional[int] = None) -> tuple[str, list]:
+    if category not in CATEGORY_SQL:
+        raise ValueError(f"category must be one of {', '.join(CATEGORIES)}")
+    sql, params = [CATEGORY_SQL[category]], []
+    if since is not None:
+        sql.append("created_at >= ?")
+        params.append(since)
+    if after_id is not None:
+        sql.append("id > ?")
+        params.append(after_id)
+    if member:
+        if member == "unknown":
+            sql.append(f"(type IN ('unknown_person','recognition_uncertain') OR {UNKNOWN_DENY})")
+        elif member.isdigit():
+            sql.append("member_id = ?")
+            params.append(int(member))
+        else:
+            raise ValueError("member must be a member id or 'unknown'")
+    return " AND ".join(sql), params
+
+
+def _enrich(db: Database, items: list[dict]) -> list[dict]:
+    """Add each decision's current HOLD state and, for notifications, what the alert was about."""
+    dids = [e["decision_id"] for e in items if e["decision_id"]]
+    if dids:
+        rows = db.query(f"SELECT id, hold_state FROM access_decisions WHERE id IN ({','.join('?' * len(dids))})", tuple(dids))
+        state = {r["id"]: r["hold_state"] for r in rows}
+        for e in items:
+            if e["decision_id"]:
+                e["hold_state"] = state.get(e["decision_id"])
+    refs = [(e.get("data") or {}).get("for_event") for e in items if e["type"] in NOTIFICATION_TYPES]
+    refs = [r for r in refs if isinstance(r, int)]
+    if refs:
+        msgs = {r["id"]: r["message"] for r in db.query(f"SELECT id, message FROM events WHERE id IN ({','.join('?' * len(refs))})", tuple(refs))}
+        for e in items:
+            ref = (e.get("data") or {}).get("for_event")
+            if e["type"] in NOTIFICATION_TYPES and ref in msgs:
+                e["for_message"] = msgs[ref]
+    return items
+
+
+def list_events(db: Database, category: str, since: Optional[float], member: Optional[str], page: int, page_size: int,
+                after_id: Optional[int] = None) -> dict:
+    where, params = _where(category, since, member, after_id)
+    total = db.one(f"SELECT COUNT(*) AS n FROM events WHERE {where}", tuple(params))["n"]
+    rows = db.query(f"SELECT * FROM events WHERE {where} ORDER BY id DESC LIMIT ? OFFSET ?",
+                    tuple(params + [page_size, (page - 1) * page_size]))
+    return {"items": _enrich(db, [event_row(r) for r in rows]), "total": total, "page": page, "page_size": page_size}
+
+
+def event_detail(db: Database, event_id: int) -> Optional[dict]:
+    row = db.one("SELECT * FROM events WHERE id = ?", (event_id,))
+    if row is None:
+        return None
+    event = _enrich(db, [event_row(row)])[0]
+    decision = chain = None
+    if event["decision_id"]:
+        decision = db.one("SELECT * FROM access_decisions WHERE id = ?", (event["decision_id"],))
+    elif event["camera_id"] and (event.get("data") or {}).get("track_id") is not None:
+        # camera events (unknown person, uncertain) -> the AccessEngine decision made for the same tracked face
+        decision = db.one(
+            "SELECT * FROM access_decisions WHERE camera_id = ? AND track_id = ? AND parent_id IS NULL AND ABS(created_at - ?) < 600 "
+            "ORDER BY id LIMIT 1", (event["camera_id"], event["data"]["track_id"], event["created_at"]))
+    if decision:
+        root_id = decision["parent_id"] or decision["id"]
+        chain = db.query("SELECT * FROM access_decisions WHERE id = ? OR parent_id = ? ORDER BY id", (root_id, root_id))
+    # camera evidence for the same tracked face (the unknown_person event carries the snapshot)
+    evidence = None
+    track = (decision or {}).get("track_id") if decision else (event.get("data") or {}).get("track_id")
+    cam = (decision or {}).get("camera_id") if decision else event["camera_id"]
+    if track is not None and cam:
+        ev = db.one(
+            "SELECT * FROM events WHERE camera_id = ? AND json_extract(data_json, '$.track_id') = ? AND snapshot IS NOT NULL "
+            "AND ABS(created_at - ?) < 600 ORDER BY id DESC LIMIT 1", (cam, track, event["created_at"]))
+        if ev:
+            evidence = {"event_id": ev["id"], "message": ev["message"], "created_at": ev["created_at"]}
+    related_ids = [event_id] + ([decision["id"]] if decision else [])
+    notes = db.query(
+        "SELECT * FROM events WHERE type IN ('notification_sent','notification_failed','notification_not_configured') "
+        "AND json_extract(data_json, '$.for_event') = ? ORDER BY id", (event_id,))
+    door = []
+    if chain:
+        ids = [d["id"] for d in chain]
+        door = db.query(f"SELECT * FROM events WHERE type = 'door_state' AND decision_id IN ({','.join('?' * len(ids))}) ORDER BY id", tuple(ids))
+    return {"event": event, "decision": decision, "chain": chain or [], "evidence": evidence,
+            "notifications": [event_row(n) for n in notes], "door": [event_row(d) for d in door], "related_ids": related_ids}
+
+
+def _safe_cell(value) -> str:
+    """Neutralise spreadsheet formulas (CSV injection) in exported text."""
+    text = "" if value is None else str(value)
+    return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
+
+
+def export_csv(db: Database, category: str, since: Optional[float], member: Optional[str], limit: int = 10000) -> str:
+    where, params = _where(category, since, member)
+    rows = [event_row(r) for r in db.query(f"SELECT * FROM events WHERE {where} ORDER BY id DESC LIMIT ?", tuple(params + [limit]))]
+    _enrich(db, rows)
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["id", "time", "type", "severity", "outcome", "decision_kind", "member", "camera", "message", "hold_state"])
+    for e in rows:
+        d = e.get("data") or {}
+        w.writerow([_safe_cell(x) for x in (
+            e["id"], datetime.fromtimestamp(e["created_at"]).isoformat(timespec="seconds"), e["type"], e["severity"],
+            d.get("outcome") if e["type"] == "access_decision" else "", d.get("kind") if e["type"] == "access_decision" else "",
+            d.get("member_name") or (e["member_id"] or ""), e["camera_id"] or "", e["message"], e.get("hold_state") or "",
+        )])
+    return buf.getvalue()
+
