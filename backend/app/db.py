@@ -69,6 +69,10 @@ CREATE TABLE IF NOT EXISTS events (
   snapshot TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_events_time ON events(created_at);
+CREATE INDEX IF NOT EXISTS ix_events_type ON events(type, created_at);
+CREATE INDEX IF NOT EXISTS ix_decisions_hold ON access_decisions(hold_state);
+CREATE INDEX IF NOT EXISTS ix_decisions_parent ON access_decisions(parent_id);
+CREATE INDEX IF NOT EXISTS ix_faces_member ON face_embeddings(member_id);
 CREATE TABLE IF NOT EXISTS notifications (
   id INTEGER PRIMARY KEY,
   created_at REAL NOT NULL,

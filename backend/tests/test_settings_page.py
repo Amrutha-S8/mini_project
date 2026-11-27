@@ -38,6 +38,7 @@ def make_client(settings, clock, transport=None):
     # stop the background sender so tests process queued alerts deterministically with drain()
     app.state.notifier.stop()
     app.state.notifier._thread.join(2)
+    app.state.notifier.background_confirm, app.state.notifier.sleep = False, (lambda s: None)
     c.clock, c.settings, c.app_ = clock, settings, app
     return c
 

@@ -1,19 +1,22 @@
-# Smart Home Security – Page 1: Dashboard
+# Smart Home Security – frontend
 
-Front end only. All statistics are **preview data** (`src/data/preview.ts`) and are labelled "Preview" in the UI.
+Preact app for the six pages (Dashboard, Live Monitoring, Access Management, Security Events, Analytics, Settings).
+Every number comes from the backend; with the backend offline the pages say so. For real use, build it and open
+it through the backend: `http://127.0.0.1:8000` (see the main README and `docs/windows-setup.md`).
 
-## Run
+## Build and test
 
 ```bash
 bun install          # installs the vendored packages in ./vendor (works offline)
-bun run build        # type-check + Tailwind + bundle -> dist/
-bun run preview      # http://127.0.0.1:5173
+bun run build        # type-check + Tailwind + bundle -> dist/ (the backend serves this folder)
+bun test tests       # unit tests
+bun run preview      # static server on http://127.0.0.1:5173 (calls the backend on port 8000)
 ```
 
 Tailwind CSS v4 is compiled with the standalone CLI at `tools/tailwindcss` (not committed, about 109 MB).
 If that file is missing, the build falls back to `npx @tailwindcss/cli`.
 
-Browser check and screenshots: `node scripts/verify.mjs [url] [outDir]` (requires `playwright-core`).
+Browser tests (headless Chromium, `playwright-core`): `scripts/*-test.mjs`, each documented at the top of the file.
 
 ## Why the stack differs from the brief
 

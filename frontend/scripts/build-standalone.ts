@@ -1,11 +1,11 @@
 /**
- * Single-file build: the whole app (Dashboard + Live Monitoring) in one HTML file that opens by double-click.
+ * Single-file build: the whole app (all six pages) in one HTML file that opens by double-click, as an offline preview.
  * Run `bun run build` first (it produces dist/assets/app.css).
  *
  * Usage: bun run scripts/build-standalone.ts [outFile]
  *
- * Live Monitoring in this file still needs the backend running at http://127.0.0.1:8000
- * (or set localStorage "shs-api-base"). Without it the page says the backend is offline.
+ * Opened from disk (file://) the page cannot use the backend: the browser sends Origin "null", which the backend
+ * does not allow. Every page then says the backend is offline. For real use open http://127.0.0.1:8000.
  */
 import { readFile, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";

@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "Smart Home Security - Page 1: Dashboard (front end only, preview data).",
+  "description": "Smart Home Security - frontend for the six pages (served by the backend at http://127.0.0.1:8000).",
   "scripts": {
     "dev": "bun run scripts/build.ts --dev && bun run scripts/serve.ts",
     "build": "tsc --noEmit && bun run scripts/build.ts",

@@ -1,6 +1,12 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useMemo, useState } from "preact/hooks";
-import type { AccessBreakdown } from "../data/preview";
+
+export interface AccessBreakdown {
+  key: string;
+  label: string;
+  count: number;
+  color: string;
+}
 
 interface DonutChartProps {
   data: AccessBreakdown[];

@@ -3,7 +3,10 @@
 `Decision` objects are only ever created by `app.access.engine.AccessEngine` (through `_issue`), after
 the decision row has been written to the database. `VirtualDoor.unlock()` refuses anything that is not
 a sealed, recorded ALLOW decision. Nothing else in the code base (camera pipeline, notifier, frontend,
-AI security analysis on Security Events) can produce one; `tests/test_architecture.py` enforces that statically.
+AI security analysis on Security Events) can produce one; `tests/test_door_and_architecture.py` enforces that.
+
+The seal cannot be passed to the constructor or copied with `dataclasses.replace` (it is not an init field),
+and `VirtualDoor.unlock()` also re-reads the decision row from the database before unlocking.
 """
 
 from __future__ import annotations
@@ -48,7 +51,7 @@ class Decision:
     track_id: int | None
     parent_id: int | None
     actor: str
-    _seal: object = field(default=None, repr=False, compare=False)
+    _seal: object = field(default=None, init=False, repr=False, compare=False)
 
     def to_dict(self) -> dict:
         return {
@@ -69,7 +72,9 @@ class Decision:
 
 def _issue(**kwargs) -> Decision:
     """Only for use by AccessEngine after the decision has been persisted."""
-    return Decision(**kwargs, _seal=_SEAL)
+    d = Decision(**kwargs)
+    object.__setattr__(d, "_seal", _SEAL)
+    return d
 
 
 def is_sealed(decision: object) -> bool:

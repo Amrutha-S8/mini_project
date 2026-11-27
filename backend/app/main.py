@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import hmac
 import ipaddress
 import os
@@ -19,6 +20,7 @@ from datetime import datetime, timedelta
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
@@ -49,6 +51,81 @@ if not log.handlers:
     log.setLevel(logging.INFO)
     log.propagate = False
 API_VERSION = "1.0"
+
+_TOKEN_IN_TEXT = re.compile(r"(token=)[^&\s\"']+", re.IGNORECASE)
+
+
+class _RedactTokens(logging.Filter):
+    """uvicorn logs WebSocket paths with their query string; never let ?token=... reach the terminal or a log file."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+        except Exception:
+            return True
+        if "token=" in msg.lower():
+            record.msg, record.args = _TOKEN_IN_TEXT.sub(r"\1[redacted]", msg), ()
+        return True
+
+
+for _name in ("uvicorn.error", "uvicorn.access"):
+    logging.getLogger(_name).addFilter(_RedactTokens())
+
+
+class BodyLimit:
+    """Reject request bodies over `limit(path)` bytes before they are read (uploads are otherwise spooled
+    to disk before the admin check runs)."""
+
+    def __init__(self, app, limit: Callable[[str], int]):
+        self.app, self.limit = app, limit
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        limit = self.limit(scope.get("path", ""))
+        length = dict(scope.get("headers") or []).get(b"content-length")
+        if length is not None and (not length.isdigit() or int(length) > limit):
+            return await JSONResponse({"detail": f"request body too large (max {limit // 1_000_000} MB)"}, status_code=413)(scope, receive, send)
+        seen = 0
+
+        async def limited():
+            nonlocal seen
+            msg = await receive()
+            if msg["type"] == "http.request":
+                seen += len(msg.get("body", b""))
+                if seen > limit:
+                    return {"type": "http.disconnect"}  # stop reading a chunked body that grows past the limit
+            return msg
+
+        return await self.app(scope, limited, send)
+
+
+class TokenThrottle:
+    """After `max_failures` wrong admin tokens from one client within `window` seconds, refuse further tries
+    from that client until the window has passed."""
+
+    def __init__(self, clock: Callable[[], float], max_failures: int = 10, window: float = 300.0):
+        self.clock, self.max_failures, self.window = clock, max_failures, window
+        self._fails: dict[str, collections.deque] = {}
+        self._lock = threading.Lock()
+
+    def _recent(self, host: str) -> collections.deque:
+        q = self._fails.setdefault(host, collections.deque())
+        cutoff = self.clock() - self.window
+        while q and q[0] < cutoff:
+            q.popleft()
+        return q
+
+    def blocked(self, host: str) -> bool:
+        with self._lock:
+            return len(self._recent(host)) >= self.max_failures
+
+    def failed(self, host: str) -> bool:
+        """Record a failure. True when this failure starts a block (so it can be logged once)."""
+        with self._lock:
+            q = self._recent(host)
+            q.append(self.clock())
+            return len(q) == self.max_failures
 _HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
 
@@ -138,6 +215,9 @@ def create_app(
         log.info("database: %s", settings.db_path)
         log.info("frontend: %s", f"serving {settings.frontend_dist}" if dist_ok else f"NOT FOUND at {settings.frontend_dist} (API only)")
         log.info("admin token: %s", "set" if settings.admin_token else "NOT SET (admin endpoints return 503; see .env.example)")
+        if settings.admin_token and len(settings.admin_token) < 24:
+            log.warning("admin token is short (%d characters). Use: python -c \"import secrets; print(secrets.token_urlsafe(32))\"", len(settings.admin_token))
+        log.info("allowed hosts: %s", ", ".join(settings.allowed_hosts))
         ch = notifier.channels()
         log.info("notifications: %s", ", ".join(k for k, v in ch.items() if v) or "not configured")
         log.info("loading face recognition models...")
@@ -154,15 +234,20 @@ def create_app(
         notifier.stop()
 
     async def _housekeeping():
+        last_cleanup = time.time()
         while True:
             await asyncio.sleep(1.0)
             try:
                 door.tick()
                 await run_in_threadpool(engine.expire_holds)
+                if time.time() - last_cleanup > 3600:  # snapshot retention also applies to a long-running backend
+                    last_cleanup = time.time()
+                    await run_in_threadpool(cleanup_snapshots)
             except Exception:
                 log.exception("housekeeping failed")
 
-    app = FastAPI(title="Smart Home Security API", version=API_VERSION, lifespan=lifespan)
+    # No public /docs, /redoc or /openapi.json: the API description is in docs/api.md.
+    app = FastAPI(title="Smart Home Security API", version=API_VERSION, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.settings, app.state.db, app.state.events, app.state.door = settings, db, events, door
     app.state.engine, app.state.gallery, app.state.vision, app.state.notifier, app.state.camera = engine, gallery, vision, notifier, camera
     app.state.load_vision = load_vision
@@ -172,6 +257,13 @@ def create_app(
         CORSMiddleware, allow_origins=list(settings.allowed_origins), allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
         allow_headers=["Authorization", "Content-Type"],
     )
+    # Bodies: one photo (5 MB) plus form overhead; the multi-photo enrolment route allows up to 10 photos.
+    one_photo = settings.max_photo_bytes + 1_000_000
+    app.add_middleware(BodyLimit, limit=lambda path: one_photo * 10 if path.endswith("/faces") else one_photo)
+    # Only answer to the expected Host names (DNS rebinding protection). Added last, so it runs first.
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(settings.allowed_hosts))
+    throttle = TokenThrottle(clock)
+    app.state.throttle = throttle
 
     # ------------------------------------------------------------ auth
     def _token_ok(header: Optional[str]) -> bool:
@@ -187,10 +279,23 @@ def create_app(
         except ValueError:
             return False
 
+    def _client(conn) -> str:
+        return conn.client.host if conn.client else "unknown"
+
+    def _bad_token(host: str) -> None:
+        if throttle.failed(host):
+            log.warning("too many wrong admin tokens from %s: refusing tokens from it for %.0f s", host, throttle.window)
+            events.emit("system", "warning", f"Too many wrong admin tokens from {host}; further tries are refused for 5 minutes")
+
     def require_admin(request: Request):
         if not settings.admin_token:
             raise HTTPException(503, "admin endpoints disabled: set SHS_ADMIN_TOKEN in backend/.env")
-        if not _token_ok(request.headers.get("authorization")):
+        host, header = _client(request), request.headers.get("authorization")
+        if throttle.blocked(host):
+            raise HTTPException(429, "too many wrong admin tokens; try again in a few minutes")
+        if not _token_ok(header):
+            if header:  # a token was presented and it was wrong (a missing token is the normal "ask for it" case)
+                _bad_token(host)
             raise HTTPException(401, "admin token required", headers={"WWW-Authenticate": "Bearer"})
 
     def require_reader(request: Request):
@@ -204,7 +309,15 @@ def create_app(
         if origin is not None and origin not in settings.allowed_origins:
             return False  # blocks cross-site WebSocket hijacking from other web pages
         host = ws.client.host if ws.client else None
-        return _loopback(host) or _token_ok("Bearer " + (ws.query_params.get("token") or ""))
+        if _loopback(host):
+            return True
+        token = ws.query_params.get("token")
+        if not token or throttle.blocked(_client(ws)):
+            return False
+        if _token_ok("Bearer " + token):
+            return True
+        _bad_token(_client(ws))
+        return False
 
     # ------------------------------------------------------------ system
     @app.get("/api/health")
@@ -418,9 +531,11 @@ def create_app(
             raise HTTPException(422, "upload 1 to 10 images")
         results = []
         for f in files:
-            data = await f.read(settings.max_frame_bytes * 5 + 1)
-            if len(data) > settings.max_frame_bytes * 5:
-                results.append({"file": f.filename, "enrolled": False, "reason": "file larger than 10 MB"})
+            data = await f.read(settings.max_photo_bytes + 1)
+            try:
+                photos.validate(data, settings.max_photo_bytes)
+            except photos.PhotoError as e:
+                results.append({"file": f.filename, "enrolled": False, "reason": str(e)})
                 continue
             face, err = await _one_face(analyzer, data)
             if face is None:
@@ -775,7 +890,7 @@ def create_app(
     else:
         @app.get("/")
         def root():
-            return JSONResponse({"message": "Smart Home Security API. Frontend build not found; see README.", "docs": "/docs"})
+            return JSONResponse({"message": "Smart Home Security API. Frontend build not found; see README.", "docs": "docs/api.md"})
 
     return app
 

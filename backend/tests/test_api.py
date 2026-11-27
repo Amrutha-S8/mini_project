@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
-from conftest import FakeAnalyzer, frame
+from conftest import FakeAnalyzer, frame, photo
 
 ADMIN = {"Authorization": "Bearer test-admin-token"}
 ORIGIN = {"origin": "http://127.0.0.1:5173"}
@@ -28,7 +28,7 @@ def pkt(seq: int, data: bytes) -> bytes:
 
 def enroll(client, name="Amrutha S", who="amrutha"):
     m = client.post("/api/members", json={"name": name}, headers=ADMIN).json()
-    r = client.post(f"/api/members/{m['id']}/faces", files=[("files", ("a.jpg", frame(who), "image/jpeg"))], headers=ADMIN)
+    r = client.post(f"/api/members/{m['id']}/faces", files=[("files", ("a.jpg", photo(who), "image/jpeg"))], headers=ADMIN)
     assert r.status_code == 200 and r.json()["enrolled"] == 1, r.text
     return m
 
@@ -97,15 +97,16 @@ def test_member_crud_and_validation(client):
 def test_enrolment_rejects_bad_images(client):
     m = client.post("/api/members", json={"name": "A"}, headers=ADMIN).json()
     files = [
-        ("files", ("none.jpg", frame(), "image/jpeg")),
-        ("files", ("two.jpg", frame("amrutha", "ravi"), "image/jpeg")),
-        ("files", ("blurry.jpg", frame("amrutha", ok=False), "image/jpeg")),
+        ("files", ("none.jpg", photo(), "image/jpeg")),
+        ("files", ("two.jpg", photo("amrutha", "ravi"), "image/jpeg")),
+        ("files", ("blurry.jpg", photo("amrutha", ok=False), "image/jpeg")),
         ("files", ("broken.jpg", b"not an image", "image/jpeg")),
-        ("files", ("good.jpg", frame("amrutha"), "image/jpeg")),
+        ("files", ("good.jpg", photo("amrutha"), "image/jpeg")),
     ]
     r = client.post(f"/api/members/{m['id']}/faces", files=files, headers=ADMIN).json()
     assert [x["enrolled"] for x in r["results"]] == [False, False, False, False, True]
     assert "exactly one face" in r["results"][0]["reason"]
+    assert "unsupported image format" in r["results"][3]["reason"]  # validated like profile photos
 
 
 def test_enrolment_unavailable_without_models(make_settings, clock):

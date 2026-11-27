@@ -2,3 +2,5 @@ node_modules/
 dist/
 tools/tailwindcss
 .standalone/
+screenshots/
+Dashboard-standalone*.html

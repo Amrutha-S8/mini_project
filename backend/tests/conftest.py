@@ -101,9 +101,26 @@ def settings(tmp_path):
     return Settings(
         data_dir=tmp_path, db_path=tmp_path / "test.db", models_dir=tmp_path / "models", frontend_dist=tmp_path / "no-frontend",
         admin_token="test-admin-token", policy=AccessPolicy(), unlock_seconds=5.0,
+        allowed_hosts=("127.0.0.1", "localhost", "::1", "testserver"),  # TestClient sends Host: testserver
     )
 
 
 @pytest.fixture
 def make_settings(settings):
     return lambda **kw: replace(settings, **kw)
+
+
+@pytest.fixture(autouse=True)
+def _fake_photos_skip_reencoding(monkeypatch):
+    """Test 'photos' are JPEG magic + JSON for the FakeAnalyzer. With OpenCV installed (Windows target machine)
+    photos.clean would try to decode them; pass them through unchanged and re-encode only real images."""
+    from app import photos
+
+    real = photos.clean
+
+    def clean(data: bytes, kind: str):
+        if data[len(JPEG_MAGIC):len(JPEG_MAGIC) + 9] == b'{"faces":':
+            return data, photos.ALLOWED[kind]
+        return real(data, kind)
+
+    monkeypatch.setattr(photos, "clean", clean)

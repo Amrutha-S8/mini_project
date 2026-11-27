@@ -114,7 +114,9 @@ export function Settings({ theme, onThemeChange }: { theme: Theme; onThemeChange
         setBusy("test");
         try {
           const r = await api.testNotification();
-          if (r.status === "sent") toasts.push("ok", `Test message sent by ${r.channel?.toUpperCase()}.`);
+          // Twilio first only queues a message; "Last message" below updates when Twilio reports delivery
+          if (r.status === "accepted") toasts.push("ok", `Twilio accepted the test message for ${r.channel?.toUpperCase()}. Delivery is not confirmed yet; Last message updates when Twilio reports it.`, 10000);
+          else if (r.status === "delivered" || r.status === "sent") toasts.push("ok", `Test message ${r.status === "delivered" ? "delivered" : "sent, delivery not confirmed,"} by ${r.channel?.toUpperCase()}.`);
           else if (r.status === "not_configured") toasts.push("warn", "Not sent: WhatsApp/SMS is not configured. Add the Twilio values to backend/.env and restart the backend.", 10000);
           else toasts.push("bad", `Not sent: ${r.errors?.join(" · ") ?? "every channel failed"}`, 12000);
           d.load();

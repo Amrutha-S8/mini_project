@@ -3,12 +3,21 @@
 Runs on a background worker thread so the camera pipeline is never blocked by the network.
 If no credentials are configured, every alert is recorded as `not_configured` (never silently dropped).
 Notifications are informational only; they cannot change access state.
+
+Delivery is reported only as far as Twilio confirms it. Twilio answers a send with "queued", which is
+recorded as `accepted`. The notifier then asks Twilio for the message status and records:
+  delivered  Twilio confirmed delivery to the phone (or the message was read)
+  sent       Twilio handed it to the carrier / WhatsApp, but has not confirmed delivery
+  failed     Twilio reported failed / undelivered (WhatsApp failure falls back to SMS)
+  accepted   still queued when the check timed out (event `notification_unconfirmed`)
 """
 
 from __future__ import annotations
 
 import base64
+import json
 import logging
+import re
 import queue
 import threading
 import time
@@ -23,15 +32,19 @@ from .prefs import AlertPrefs
 
 log = logging.getLogger("shs.notify")
 
-Transport = Callable[[str, dict, tuple[str, str]], tuple[int, str]]
+# transport(url, form, auth): POST the form, or GET the url when form is None. Returns (HTTP status, body).
+Transport = Callable[[str, "dict | None", tuple[str, str]], tuple[int, str]]
+
+DELIVERED, SENT, FAILED = {"delivered", "read"}, {"sent"}, {"failed", "undelivered", "canceled"}
 
 
-def twilio_transport(url: str, form: dict, auth: tuple[str, str]) -> tuple[int, str]:
-    body = urllib.parse.urlencode(form).encode()
-    req = urllib.request.Request(url, data=body, method="POST")
+def twilio_transport(url: str, form: dict | None, auth: tuple[str, str]) -> tuple[int, str]:
+    body = urllib.parse.urlencode(form).encode() if form is not None else None
+    req = urllib.request.Request(url, data=body, method="POST" if form is not None else "GET")
     token = base64.b64encode(f"{auth[0]}:{auth[1]}".encode()).decode()
     req.add_header("Authorization", f"Basic {token}")
-    req.add_header("Content-Type", "application/x-www-form-urlencoded")
+    if form is not None:
+        req.add_header("Content-Type", "application/x-www-form-urlencoded")
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
             return resp.status, resp.read(2000).decode(errors="replace")
@@ -41,8 +54,11 @@ def twilio_transport(url: str, form: dict, auth: tuple[str, str]) -> tuple[int, 
 
 class Notifier:
     def __init__(self, settings: Settings, db: Database, events, transport: Transport = twilio_transport, clock=time.time,
-                 prefs: Callable[[], AlertPrefs] | None = None):
+                 prefs: Callable[[], AlertPrefs] | None = None, confirm_timeout: float = 90.0, poll_interval: float = 5.0,
+                 sleep: Callable[[float], None] = time.sleep, background_confirm: bool = True):
         self.s = settings
+        self.confirm_timeout, self.poll_interval, self.sleep = confirm_timeout, poll_interval, sleep
+        self.background_confirm = background_confirm  # tests confirm inline
         # homeowner alert preferences (Settings page); without a store, the .env cooldown and the original rules apply
         self.prefs = prefs or (lambda: AlertPrefs(cooldown_seconds=settings.notify_cooldown_s))
         self.db = db
@@ -81,10 +97,16 @@ class Notifier:
         return dict(r) if r else None
 
     def _redact(self, text: str) -> str:
-        """Remove credentials from provider error text before it is stored or shown."""
-        for secret in (self.s.twilio_auth_token, self.s.twilio_account_sid):
+        """Remove credentials and phone numbers from provider text before it is stored or shown."""
+        s = self.s
+        for secret in (s.twilio_auth_token, s.twilio_account_sid):
             if secret:
                 text = text.replace(secret, "[redacted]")
+        for number in (s.homeowner_phone, s.twilio_whatsapp_from, s.twilio_sms_from):
+            digits = re.sub(r"\D", "", number or "")
+            if len(digits) >= 6:
+                # +91 98123 45678, 919812345678, whatsapp:+91... in any spacing
+                text = re.sub(r"\+?" + r"[\s-]?".join(digits), "[number]", text)
         return text
 
     # --- lifecycle
@@ -130,14 +152,22 @@ class Notifier:
         last = self._last_sent.get(key)
         if last is not None and now - last < prefs.cooldown_seconds:
             return
-        self._last_sent[key] = now
         try:
             self._q.put_nowait((event["id"], text))
         except queue.Full:
-            log.warning("notification queue full; dropping alert for event %s", event["id"])
+            log.warning("notification queue full; alert for event %s not sent", event["id"])
+            self._record(event["id"], "none", "failed", "not sent: more than 100 alerts were waiting")
+            if self.events:
+                self.events.emit("notification_failed", "warning", "Alert not sent: too many alerts waiting", data={"for_event": event["id"], "errors": ["queue full"]})
+            return
+        self._last_sent[key] = now  # only after it is really queued, so a dropped alert can be retried
 
     def send_now(self, event_id: int | None, text: str) -> dict:
-        """Synchronous send (used by the worker and by POST /api/notifications/test)."""
+        """Send now (used by the worker and by POST /api/notifications/test).
+
+        Returns as soon as Twilio has accepted the message (status "accepted") or every channel has failed.
+        Delivery is then checked with Twilio (in the background unless background_confirm is False) and recorded.
+        """
         if not (self.whatsapp_configured or self.sms_configured):
             self._record(event_id, "none", "not_configured", "no Twilio credentials / phone numbers configured")
             if self.events:
@@ -148,24 +178,83 @@ class Notifier:
             attempts.append(("whatsapp", f"whatsapp:{self.s.twilio_whatsapp_from}", f"whatsapp:{self.s.homeowner_phone}"))
         if self.sms_configured:
             attempts.append(("sms", self.s.twilio_sms_from, self.s.homeowner_phone))
-        url = f"https://api.twilio.com/2010-04-01/Accounts/{self.s.twilio_account_sid}/Messages.json"
-        errors = []
-        for channel, from_, to in attempts:
+        return self._send(event_id, text, attempts, [])
+
+    def _base(self) -> str:
+        return f"https://api.twilio.com/2010-04-01/Accounts/{self.s.twilio_account_sid}"
+
+    def _auth(self) -> tuple[str, str]:
+        return (self.s.twilio_account_sid, self.s.twilio_auth_token)  # type: ignore[return-value]
+
+    def _send(self, event_id, text, attempts: list, errors: list) -> dict:
+        for n, (channel, from_, to) in enumerate(attempts):
             try:
-                status, body = self.transport(url, {"From": from_, "To": to, "Body": text}, (self.s.twilio_account_sid, self.s.twilio_auth_token))  # type: ignore[arg-type]
+                status, body = self.transport(f"{self._base()}/Messages.json", {"From": from_, "To": to, "Body": text}, self._auth())
             except Exception as e:  # network error
                 status, body = 0, str(e)
-            if 200 <= status < 300:
-                self._record(event_id, channel, "sent", f"HTTP {status}")
-                if self.events:
-                    self.events.emit("notification_sent", "info", f"Homeowner notified via {channel.upper()}", data={"for_event": event_id, "channel": channel})
-                return {"status": "sent", "channel": channel}
-            detail = self._redact(f"HTTP {status}: {body[:300]}")
-            errors.append(f"{channel}: {detail}")
-            self._record(event_id, channel, "failed", detail)
+            info = _json(body)
+            tw = str(info.get("status") or "").lower()
+            if not 200 <= status < 300 or tw in FAILED:
+                detail = self._redact(f"HTTP {status}: {body[:300]}")
+                errors.append(f"{channel}: {detail}")
+                self._record(event_id, channel, "failed", detail)
+                continue
+            sid = info.get("sid") if isinstance(info.get("sid"), str) and re.fullmatch(r"[A-Z]{2}[0-9a-f]{32}", info.get("sid")) else None
+            self._record(event_id, channel, "accepted", f"accepted by Twilio ({tw or 'queued'})" + (f", message {sid}" if sid else ", no message id returned"))
+            if self.events:
+                self.events.emit("notification_accepted", "info", f"Alert accepted by Twilio for {channel.upper()}; waiting for delivery confirmation",
+                                 data={"for_event": event_id, "channel": channel})
+            rest = attempts[n + 1:]
+            if sid is None:
+                self._unconfirmed(event_id, channel, "Twilio returned no message id, so delivery cannot be checked")
+            elif self.background_confirm:
+                threading.Thread(target=self._confirm, args=(event_id, text, channel, sid, rest, errors), name="notify-confirm", daemon=True).start()
+            else:
+                return self._confirm(event_id, text, channel, sid, rest, errors)
+            return {"status": "accepted", "channel": channel}
         if self.events:
             self.events.emit("notification_failed", "warning", "Homeowner notification failed on all channels", data={"for_event": event_id, "errors": errors})
         return {"status": "failed", "channel": None, "errors": errors}
+
+    def _confirm(self, event_id, text, channel, sid, rest, errors) -> dict:
+        """Ask Twilio for the message status until it is final or confirm_timeout passes."""
+        waited, tw, info = 0.0, "", {}
+        while True:
+            try:
+                status, body = self.transport(f"{self._base()}/Messages/{sid}.json", None, self._auth())
+                info = _json(body) if 200 <= status < 300 else {}
+                tw = str(info.get("status") or "").lower()
+            except Exception:
+                log.exception("could not check notification status")
+            if tw in DELIVERED or tw in FAILED or waited >= self.confirm_timeout:
+                break
+            self.sleep(self.poll_interval)
+            waited += self.poll_interval
+        if tw in DELIVERED:
+            self._record(event_id, channel, "delivered", f"Twilio status {tw}, message {sid}")
+            if self.events:
+                self.events.emit("notification_sent", "info", f"Homeowner notified via {channel.upper()}: delivered (confirmed by Twilio)",
+                                 data={"for_event": event_id, "channel": channel, "delivery": "delivered"})
+            return {"status": "delivered", "channel": channel}
+        if tw in FAILED:
+            code = info.get("error_code")
+            detail = self._redact(f"Twilio status {tw}" + (f", error {code}" if code else "") + f", message {sid}")
+            errors.append(f"{channel}: {detail}")
+            self._record(event_id, channel, "failed", detail)
+            return self._send(event_id, text, rest, errors)  # WhatsApp failed after acceptance: try SMS
+        if tw in SENT:
+            self._record(event_id, channel, "sent", f"Twilio status sent (handed to the carrier), delivery not confirmed, message {sid}")
+            if self.events:
+                self.events.emit("notification_sent", "info", f"Alert sent via {channel.upper()}; Twilio has not confirmed delivery to the phone",
+                                 data={"for_event": event_id, "channel": channel, "delivery": "sent"})
+            return {"status": "sent", "channel": channel}
+        self._unconfirmed(event_id, channel, f"still '{tw or 'unknown'}' at Twilio after {self.confirm_timeout:.0f} s, message {sid}")
+        return {"status": "accepted", "channel": channel}
+
+    def _unconfirmed(self, event_id, channel, why: str) -> None:
+        if self.events:
+            self.events.emit("notification_unconfirmed", "warning", f"Alert delivery by {channel.upper()} not confirmed: {why}",
+                             data={"for_event": event_id, "channel": channel})
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -194,6 +283,14 @@ class Notifier:
                 "INSERT INTO notifications (created_at, event_id, channel, status, detail) VALUES (?,?,?,?,?)",
                 (self.clock(), event_id, channel, status, detail),
             )
+
+
+def _json(body: str) -> dict:
+    try:
+        v = json.loads(body)
+        return v if isinstance(v, dict) else {}
+    except (ValueError, TypeError):
+        return {}
 
 
 def _fmt(ts: float) -> str:

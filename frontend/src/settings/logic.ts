@@ -41,7 +41,9 @@ export function splitMissing(missing: { whatsapp: string[]; sms: string[] }) {
 export function deliveryText(d: DeliveryDto | null, nowMs: number): string {
   if (!d) return "No messages attempted yet";
   const when = relative(d.created_at * 1000, nowMs);
-  if (d.status === "sent") return `Sent by ${d.channel.toUpperCase()} ${when}`;
+  if (d.status === "delivered") return `Delivered by ${d.channel.toUpperCase()} ${when} (confirmed by Twilio)`;
+  if (d.status === "sent") return `Sent by ${d.channel.toUpperCase()} ${when}, delivery not confirmed`;
+  if (d.status === "accepted") return `Queued at Twilio (${d.channel.toUpperCase()}) ${when}, not confirmed yet`;
   if (d.status === "not_configured") return `Not sent ${when}: not configured`;
   return `Failed ${when}${d.channel && d.channel !== "none" ? ` (${d.channel.toUpperCase()})` : ""}`;
 }

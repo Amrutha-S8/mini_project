@@ -60,6 +60,8 @@ class Settings:
     frontend_dist: Path = BACKEND_ROOT.parent / "frontend" / "dist"
     admin_token: str | None = None
     allowed_origins: tuple[str, ...] = ("http://127.0.0.1:5173", "http://localhost:5173", "http://127.0.0.1:8000", "http://localhost:8000")
+    # Host header values the backend answers to (blocks DNS-rebinding attacks from other websites)
+    allowed_hosts: tuple[str, ...] = ("127.0.0.1", "localhost", "::1")
     policy: AccessPolicy = field(default_factory=AccessPolicy)
     # vision quality gates
     det_size: int = 640
@@ -93,6 +95,7 @@ def load_settings() -> Settings:
     _load_dotenv(BACKEND_ROOT / ".env")
     data_dir = _path("SHS_DATA_DIR", BACKEND_ROOT / "data")
     origins = os.environ.get("SHS_ALLOWED_ORIGINS")
+    hosts = os.environ.get("SHS_ALLOWED_HOSTS")
     policy = AccessPolicy(
         match_threshold=_f("SHS_MATCH_THRESHOLD", 0.50),
         uncertain_threshold=_f("SHS_UNCERTAIN_THRESHOLD", 0.35),
@@ -114,6 +117,7 @@ def load_settings() -> Settings:
         frontend_dist=_path("SHS_FRONTEND_DIST", BACKEND_ROOT.parent / "frontend" / "dist"),
         admin_token=os.environ.get("SHS_ADMIN_TOKEN") or None,
         allowed_origins=tuple(o.strip() for o in origins.split(",") if o.strip()) if origins else Settings.allowed_origins,
+        allowed_hosts=tuple(h.strip() for h in hosts.split(",") if h.strip()) if hosts else Settings.allowed_hosts,
         policy=policy,
         det_size=_i("SHS_DET_SIZE", 640),
         min_det_score=_f("SHS_MIN_DET_SCORE", 0.60),

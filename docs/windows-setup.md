@@ -1,88 +1,170 @@
-# Running the backend on Windows (Command Prompt)
+# Windows setup guide (Command Prompt, Python 3.11, D: drive)
 
-These steps start the real backend on your laptop: FastAPI, SQLite, OpenCV and the InsightFace
-`buffalo_l` models through ONNX Runtime. The backend also serves the frontend, so Live Monitoring
-opens at `http://127.0.0.1:8000/#/live-monitoring`.
+This guide installs and starts the complete system on a Windows 10/11 laptop: the FastAPI backend with SQLite,
+OpenCV and the InsightFace `buffalo_l` models through ONNX Runtime, and the frontend, which the backend serves.
 
-Status: the startup output below was captured from the real entry point in the Linux development
-sandbox, where OpenCV and ONNX Runtime could not be installed. **The full vision stack has not run on
-Windows yet.** Your first run is that test.
+**Status:** these commands match the project as delivered, but the full vision stack (OpenCV, ONNX Runtime, the
+real models and a real webcam) has **not run yet**: the development sandbox could not install those packages.
+Your laptop run is that test. Do the steps one at a time and send me the output of any step that does not
+match "Expected".
 
-## What the project needs
+Everything goes on the **D: drive** (project, virtual environment, packages, models, database). Nothing is
+deleted and no system setting is changed. Only the Python installer (step 1, if needed) and the Visual C++
+Redistributable (only if step 5 reports a DLL error) install anything outside D:.
+
+## What you need
 
 | Item | Value |
 |---|---|
-| Python | 3.11 or 3.12, 64-bit (3.10 works with an older ONNX Runtime; 3.13/3.14 untested) |
-| Disk | about 1 GB (packages ~500 MB, models ~280 MB download, 190 MB kept) |
-| Windows component | Microsoft Visual C++ Redistributable 2015–2022 (x64), needed by ONNX Runtime |
-| Entry point | `app.main:app` in `backend\app\main.py`, started with `python -m uvicorn` from `backend\` |
-| Models | `backend\models\buffalo_l\det_10g.onnx` (SCRFD detector), `w600k_r50.onnx` (ArcFace) |
-| Frontend | served from `frontend\dist\` (already built in the zip) |
-| Settings | `backend\.env` (copy of `.env.example`); never commit it |
+| Windows | 10 or 11, 64-bit |
+| Python | **3.11**, 64-bit, from python.org (any 3.11.x) |
+| Disk on D: | about 1.2 GB (packages ~600 MB, models 190 MB, the zip and your data) |
+| Browser | Chrome or Edge |
+| Webcam | built-in or USB |
+| Internet | for `pip install` and the one-time model download (~280 MB) |
 
-The project does **not** use the `insightface` pip package. It loads the two ONNX model files directly.
-This avoids the C++ build tools that `pip install insightface` needs on Windows.
+## The project folders
 
-## Steps
+The zip `smart-home-security-final.zip` contains one top folder, `smart-home-security`:
 
-Use a short path without spaces. The examples use `C:\shs`, extracted from
-`smart-home-security-backend-page2.zip` so that `C:\shs\smart-home-security\backend` exists.
-
-### 1. Check Python and the folder
-
-```bat
-cd /d C:\shs\smart-home-security\backend
-py -0p
-python --version
-dir /b
+```
+smart-home-security\
+  README.md
+  docs\               windows-setup.md (this guide), api.md, architecture.md
+  backend\
+    app\              the backend code (entry point app\main.py)
+    scripts\          download_models.py
+    tests\            backend tests
+    requirements.txt  exact package versions
+    .env.example      settings template (no secrets)
+  frontend\
+    dist\             the built web app, served by the backend (already built)
+    src\  scripts\  tests\
 ```
 
-`py -0p` lists the installed Pythons; one marked `-V:3.12` or `-V:3.11` is what you want. `dir /b`
-should list `app`, `scripts`, `tests`, `requirements.txt` and `.env.example`.
+Created by the steps below: `backend\.venv\` (Python packages), `backend\models\buffalo_l\` (face models),
+`backend\.env` (your settings) and, on the first start, `backend\data\` (database `shs.db`, member photos,
+unknown-person snapshots).
 
-### 2. Create and activate a virtual environment (once)
+---
+
+## Step 1. Check for Python 3.11
+
+Open **Command Prompt** (Start, type `cmd`, Enter) and run:
 
 ```bat
-py -3.12 -m venv .venv
+py -0p
+```
+
+**Expected:** a line containing `-V:3.11` (for example `-V:3.11 *  C:\...\Python311\python.exe`).
+
+If there is no 3.11 line, or `py` is not recognized: download **Python 3.11 (64-bit) Windows installer** from
+https://www.python.org/downloads/windows/, run it, keep **"Use admin privileges when installing py.exe"** and
+**"py launcher"** ticked, click **Install Now**, then open a **new** Command Prompt and run `py -0p` again.
+You do not need to tick "Add python.exe to PATH"; this guide always uses `py -3.11`.
+
+## Step 2. Extract the project to D:
+
+1. Copy `smart-home-security-final.zip` to `D:\`.
+2. Right-click it, **Extract All…**, set the destination to `D:\` (exactly `D:\`, so Windows does not add another folder), **Extract**.
+
+Then check:
+
+```bat
+dir /b D:\smart-home-security
+dir /b D:\smart-home-security\backend
+dir /b D:\smart-home-security\frontend\dist
+```
+
+**Expected:**
+- first command: `backend`, `docs`, `frontend`, `README.md`
+- second: `.env.example`, `app`, `requirements.txt`, `scripts`, `tests` (and `.gitignore`)
+- third: `assets`, `fonts`, `index.html`, `models` (and the standalone HTML file)
+
+If you see `D:\smart-home-security-final\smart-home-security\...` instead, Windows added a folder. Either move
+the inner `smart-home-security` folder to `D:\`, or replace `D:\smart-home-security` in every command below with
+the path that `dir` shows. Do not continue until these three commands show the expected lists.
+
+## Step 3. Create the virtual environment (once)
+
+```bat
+cd /d D:\smart-home-security\backend
+py -3.11 -m venv .venv
 .venv\Scripts\activate
 python --version
+python -c "import struct; print(struct.calcsize('P') * 8, 'bit')"
 ```
 
-The prompt then starts with `(.venv)`. Skip `py -3.12 -m venv .venv` if `.venv` already exists. In every
-new Command Prompt window, only run `cd /d ...` and `.venv\Scripts\activate`.
+**Expected:** the prompt now starts with `(.venv)`, then `Python 3.11.x` and `64 bit`.
 
-### 3. Install the packages (once)
+In every new Command Prompt window later, you only need:
 
 ```bat
-python -m pip install --upgrade pip
-pip install -r requirements.txt
+cd /d D:\smart-home-security\backend
+.venv\Scripts\activate
 ```
 
-The last line should be `Successfully installed ...`. Check that the vision packages import:
+## Step 4. Install the packages (once)
 
 ```bat
-python -c "import cv2, numpy, onnxruntime; print('cv2', cv2.__version__, 'numpy', numpy.__version__, 'onnxruntime', onnxruntime.__version__)"
+python -m pip install --no-cache-dir --upgrade pip
+pip install --no-cache-dir -r requirements.txt
 ```
 
-### 4. Download the face models (once)
+`--no-cache-dir` keeps pip from storing a copy of every download on C:. This installs, into `backend\.venv` on D::
+
+| Package | Version | Used for |
+|---|---|---|
+| fastapi / starlette / pydantic | 0.115.12 / 0.46.2 / 1.10.21 | the API |
+| uvicorn, websockets, python-multipart | 0.34.2, 15.0.1, 0.0.20 | web server, live camera socket, photo uploads |
+| numpy | 1.26.4 | arrays for the face models |
+| opencv-python-headless | 4.10.0.84 | image decoding, face alignment |
+| onnxruntime | 1.20.1 | runs the two face models (CPU) |
+| pytest, httpx | | tests |
+
+**Expected:** the last line starts with `Successfully installed`.
+
+## Step 5. Check OpenCV and ONNX Runtime
+
+```bat
+python -c "import cv2, numpy, onnxruntime as ort; print('cv2', cv2.__version__, '| numpy', numpy.__version__, '| onnxruntime', ort.__version__, ort.get_available_providers())"
+```
+
+**Expected:** `cv2 4.10.0 | numpy 1.26.4 | onnxruntime 1.20.1 ['CPUExecutionProvider']` (the list may contain more providers).
+
+If it says `DLL load failed`: install **Microsoft Visual C++ Redistributable 2015–2022 (x64)** (`vc_redist.x64.exe`)
+from https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist, open a new Command Prompt, activate
+the venv again (step 3, last box) and repeat this step.
+
+## Step 6. Download the face models (once)
 
 ```bat
 python scripts\download_models.py
 ```
 
-Expected (file sizes approximate; this script could not reach GitHub from the sandbox):
+**Expected:**
 
 ```
 downloading https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip ...
-  100%
+  100% (... MB)
   extracted det_10g.onnx (16.9 MB)
   extracted w600k_r50.onnx (174.4 MB)
-done: C:\shs\smart-home-security\backend\models\buffalo_l
+done: D:\smart-home-security\backend\models\buffalo_l
 ```
 
-Running it again prints `models already present in ...` and downloads nothing.
+(Sizes are from the InsightFace release; the download could not be run from the sandbox.) Check:
 
-### 5. Settings (once)
+```bat
+dir D:\smart-home-security\backend\models\buffalo_l
+```
+
+It must list exactly the two files `det_10g.onnx` and `w600k_r50.onnx`. The backend uses only these two; it does
+not use the `insightface` pip package (that one needs C++ build tools on Windows).
+
+If the download fails (proxy, antivirus): open the URL above in the browser, save `buffalo_l.zip`, then run
+`python scripts\download_models.py --zip "%USERPROFILE%\Downloads\buffalo_l.zip"`.
+
+## Step 7. Create your settings file (once)
 
 ```bat
 copy .env.example .env
@@ -90,66 +172,156 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 notepad .env
 ```
 
-Paste the printed value after `SHS_ADMIN_TOKEN=` and save. Leave the `TWILIO_*` lines empty for now.
+In Notepad, paste the printed value after `SHS_ADMIN_TOKEN=` (no spaces, no quotes), leave the `TWILIO_*` and
+`HOMEOWNER_PHONE` lines empty for now, save and close. Keep the token private: it is the password for every change
+(members, settings, manual override). The browser asks for it the first time you change something.
 
-### 6. Run the vision test on real models
+`backend\.env` is never shown by the app, never sent to the browser and is not in the zip.
 
-```bat
-python -m pytest -q tests\test_vision_runtime.py
-```
-
-Without your own photos, expect `2 passed, 1 skipped`: the two model-loading tests run, and the
-same-person/different-person test waits for photos in `tests\faces\` (we do that later, with real faces).
-`3 skipped` means a package or the models are still missing.
-
-### 7. Start the backend
+## Step 8. Run the backend tests
 
 ```bat
-python -m uvicorn app.main:app --reload
+python -m pytest -q tests
 ```
 
-Expected output (paths will be your Windows paths). Every line except the last was seen in the
-sandbox run; the last line is what the code prints when the models load, which could not happen there.
+**Expected:** the last line is about `135 passed, 1 skipped` with no `failed`. Compared with the sandbox
+(133 passed, 1 skipped), two more tests run here: `tests\test_vision_runtime.py` loads the real models and
+checks a blank frame and a broken image. The one skipped test needs your own photos (step 15).
+
+Also run the vision tests on their own, so you can see they really ran:
+
+```bat
+python -m pytest -v tests\test_vision_runtime.py
+```
+
+**Expected:** `test_blank_frame_has_no_faces PASSED`, `test_garbage_is_rejected PASSED`,
+`test_same_person_scores_higher_than_different_person SKIPPED`. If you see `1 skipped` for the whole file,
+a package or a model is missing: repeat steps 5 and 6.
+
+## Step 9. Start the backend
+
+```bat
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+**Expected** (your paths):
 
 ```
-INFO:     Will watch for changes in these directories: ['C:\\shs\\smart-home-security\\backend']
-INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
-INFO:     Started reloader process [....] using StatReload
 INFO:     Started server process [....]
 INFO:     Waiting for application startup.
-INFO:     [shs] database: C:\shs\smart-home-security\backend\data\shs.db
-INFO:     [shs] frontend: serving C:\shs\smart-home-security\frontend\dist
+INFO:     [shs] database: D:\smart-home-security\backend\data\shs.db
+INFO:     [shs] frontend: serving D:\smart-home-security\frontend\dist
 INFO:     [shs] admin token: set
+INFO:     [shs] allowed hosts: 127.0.0.1, localhost, ::1
 INFO:     [shs] notifications: not configured
 INFO:     [shs] loading face recognition models...
 INFO:     Application startup complete.
-INFO:     [shs] face recognition ready (models: C:\shs\smart-home-security\backend\models\buffalo_l), 0 enrolled face(s)
+INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
+INFO:     [shs.vision] face models loaded from D:\smart-home-security\backend\models\buffalo_l
+INFO:     [shs] face recognition ready (models: D:\smart-home-security\backend\models\buffalo_l), 0 enrolled face(s)
 ```
 
-Keep this window open; closing it or pressing Ctrl+C stops the backend.
+The **database is created automatically** on this first start (`backend\data\shs.db`); there is no separate
+initialisation step. The last two lines appear a few seconds later, when the models have loaded. If you see
+`face recognition unavailable: ...` instead, send me that line.
 
-### 8. Open Live Monitoring
+Keep this window open. Ctrl+C stops the backend. To start it again later: new Command Prompt, the two lines
+from step 3, then this command.
 
-In Chrome or Edge, open **http://127.0.0.1:8000/#/live-monitoring**. Do not open an `.html` file
-from disk for this: a file opened from disk cannot connect to the backend. Press **Start** and allow
-the camera.
+## Step 10. Open the app
+
+In Chrome or Edge open **http://127.0.0.1:8000** (type it; do not open an `.html` file from disk, which
+cannot connect to the backend).
+
+**Expected:**
+- the header says **System Online** (green dot);
+- the Dashboard shows `0` total events and "No activity in 24 h";
+- **Settings → Camera** shows **Recognition ready · 0 enrolled faces**;
+- **Settings → WhatsApp / SMS** shows **Not set** (correct until you add Twilio).
+
+The frontend needs no separate start: the backend serves `frontend\dist`. (Rebuilding it is only needed if you
+change the frontend code; that needs Bun and `bun install`, `bun run build` in `frontend\`.)
+
+## Step 11. Test the webcam
+
+1. Open **Live Monitoring** and press **Start**. Allow the camera when the browser asks.
+2. **Expected:** your camera picture, and the status cards say the camera is working and recognition is connected.
+   There is no red "Test double" banner (that only appears with the test server).
+3. Look into the camera. With nobody enrolled you are an unknown person: **Expected** a box, then red
+   **Unknown Person**, and an **Access Denied** entry in the activity list and in **Security Events**, with a snapshot.
+
+If the picture is black or "in use by another application", close Zoom/Teams/Camera and press Start again.
+To choose a different webcam: **Settings → Camera → Camera device**, then Stop/Start on Live Monitoring.
+
+## Step 12. Enrol yourself
+
+1. **Access Management → Add Member**: your name, relationship, then **Capture Photo** (look straight at the
+   camera, good light, only your face) or **Upload Photo**.
+2. **Register Member**. Enter the admin token from step 7 when asked.
+3. **Expected:** the card shows **Enrolled**. If it says the photo was not enrolled, the reason is shown
+   (for example no face, two faces, too blurry); try again with a clearer photo.
+
+## Step 13. Test recognition
+
+1. **Live Monitoring → Start**, look at the camera.
+2. **Expected:** a green box with your name, **Access Granted**, the virtual door **Unlocked**, then **Locked**
+   again after the relock time (Settings → Access Control, default 5 s).
+3. Ask someone who is not enrolled (or show a photo of another person on a phone) to look at the camera.
+   **Expected:** red **Unknown Person**, **Access Denied**.
+4. Turn your face partly away or cover part of it. **Expected:** sometimes yellow **Recognition Uncertain** →
+   **Access On Hold**. Approve or deny it in **Security Events** (needs Manual Override on).
+
+Send me the similarity numbers shown for you and for the other person (Security Events → click the entry).
+We use them to check the thresholds (0.50 recognized / 0.35 unknown) for your camera.
+
+## Step 14. Test the Face Recognition switch
+
+1. **Settings → Access Control → Face Recognition** off (admin token).
+2. Look at the camera. **Expected:** you are recognized, but the result is **Access On Hold** ("face recognition
+   access is turned off"), and the door stays locked.
+3. Turn the switch back on.
+
+## Step 15. Optional: measure recognition with your own photos
+
+Put three photos in `D:\smart-home-security\backend\tests\faces\` (this folder is never shared):
+`person_a_1.jpg` and `person_a_2.jpg` (two different photos of you), `person_b_1.jpg` (someone else). Then:
+
+```bat
+python -m pytest -s tests\test_vision_runtime.py
+```
+
+**Expected:** `3 passed` and a line `same-person similarity 0.xx, different-person 0.xx`. Send me that line.
+
+## Later: WhatsApp / SMS
+
+When you have a Twilio account, fill `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_WHATSAPP_FROM` and/or
+`TWILIO_SMS_FROM`, and `HOMEOWNER_PHONE` in `backend\.env`, restart the backend (Ctrl+C, step 9), then
+**Settings → WhatsApp / SMS → Send test**. The app reports what Twilio confirms: *Queued at Twilio* first, then
+*Delivered* (confirmed), *Sent, delivery not confirmed*, or *Failed* with Twilio's error code. If WhatsApp fails,
+SMS is tried. A Twilio WhatsApp sandbox only delivers to numbers that joined it.
+
+## Starting over without losing anything
+
+To start with an empty database, stop the backend and **rename** `backend\data` (for example to `data-old`).
+The next start creates a new empty database. Nothing needs to be deleted.
 
 ## Common errors
 
 | Message | Cause | Fix |
 |---|---|---|
-| `'python' is not recognized` / opens Microsoft Store | Python not on PATH | Use `py` instead of `python` before activating, or reinstall Python with "Add python.exe to PATH" ticked |
-| `No suitable Python runtime found` from `py -3.12` | 3.12 not installed | Install Python 3.12 (64-bit) from python.org, or use `py -3.11` |
-| `.venv\Scripts\activate` is not recognized | Wrong folder, or venv not created | `cd /d C:\shs\smart-home-security\backend`, then step 2 |
-| `ERROR: Could not find a version that satisfies the requirement onnxruntime` | 32-bit Python, or an unsupported version | `python -c "import struct; print(struct.calcsize('P')*8)"` must print 64; use 3.11/3.12 |
-| `ImportError: DLL load failed while importing onnxruntime_pybind11_state` | Visual C++ Redistributable missing | Install "Microsoft Visual C++ Redistributable x64" (vc_redist.x64.exe) from Microsoft, then open a new Command Prompt |
-| `ImportError: DLL load failed` for `cv2` | Same, or a second OpenCV package | Install the redistributable; if `pip list` shows both `opencv-python` and `opencv-python-headless`, run `pip uninstall opencv-python` |
-| `urllib.error.URLError` / `SSL: CERTIFICATE_VERIFY_FAILED` in step 4 | Network, proxy or antivirus blocks GitHub | Download `buffalo_l.zip` in the browser from the URL above, then copy `det_10g.onnx` and `w600k_r50.onnx` into `backend\models\buffalo_l\` |
-| `ModuleNotFoundError: No module named 'app'` | Started from the wrong folder | Run uvicorn from `backend\` |
-| `[Errno 10048] ... only one usage of each socket address` | Port 8000 in use (for example your old project) | Stop the other server, or `python -m uvicorn app.main:app --reload --port 8001` and open port 8001 (also add it to `SHS_ALLOWED_ORIGINS`) |
-| `WARNING: [shs] face recognition unavailable: vision dependency not installed: cv2` | Packages installed outside the venv | Activate `.venv` and repeat step 3 |
-| `WARNING: [shs] face recognition unavailable: face models could not be loaded: model file missing` | Step 4 not done | Run step 4 |
-| `frontend: NOT FOUND` | `frontend\dist` missing | Re-extract the zip, or build it: `cd ..\frontend`, `bun install`, `bun run build` |
-| Page shows "This file was opened from disk" | You opened the `.html` file | Open http://127.0.0.1:8000/#/live-monitoring |
-| Camera "permission was denied" | Browser blocked the camera | Click the camera icon in the address bar, Allow, then press Start |
-| Camera "in use by another application" | Zoom/Teams/Camera app holds it | Close that app, press Start |
+| `'py' is not recognized` | Python launcher not installed | Step 1: install Python 3.11 with "py launcher" ticked |
+| `No suitable Python runtime found` | 3.11 not installed | Step 1 |
+| `.venv\Scripts\activate` is not recognized | Wrong folder or step 3 not done | `cd /d D:\smart-home-security\backend`, then step 3 |
+| `Could not find a version that satisfies the requirement onnxruntime==1.20.1` | 32-bit Python or not 3.11 | Step 3 must print `Python 3.11` and `64 bit` |
+| `DLL load failed while importing onnxruntime_pybind11_state` or `cv2` | Visual C++ Redistributable missing | Step 5 fix |
+| Both `opencv-python` and `opencv-python-headless` in `pip list` | Another package pulled in OpenCV | `pip uninstall opencv-python` |
+| `SSL: CERTIFICATE_VERIFY_FAILED` / `URLError` in step 6 | Proxy or antivirus | Step 6, browser download with `--zip` |
+| `face models could not be loaded: model file missing` | Step 6 not done or wrong folder | Step 6, then check `dir` there |
+| `ModuleNotFoundError: No module named 'app'` | Started from the wrong folder | Run from `D:\smart-home-security\backend` |
+| `[Errno 10048] ... only one usage of each socket address` | Port 8000 in use | Stop the other server, or use `--port 8001` and add `http://127.0.0.1:8001` to `SHS_ALLOWED_ORIGINS` in `.env` |
+| `Invalid host header` in the browser | Opened by IP address or a different name | Use `http://127.0.0.1:8000` or `http://localhost:8000` |
+| Header says **Backend Offline** | Backend window closed or crashed | Look at the backend window; start it again (step 9) |
+| Every change says **Admin token required** | Token not entered or wrong | Copy `SHS_ADMIN_TOKEN` from `backend\.env` exactly |
+| "too many wrong admin tokens" | 10 wrong tokens in 5 minutes | Wait 5 minutes, then use the right token |
+| Camera "permission was denied" | Browser blocked the camera | Camera icon in the address bar → Allow → Start |
+| Live Monitoring says "This file was opened from disk" | `.html` opened directly | Open http://127.0.0.1:8000 |

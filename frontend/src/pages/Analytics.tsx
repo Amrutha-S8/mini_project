@@ -8,11 +8,10 @@
 import type { ComponentChildren } from "preact";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { Icon, type IconName } from "../components/Icon";
-import { DonutChart } from "../components/DonutChart";
+import { DonutChart, type AccessBreakdown } from "../components/DonutChart";
 import { MemberAvatar } from "../components/Avatar";
 import { api, saveFile, subscribeEvents } from "../api/client";
 import type { AnalyticsDto, SecurityRange } from "../api/types";
-import type { AccessBreakdown } from "../data/preview";
 import { Card, CardTitle, errText } from "../access/shared";
 import { Toasts, useToasts } from "../access/ui";
 import { fmtEventTime, fmtFull } from "../events/logic";

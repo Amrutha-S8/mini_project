@@ -1,0 +1,35 @@
+# Remaining issues (after the final audit)
+
+Status as of the final audit, before testing on the Windows laptop.
+
+## Not yet verified (needs the Windows laptop)
+
+| Item | Why not verified | How it is tested |
+|---|---|---|
+| numpy / OpenCV / ONNX Runtime install on Python 3.11 | The sandbox has no PyPI access | Windows guide steps 4–5 |
+| Real model loading (`det_10g.onnx`, `w600k_r50.onnx`) | No models or packages in the sandbox | Steps 6 and 8 (`test_vision_runtime.py`) |
+| Real detection and recognition with the webcam | No camera; only Chromium's fake camera and a scripted test server | Steps 11–14 |
+| Thresholds 0.50 / 0.35 / margin 0.08, blur gate 40 | Never measured on a real camera | Step 13 numbers and step 15 |
+| Twilio WhatsApp/SMS delivery | No credentials; tested only against a fake Twilio | "Later: WhatsApp / SMS" in the guide |
+
+## Known limits (by design, not fixed)
+
+| Issue | Impact | Note |
+|---|---|---|
+| No liveness / anti-spoofing | A photo or phone screen of a member could be recognized | Do not connect a real lock |
+| Programs on the laptop itself can read the API and stream to `/ws/camera` without the token (loopback rule) | A malicious local program could feed a member's photo | Requiring the token on Live Monitoring would change the approved page |
+| Face alignment uses OpenCV `estimateAffinePartial2D(LMEDS)`, InsightFace uses a least-squares similarity transform | Possibly slightly lower similarity | Check with step 15; change only if the numbers are poor |
+| One CPU model session shared by all camera tabs | Lower fps with several tabs or faces | One Live Monitoring tab is the intended use |
+| Photos and snapshots rely on Windows user-folder permissions (`chmod 600` has no effect on Windows) | Other Windows users with access to D: could open `backend\\data` | Keep `D:\\smart-home-security\\backend\\data` private |
+| The standalone HTML file cannot connect to the backend when opened from disk | It is an offline preview only | Use http://127.0.0.1:8000 |
+| Sidebar user card is fixed text ("Amrutha S, Admin") | Cosmetic; there are no user accounts | Part of the approved design |
+| InsightFace models: non-commercial research licence | Not for commercial use | |
+
+## Fixed in the final audit
+
+See the audit report in the conversation and the commit "Final audit". In short: decision seal and door re-check,
+door audit row before unlock, Host-header check (DNS rebinding), upload size limit before reading, admin-token
+throttling, `?token=` redacted from logs, `/docs` disabled, photo validation on `/faces`, hourly snapshot cleanup,
+honest Twilio statuses with SMS fallback after a WhatsApp failure, phone numbers redacted, queue overflow recorded,
+Dashboard connected to real data, Access Management no longer fails on data it does not show, pinned vision
+packages, safer model download, database indexes, stale files and docs removed or updated.

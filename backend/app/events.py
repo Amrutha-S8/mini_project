@@ -26,7 +26,7 @@ EVENT_TYPES = {
     "door_state",
     "notification_sent",
     "notification_failed",
-    "notification_not_configured",
+    "notification_not_configured", "notification_accepted", "notification_unconfirmed",
     "enrollment",
     "system",
     "security_alert",  # advisory finding from app.security.analysis (never an access decision)

@@ -1,7 +1,6 @@
 import type {
   AccessDecisionRow,
   AccessSettingsDto,
-  AccessStatsDto,
   DoorDto,
   EventDto,
   MemberDto,
@@ -17,7 +16,6 @@ import type {
   AlertPrefsDto,
   CameraPrefsDto,
   TestNotificationResult,
-  StatsRange,
   SystemStatusDto,
 } from "./types";
 import { getAdminToken, requestAdminToken, setAdminToken } from "./admin";
@@ -145,13 +143,11 @@ export const api = {
     if (params.outcome) q.set("outcome", params.outcome);
     return get<{ items: AccessDecisionRow[] }>(`/api/access/decisions?${q}`, signal).then((r) => r.items);
   },
-  stats: (range: StatsRange, signal?: AbortSignal) => get<AccessStatsDto>(`/api/access/stats?range=${range}`, signal),
   accessSettings: (signal?: AbortSignal) => get<AccessSettingsDto>("/api/access/settings", signal),
   updateAccessSettings: (changes: Partial<Omit<AccessSettingsDto, "relock_seconds_range">>) => admin<AccessSettingsDto>("PATCH", "/api/access/settings", changes),
   /** Manual override: the backend's AccessEngine records the decision and decides; this only asks. */
   manualOverride: (note: string) => admin<{ door: DoorDto }>("POST", "/api/access/manual-unlock", { note }),
   resolveHold: (id: number, action: "ALLOW" | "DENY") => admin<unknown>("POST", `/api/access/holds/${id}/resolve`, { action }),
-  door: (signal?: AbortSignal) => get<DoorDto>("/api/door", signal),
   events: (params: { limit?: number; types?: string[] } = {}, signal?: AbortSignal) => {
     const q = new URLSearchParams({ limit: String(params.limit ?? 30) });
     for (const t of params.types ?? []) q.append("type", t);

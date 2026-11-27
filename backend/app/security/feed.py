@@ -21,14 +21,14 @@ from ..events import event_row
 CATEGORIES = ("all", "access", "suspicious", "alerts", "notifications")
 RANGES = {"24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400}
 NOISE = ("face_detected", "member_recognized")  # one per camera track; the decision row says the same thing
-NOTIFICATION_TYPES = ("notification_sent", "notification_failed", "notification_not_configured")
+NOTIFICATION_TYPES = ("notification_sent", "notification_failed", "notification_not_configured", "notification_accepted", "notification_unconfirmed")
 UNKNOWN_DENY = "(type = 'access_decision' AND member_id IS NULL AND json_extract(data_json, '$.outcome') = 'DENY' AND json_extract(data_json, '$.kind') = 'AUTO')"
 
 CATEGORY_SQL = {
     "all": f"type NOT IN ({','.join(repr(t) for t in NOISE)})",
     "access": "type = 'access_decision'",
     "suspicious": f"(type IN ('security_alert','unknown_person','recognition_uncertain') OR {UNKNOWN_DENY})",
-    "alerts": "(severity IN ('warning','critical') AND type NOT IN ('notification_not_configured','notification_sent','camera_disconnected'))",
+    "alerts": "(severity IN ('warning','critical') AND type NOT IN ('notification_not_configured','notification_sent','notification_accepted','camera_disconnected'))",
     "notifications": f"type IN ({','.join(repr(t) for t in NOTIFICATION_TYPES)})",
 }
 
@@ -111,7 +111,7 @@ def event_detail(db: Database, event_id: int) -> Optional[dict]:
             evidence = {"event_id": ev["id"], "message": ev["message"], "created_at": ev["created_at"]}
     related_ids = [event_id] + ([decision["id"]] if decision else [])
     notes = db.query(
-        "SELECT * FROM events WHERE type IN ('notification_sent','notification_failed','notification_not_configured') "
+        f"SELECT * FROM events WHERE type IN ({','.join(repr(t) for t in NOTIFICATION_TYPES)}) "
         "AND json_extract(data_json, '$.for_event') = ? ORDER BY id", (event_id,))
     door = []
     if chain:

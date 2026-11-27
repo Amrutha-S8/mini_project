@@ -8,10 +8,15 @@ Base URL: `http://127.0.0.1:8000`. All bodies are JSON unless noted. Times are U
 |---|---|
 | public | anyone |
 | reader | requests from the same machine (loopback), or `Authorization: Bearer <SHS_ADMIN_TOKEN>` |
-| admin | `Authorization: Bearer <SHS_ADMIN_TOKEN>` only. Returns **503** if the token is not configured, **401** if it is wrong |
+| admin | `Authorization: Bearer <SHS_ADMIN_TOKEN>` only. Returns **503** if the token is not configured, **401** if it is wrong, **429** after 10 wrong tokens from one client within 5 minutes (for 5 minutes; logged as a `system` warning event) |
 
-WebSockets accept loopback clients, or `?token=<SHS_ADMIN_TOKEN>`, and check `Origin` against `SHS_ALLOWED_ORIGINS`.
-A rejected socket is closed with code 1008.
+WebSockets accept loopback clients, or `?token=<SHS_ADMIN_TOKEN>` (also throttled; the value is redacted from the
+server log), and check `Origin` against `SHS_ALLOWED_ORIGINS`. A rejected socket is closed with code 1008.
+
+Every request must use an allowed Host name (`SHS_ALLOWED_HOSTS`, default `127.0.0.1`, `localhost`, `::1`), otherwise
+**400 Invalid host header** (DNS-rebinding protection). Request bodies over 6 MB (60 MB for `/api/members/{id}/faces`)
+are refused with **413** before they are read. `/docs`, `/redoc` and `/openapi.json` are disabled; this file is the
+API description.
 
 ## REST
 
@@ -41,7 +46,7 @@ A rejected socket is closed with code 1008.
 | GET | `/api/events/{id}/snapshot` | reader | JPEG snapshot of an `unknown_person` event (404 if none) |
 | GET | `/api/door` | reader | Virtual door state, including `auto_relock` and `relock_seconds` |
 | POST | `/api/door/lock` | admin | Lock the virtual door now. There is no direct door-unlock endpoint; see manual override above |
-| POST | `/api/notifications/test` | admin | Send a test WhatsApp/SMS message |
+| POST | `/api/notifications/test` | admin | Send a test WhatsApp/SMS message. `status`: `not_configured`, `failed` (with redacted `errors`), or `accepted` (Twilio queued it). Delivery is then checked with Twilio in the background and recorded as `delivered` (confirmed), `sent` (handed to the carrier, not confirmed) or `failed`; see `last_delivery` in `/api/settings` and the notification events |
 | GET | `/api/security/events` | reader | Security Events feed. `?range=24h\|7d\|30d\|all&category=all\|access\|suspicious\|alerts\|notifications&member=<id>\|unknown&page&page_size(≤100)&after_id`. Returns `{items, total, page, page_size}`; decision events carry their current `hold_state`, notification events the `for_message` they were sent for. `alerts` also feeds the header bell |
 | GET | `/api/security/events/{id}` | reader | One event with its AccessEngine decision, the HOLD chain (HOLD → resolution/expiry), door changes, notifications, linked camera snapshot, `findings` that include it, and a backend-written `similarity_note` |
 | GET | `/api/security/summary` | reader | `?range=`. Attempt counts `{total, authorized, denied, suspicious, hold, pending_holds}` (same rules as `/api/access/stats`) |
@@ -116,5 +121,7 @@ get `{"type": "error", "seq", "error"}`.
 Server sends `{"type": "hello", "version"}`, then `{"type": "event", "event": {...}}` for every new event.
 
 Event types: `camera_connected`, `camera_disconnected`, `face_detected`, `member_recognized`,
-`unknown_person`, `recognition_uncertain`, `access_decision`, `door_state`, `notification_sent`,
-`notification_failed`, `notification_not_configured`, plus member and enrolment administration events.
+`unknown_person`, `recognition_uncertain`, `access_decision`, `door_state`, `security_alert`, `settings`, `system`,
+`enrollment`, and the notification events `notification_accepted` (Twilio queued it), `notification_sent`
+(`data.delivery` = `delivered` when Twilio confirmed delivery, `sent` when only handed to the carrier),
+`notification_unconfirmed` (no confirmation in time), `notification_failed`, `notification_not_configured`.

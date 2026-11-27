@@ -110,8 +110,17 @@ export function eventRow(e: SecurityEventDto): EventRowView {
       const sim = typeof d.similarity === "number" ? ` (${(d.similarity as number).toFixed(2)})` : "";
       return row("Recognition Uncertain", "Unconfirmed face", `Similarity between thresholds${sim}`, "WARN");
     }
-    case "notification_sent":
-      return row(`Alert Sent via ${String(d.channel ?? "").toUpperCase() === "SMS" ? "SMS" : "WhatsApp"}`, "Homeowner", e.for_message ?? "Homeowner notified", "INFO", "mail");
+    case "notification_sent": {
+      const via = String(d.channel ?? "").toUpperCase() === "SMS" ? "SMS" : "WhatsApp";
+      // "delivered" only when Twilio confirmed it; "sent" means handed to the carrier, delivery not confirmed
+      return row(d.delivery === "delivered" ? `Alert Delivered via ${via}` : `Alert Sent via ${via}`, "Homeowner",
+        `${d.delivery === "delivered" ? "Delivery confirmed by Twilio" : "Delivery not confirmed"}${e.for_message ? ` · ${e.for_message}` : ""}`, "INFO", "mail");
+    }
+    case "notification_accepted":
+      return row(`Alert Queued at Twilio (${String(d.channel ?? "").toUpperCase() === "SMS" ? "SMS" : "WhatsApp"})`, "Homeowner",
+        `Waiting for delivery confirmation${e.for_message ? ` · ${e.for_message}` : ""}`, "INFO", "mail");
+    case "notification_unconfirmed":
+      return row("Alert Delivery Not Confirmed", "Homeowner", e.message.replace(/^Alert delivery by \w+ not confirmed:\s*/i, ""), "WARN", "mail");
     case "notification_failed":
       return row("Alert Delivery Failed", "Homeowner", e.for_message ?? "Every channel failed", "WARN", "mail");
     case "notification_not_configured":
@@ -135,7 +144,7 @@ export function eventRow(e: SecurityEventDto): EventRowView {
 
 /** Same rule as the backend "alerts" category: what the header bell shows. */
 export function isAlert(e: Pick<EventDto, "type" | "severity">): boolean {
-  return (e.severity === "warning" || e.severity === "critical") && !["notification_not_configured", "notification_sent", "camera_disconnected"].includes(e.type);
+  return (e.severity === "warning" || e.severity === "critical") && !["notification_not_configured", "notification_sent", "notification_accepted", "camera_disconnected"].includes(e.type);
 }
 
 /** Read state for the bell: everything up to `upTo` plus individually opened ids. */

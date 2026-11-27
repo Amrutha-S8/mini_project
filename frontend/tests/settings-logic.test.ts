@@ -37,7 +37,9 @@ describe("deliveryText", () => {
     expect(deliveryText(null, now)).toBe("No messages attempted yet");
     expect(deliveryText({ created_at: now / 1000 - 5, event_id: null, channel: "none", status: "not_configured", detail: null }, now)).toBe("Not sent just now: not configured");
     expect(deliveryText({ created_at: now / 1000 - 600, event_id: 1, channel: "sms", status: "failed", detail: "HTTP 401" }, now)).toBe("Failed 10 min ago (SMS)");
-    expect(deliveryText({ created_at: now / 1000 - 7200, event_id: 1, channel: "whatsapp", status: "sent", detail: "HTTP 201" }, now)).toBe("Sent by WHATSAPP 2 h ago");
+    expect(deliveryText({ created_at: now / 1000 - 7200, event_id: 1, channel: "whatsapp", status: "sent", detail: null }, now)).toBe("Sent by WHATSAPP 2 h ago, delivery not confirmed");
+    expect(deliveryText({ created_at: now / 1000 - 30, event_id: 1, channel: "sms", status: "accepted", detail: null }, now)).toBe("Queued at Twilio (SMS) just now, not confirmed yet");
+    expect(deliveryText({ created_at: now / 1000 - 30, event_id: 1, channel: "sms", status: "delivered", detail: null }, now)).toBe("Delivered by SMS just now (confirmed by Twilio)");
   });
 });
 

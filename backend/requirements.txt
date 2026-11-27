@@ -1,6 +1,5 @@
-# Python 3.11 or 3.12 recommended (64-bit).
-#   3.10 works but gets an older ONNX Runtime (1.24+ needs Python >= 3.11).
-#   3.13 and 3.14 are untested with pydantic 1.10.21; avoid them for now.
+# Python 3.11, 64-bit (the version this project is set up for).
+#   3.13 and 3.14 are untested with pydantic 1.10.21; avoid them.
 # Windows: ONNX Runtime needs the Microsoft Visual C++ Redistributable (x64).
 #
 # API layer: these exact versions are the ones the test suite was run with.
@@ -14,9 +13,11 @@ python-multipart==0.0.20
 # Face detection / recognition (InsightFace buffalo_l models run with ONNX Runtime).
 # Not installable in the development sandbox, so this part is tested on the target machine:
 #   python -m pytest tests/test_vision_runtime.py
-numpy>=1.26,<3
-opencv-python-headless>=4.9,<5
-onnxruntime>=1.17,<2
+# Exact versions so pip cannot mix a NumPy 2 build with packages compiled for NumPy 1. All three have
+# Windows x64 wheels for Python 3.11. They have not been installed in the development sandbox (no PyPI access).
+numpy==1.26.4
+opencv-python-headless==4.10.0.84
+onnxruntime==1.20.1
 
 # Tests
 pytest>=8

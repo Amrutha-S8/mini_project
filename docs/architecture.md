@@ -1,0 +1,139 @@
+# Architecture
+
+Smart Home Security and Automated Access Management System: a face-recognition front door with a web app.
+One Python process (FastAPI) holds the API, the face pipeline, the access decisions, the virtual door, the
+notifier and the SQLite database. It also serves the built frontend. Everything runs on one laptop.
+
+```
+ Browser (Chrome/Edge) at http://127.0.0.1:8000
+ ┌───────────────────────────────────────────────────────────────────────────────────────────┐
+ │ Preact app (frontend/dist): Dashboard · Live Monitoring · Access Management ·              │
+ │ Security Events · Analytics · Settings                                                    │
+ │  webcam (getUserMedia) ──JPEG frames──► WS /ws/camera      REST /api/*      WS /ws/events  │
+ └──────────────────────────────┬────────────────────────────┬──────────────────▲──────────────┘
+                                │                            │                  │ live events
+ Backend (backend/app, uvicorn) ▼                            ▼                  │
+ ┌──────────────────────────────────────────────────────────────────────────────┴─────────────┐
+ │ main.py  routes, auth (admin token / loopback reads), Host check, body limit, token throttle  │
+ │                                                                                             │
+ │ camera.py ── vision/runtime.py ─────── vision/matcher.py         access/engine.py           │
+ │ CameraSession  FaceAnalyzer            Gallery (embeddings)       AccessEngine  ◄── only     │
+ │  tracker        SCRFD det_10g.onnx      cosine match               decides ALLOW/DENY/HOLD   │
+ │  per face       ArcFace w600k_r50.onnx  best + 2nd best            records, then unlocks     │
+ │       └────────── Observation ──────────────────────────────────►      │                     │
+ │                                                                         ▼                     │
+ │                                                          access/door.py VirtualDoor           │
+ │                                                          unlock() only for a recorded ALLOW   │
+ │                                                                                             │
+ │ events.py EventLog ──listeners──► notify.py Notifier (Twilio WhatsApp → SMS, alert prefs)     │
+ │                    ──listeners──► security/analysis.py SecurityAnalyzer (rule-based, advisory) │
+ │ security/feed.py (Security Events) · security/analytics.py (Analytics) · prefs.py (Settings) │
+ │ db.py  SQLite (WAL): members, face_embeddings, access_decisions, events, notifications,       │
+ │        door_state_log, settings                                                              │
+ └─────────────────────────────────────────────────────────────────────────────────────────────┘
+ backend/.env (startup settings, secrets)     backend/models/buffalo_l (ONNX models)
+ backend/data/ (shs.db, photos/, snapshots/)
+```
+
+## Access decisions (the safety core)
+
+1. **Camera frames.** The browser draws the live webcam picture to a 640-px JPEG and sends it over `/ws/camera`
+   at the saved frame rate (Settings, default 7 fps), one frame in flight. No image file or test picture is used.
+2. **Face analysis** (`vision/runtime.py`). ONNX Runtime (CPU) runs SCRFD (`det_10g.onnx`) for boxes and 5
+   landmarks, then aligns each face to 112×112 and runs ArcFace (`w600k_r50.onnx`) for a 512-value embedding.
+   Faces that are too small, blurry or low-confidence get no embedding ("poor quality").
+3. **Matching** (`vision/matcher.py`). Cosine similarity against enrolled embeddings; best member and the best
+   other member.
+4. **Assessment** (`access/engine.py`), per tracked face over the last 5 frames / 2 s:
+
+   | Status | Rule (defaults, `.env`) | Outcome |
+   |---|---|---|
+   | Recognized | 3 frames ≥ 0.50, beating any other member by 0.08 | ALLOW if the member is active and inside their schedule, otherwise DENY |
+   | Unknown | 3 frames below 0.35 and no match | DENY, snapshot, `unknown_person` event |
+   | Uncertain | in between, or frames disagree | HOLD until the homeowner decides; DENY after 60 s |
+   | Face Recognition switch off | a recognized member | HOLD instead of ALLOW |
+
+5. **Recording, then unlocking.** `AccessEngine._record()` writes the decision row in one transaction, issues a
+   sealed `Decision`, emits the `access_decision` event, and only then, for ALLOW, calls `VirtualDoor.unlock()`.
+   If the row cannot be written, nothing unlocks.
+6. **The door** (`access/door.py`) accepts only a sealed decision **and** re-reads it from `access_decisions`: it must
+   be a recorded ALLOW, less than 30 s old, and not used before. It writes its `door_state_log` row before changing
+   state, so an unlock without an audit row cannot happen. It relocks after the relock time (Settings).
+7. **Manual paths**, all through AccessEngine and all needing the admin token: approve/deny a HOLD
+   (`POST /api/access/holds/{id}/resolve`), manual override unlock with a written reason
+   (`POST /api/access/manual-unlock`, only when Manual Override is on). There is no other unlock route.
+
+Enforced by tests (`tests/test_door_and_architecture.py`, `tests/test_security_audit.py`): only `access/engine.py`
+writes `access_decisions` or calls `unlock(`; the seal cannot be passed or copied; analysis, analytics, feed,
+notifier and preferences import neither the engine nor the door and write no decisions; no AI/LLM library is used.
+
+## Enrolment
+
+Members are enrolled **only** by an admin action with an explicit member: the Add/Edit Member photo (upload or
+webcam capture), "Retry enrollment", or `POST /api/members/{id}/faces`. The photo must contain exactly one clear face.
+Camera frames are never enrolled, so an unknown visitor can never become a member by being seen. Illustrated
+default avatars are never used for recognition. Embeddings are stored as float32 BLOBs and never returned by the API.
+
+## Security analysis, analytics and AI
+
+- **Security Events analysis** (`security/analysis.py`) is deterministic and rule-based: repeated failed attempts,
+  night visitors, repeated uncertain recognition, denied members, unusual times, failed or missing notifications,
+  expired HOLDs, manual overrides. It explains and recommends; medium/high findings become `security_alert` events.
+  It cannot decide access or touch the door.
+- **Analytics** (`security/analytics.py`) are SQL plus plain Python over recorded decisions, with the same counting
+  rules as Security Events, so every chart adds up to the totals. No LLM, LangChain or LangGraph.
+- **Planned, optional, later:** LangChain for AI explanations of security events and LangGraph to coordinate the
+  analysis workflow, as an advisory layer only. It will not be able to approve access, unlock the door or enrol faces,
+  and the rule-based analysis keeps working without it. (Rules in `.kiro/steering/architecture.md`.)
+
+## Notifications
+
+`notify.py` listens to events and, according to the Settings alert preferences, sends WhatsApp (Twilio) first and
+SMS as fallback: unknown person, HOLD, manual override, and analysis alerts (off / high / medium and high), each at
+most once per repeat limit. Without Twilio values every alert is recorded as `not_configured`. Delivery is recorded as
+far as Twilio confirms it: `accepted` (queued) → `delivered` (confirmed), `sent` (handed to the carrier, not
+confirmed), or `failed` (with Twilio's error code; a WhatsApp failure then tries SMS). Credentials and phone numbers
+are removed from stored provider text.
+
+## Security model
+
+| Area | Rule |
+|---|---|
+| Admin changes | `Authorization: Bearer <SHS_ADMIN_TOKEN>`, constant-time compare; 503 if no token is configured; 10 wrong tokens in 5 min from one client → refused for 5 min and logged |
+| Reads | from the same machine (loopback), or with the token from another device |
+| Host check | only `SHS_ALLOWED_HOSTS` (default `127.0.0.1`, `localhost`, `::1`): blocks DNS-rebinding websites |
+| CORS / WebSockets | only `SHS_ALLOWED_ORIGINS`; no cookies |
+| Uploads | JPEG/PNG/WebP sniffed from the bytes, 5 MB per photo; bodies over the limit are refused before they are read |
+| Files | photos and snapshots only through authenticated routes, server-generated names, path checks |
+| Secrets | only in `backend/.env`; the API returns "set / not set" and missing variable **names**, the phone masked to the last 4 digits; `?token=` is redacted from uvicorn logs; the browser keeps the admin token in sessionStorage only |
+| API docs | `/docs`, `/redoc`, `/openapi.json` are disabled; the API is described in `docs/api.md` |
+
+## Data
+
+SQLite in WAL mode, one connection guarded by a lock, `BEGIN IMMEDIATE` transactions with rollback.
+
+| Table | Holds |
+|---|---|
+| members | name, relationship, active, schedule, photo file name, enrolment error |
+| face_embeddings | 512-value ArcFace embeddings per member (deleted with the member) |
+| access_decisions | every ALLOW/DENY/HOLD with reason, similarity, kind (AUTO/MANUAL/TIMEOUT), HOLD chain |
+| events | everything shown in Security Events and the bell |
+| notifications | every WhatsApp/SMS attempt and its confirmed status |
+| door_state_log | every lock/unlock with the decision that caused it |
+| settings | Settings page values (`access.*`, `alerts.*`, `camera.*`) |
+
+Created automatically on first start; new tables, columns and indexes are added on start without losing data.
+
+## Frontend
+
+Preact + TypeScript, Tailwind CSS, three.js (Dashboard hologram), custom SVG charts, built with Bun into
+`frontend/dist`. One page per route; all data through `src/api/client.ts`. The header status line polls
+`/api/health` every 5 s ("System Online" / "Backend Offline"). Every page shows an empty state with no records and
+a backend-offline state without the backend; no page shows invented numbers.
+
+## Known limits
+
+- No liveness detection: a photo or phone screen of a member could be recognized. Do not connect a real lock.
+- The door is virtual. The models are licensed for non-commercial research only.
+- Thresholds are starting values until calibrated on the real camera.
+- Any program running on the laptop itself can use the API reads and the camera socket without a token (loopback).

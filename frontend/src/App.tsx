@@ -7,13 +7,12 @@ import { Settings } from "./pages/Settings";
 import { Analytics } from "./pages/Analytics";
 import { SecurityEvents } from "./pages/SecurityEvents";
 import { HologramStage } from "./scene/HologramStage";
-import { dashboardPreview } from "./data/preview";
+import { securityState, useDashboard } from "./dashboard/useDashboard";
 import { routes, useRoute, useTheme } from "./lib/hooks";
 
 export function App() {
   const route = useRoute();
   const [theme, setTheme] = useTheme();
-  const data = dashboardPreview;
   const isDashboard = route === "dashboard";
   const title = routes.find((r) => r.id === route)!.label;
 
@@ -30,50 +29,57 @@ export function App() {
 
           {route === "live-monitoring" ? (
             <div class="live-grid">
-              <Header title={title} theme={theme} onThemeChange={setTheme} showPreviewChip={false} />
+              <Header title={title} theme={theme} onThemeChange={setTheme} />
               <LiveMonitoring />
             </div>
           ) : route === "access-management" ? (
             <div class="access-grid">
-              <Header title={title} theme={theme} onThemeChange={setTheme} showPreviewChip={false} titleIcon="users" />
+              <Header title={title} theme={theme} onThemeChange={setTheme} titleIcon="users" />
               <AccessManagement />
             </div>
           ) : route === "security-events" ? (
             <div class="se-grid">
-              <Header title={title} theme={theme} onThemeChange={setTheme} showPreviewChip={false} titleIcon="shieldCheck" />
+              <Header title={title} theme={theme} onThemeChange={setTheme} titleIcon="shieldCheck" />
               <SecurityEvents />
             </div>
           ) : route === "analytics" ? (
             <div class="an-grid">
-              <Header title={title} theme={theme} onThemeChange={setTheme} showPreviewChip={false} titleIcon="chartNoAxesColumn" />
+              <Header title={title} theme={theme} onThemeChange={setTheme} titleIcon="chartNoAxesColumn" />
               <Analytics />
             </div>
           ) : route === "settings" ? (
             <div class="st-grid">
-              <Header title={title} theme={theme} onThemeChange={setTheme} showPreviewChip={false} titleIcon="settings" />
+              <Header title={title} theme={theme} onThemeChange={setTheme} titleIcon="settings" />
               <Settings theme={theme} onThemeChange={setTheme} />
             </div>
           ) : (
           <div class="main-grid">
             <Header title={isDashboard ? "Dashboard" : title} theme={theme} onThemeChange={setTheme} />
+            <DashboardCards />
 
-            {/* every other route has its own page above, so this branch is the Dashboard */}
-            <>
-                <div class="left-col flex flex-col">
-                  <SecurityStatusCard data={data.securityStatus} />
-                  <TotalEventsCard data={data.totalEvents} />
-                  <RecentActivityCard data={data.recentActivity} />
-                </div>
-                <div class="center-spacer" />
-                <div class="right-col flex flex-col">
-                  <AccessOverviewCard access={data.access} />
-                  <QuickActionsCard />
-                </div>
-              </>
           </div>
           )}
         </main>
       </div>
     </div>
+  );
+}
+
+/** Every other route has its own page above, so this is the Dashboard. Data: last 24 h from the backend. */
+function DashboardCards() {
+  const { data, error } = useDashboard();
+  return (
+    <>
+      <div class="left-col flex flex-col">
+        <SecurityStatusCard status={securityState(data, error)} />
+        <TotalEventsCard data={data} error={error} />
+        <RecentActivityCard data={data} error={error} />
+      </div>
+      <div class="center-spacer" />
+      <div class="right-col flex flex-col">
+        <AccessOverviewCard data={data} error={error} />
+        <QuickActionsCard />
+      </div>
+    </>
   );
 }

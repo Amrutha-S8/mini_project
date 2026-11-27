@@ -9,13 +9,11 @@ interface HeaderProps {
   title: string;
   theme: Theme;
   onThemeChange: (t: Theme) => void;
-  /** Pages showing real backend data hide the page-level "Preview data" chip. */
-  showPreviewChip?: boolean;
   /** Optional icon inside the title pill (Access Management). Dashboard and Live Monitoring pass none. */
   titleIcon?: IconName;
 }
 
-export function Header({ title, theme, onThemeChange, showPreviewChip = true, titleIcon }: HeaderProps) {
+export function Header({ title, theme, onThemeChange, titleIcon }: HeaderProps) {
   const now = useClock();
   const backend = backendLabel(useBackendState());
   return (
@@ -25,11 +23,6 @@ export function Header({ title, theme, onThemeChange, showPreviewChip = true, ti
           {titleIcon && <Icon name={titleIcon} size="1.375rem" strokeWidth={2.3} class="mr-10" />}
           {title}
         </h1>
-        {showPreviewChip && (
-        <span class="preview-chip ml-10 rounded-full px-6 py-1 align-middle text-9 font-semibold uppercase" title="Statistics on this page are placeholder data until the backend is connected">
-          Preview data
-        </span>
-        )}
         <div class="mt-12 flex items-center gap-6 pl-8 text-11 font-medium" aria-live="off">
           {/* real backend reachability (GET /api/health), never a fixed "online" */}
           <span class={`status-dot inline-block h-9 w-9 rounded-full ${backend.tone === "ok" ? "blink bg-ok text-ok" : backend.tone === "bad" ? "bg-bad text-bad" : "bg-[#8ea4d2] text-[#8ea4d2]"}`} aria-hidden="true" />

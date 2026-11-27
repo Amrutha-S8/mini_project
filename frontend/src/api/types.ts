@@ -81,6 +81,8 @@ export type EventType =
   | "notification_sent"
   | "notification_failed"
   | "notification_not_configured"
+  | "notification_accepted"
+  | "notification_unconfirmed"
   | "enrollment"
   | "settings"
   | "system"
@@ -325,7 +327,7 @@ export interface DeliveryDto {
   created_at: number;
   event_id: number | null;
   channel: string;
-  status: "sent" | "failed" | "not_configured";
+  status: "accepted" | "sent" | "delivered" | "failed" | "not_configured";
   detail: string | null;
 }
 
@@ -354,7 +356,7 @@ export interface SettingsDto {
 }
 
 export interface TestNotificationResult {
-  status: "sent" | "failed" | "not_configured";
+  status: "accepted" | "sent" | "delivered" | "failed" | "not_configured";
   channel: string | null;
   errors?: string[];
   channels: { whatsapp: boolean; sms: boolean };
