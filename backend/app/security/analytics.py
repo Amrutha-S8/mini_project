@@ -1,0 +1,151 @@
+"""Analytics (Page 5): read-only aggregates over recorded AccessEngine decisions and events.
+
+Counting rules are the same as /api/security/summary (`analysis.attempt_counts`): one attempt = one decision
+that does not resolve an earlier HOLD, classified by its final outcome. Every series below is built from the
+same attempt rows, so trend buckets, hours of the day and member rows each add up to the totals.
+
+Nothing here writes to the database, imports AccessEngine or the door, or can change access.
+"""
+
+from __future__ import annotations
+
+import bisect
+import csv
+import io
+from datetime import datetime, timedelta
+from typing import Callable, Optional
+
+from ..db import Database
+from .analysis import attempt_counts, attempts, classify
+from .feed import _safe_cell
+
+RANGES = {"24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400}
+KEYS = ("authorized", "denied", "suspicious", "hold")
+
+
+def _zero() -> dict:
+    return {"total": 0, **{k: 0 for k in KEYS}}
+
+
+def _buckets(since: float, until: float, unit: str, local: Callable[[float], datetime]) -> list[float]:
+    """Bucket start times (local hour / day / Monday) covering [since, until]."""
+    d = local(since)
+    if unit == "hour":
+        d = d.replace(minute=0, second=0, microsecond=0)
+        step = timedelta(hours=1)
+    else:
+        d = d.replace(hour=0, minute=0, second=0, microsecond=0)
+        if unit == "week":
+            d -= timedelta(days=d.weekday())
+        step = timedelta(days=7 if unit == "week" else 1)
+    out = []
+    while d.timestamp() <= until:
+        out.append(d.timestamp())
+        d += step
+    return out or [since]
+
+
+def report(db: Database, rng: str, now: float, local: Callable[[float], datetime] = datetime.fromtimestamp) -> dict:
+    first = db.one("SELECT MIN(created_at) AS t FROM access_decisions")["t"]
+    if rng == "all":
+        since = first if first is not None else now
+        span = now - since
+        unit = "day" if span <= 62 * 86400 else "week"
+        count_since = 0.0
+    else:
+        since = count_since = now - RANGES[rng]
+        unit = "hour" if rng == "24h" else "day"
+
+    rows = attempts(db, count_since, now)
+    reasons = {r["id"]: r for r in db.query(
+        "SELECT id, reason, hold_state FROM access_decisions WHERE parent_id IS NULL AND created_at >= ? AND created_at <= ?", (count_since, now))}
+
+    starts = _buckets(since, now, unit, local)
+    trend = [{"start": s, "end": (starts[i + 1] if i + 1 < len(starts) else now), **_zero(), "alerts": 0, "alerts_high": 0}
+             for i, s in enumerate(starts)]
+    by_hour = [{"hour": h, **_zero()} for h in range(24)]
+    totals = _zero()
+    holds = {"raised": 0, "approved": 0, "denied": 0, "expired": 0, "superseded": 0, "pending": 0}
+    people: dict[str, dict] = {}
+    names = {m["id"]: m["name"] for m in db.query("SELECT id, name FROM members")}
+
+    for r in rows:
+        cat = classify(r)
+        i = max(0, bisect.bisect_right(starts, r["created_at"]) - 1)
+        for target in (totals, trend[i], by_hour[local(r["created_at"]).hour]):
+            target["total"] += 1
+            target[cat] += 1
+        extra = reasons.get(r["id"], {})
+        if r["outcome"] == "HOLD":
+            holds["raised"] += 1
+            if r["final"] == "ALLOW":
+                holds["approved"] += 1
+            elif r["final_kind"] == "TIMEOUT":
+                holds["expired"] += 1
+            elif r["final"] == "DENY":
+                holds["denied"] += 1
+            elif extra.get("hold_state") == "pending":
+                holds["pending"] += 1
+            else:
+                holds["superseded"] += 1  # a newer camera decision for the same face replaced it
+        # who the attempt was by
+        uncertain = r["outcome"] == "HOLD" and str(extra.get("reason", "")).startswith("recognition uncertain")
+        if r["kind"] == "MANUAL":
+            key, kind, mid, name = "manual", "manual", None, "Manual override"
+        elif r["member_id"] is None:
+            key, kind, mid, name = "unknown", "unknown", None, "Unknown visitors"
+        elif uncertain:
+            key, kind, mid, name = "uncertain", "uncertain", None, "Unconfirmed (uncertain match)"
+        else:
+            mid = r["member_id"]
+            key, kind = f"m{mid}", "member"
+            name = names.get(mid) or (f"{r['member_name']} (removed)" if r["member_name"] else f"Member #{mid} (removed)")
+        p = people.setdefault(key, {"key": key, "kind": kind, "member_id": mid, "name": name, **_zero(), "last_at": None})
+        p["total"] += 1
+        p[cat] += 1
+        p["last_at"] = r["created_at"]
+
+    alerts = db.query("SELECT created_at, severity FROM events WHERE type = 'security_alert' AND created_at >= ? AND created_at <= ?",
+                      (count_since, now))
+    for a in alerts:
+        i = max(0, bisect.bisect_right(starts, a["created_at"]) - 1)
+        trend[i]["alerts"] += 1
+        if a["severity"] == "critical":
+            trend[i]["alerts_high"] += 1
+
+    order = {"member": 0, "uncertain": 1, "unknown": 2, "manual": 3}
+    members = sorted(people.values(), key=lambda p: (order[p["kind"]], -p["total"], p["name"]))
+    previous = None
+    if rng != "all":
+        previous = attempt_counts(db, count_since - RANGES[rng], count_since - 1e-6)
+    pending_now = db.one("SELECT COUNT(*) AS n FROM access_decisions WHERE hold_state = 'pending'")["n"]
+    return {
+        "range": rng, "since": since, "until": now, "bucket": unit, "first_record_at": first,
+        "totals": totals, "previous": previous, "trend": trend, "by_hour": by_hour, "hold_outcomes": holds,
+        "members": members, "pending_holds_now": pending_now,
+        "alerts": {"total": len(alerts), "high": sum(1 for a in alerts if a["severity"] == "critical"),
+                   "medium": sum(1 for a in alerts if a["severity"] == "warning")},
+    }
+
+
+def report_csv(rep: dict, local: Callable[[float], datetime] = datetime.fromtimestamp) -> str:
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    iso = lambda t: local(t).isoformat(timespec="minutes") if t is not None else ""  # noqa: E731
+    w.writerow(["section", "label", "start", "end", "total", "allowed", "denied", "suspicious", "hold", "security_alerts"])
+    t = rep["totals"]
+    w.writerow(["summary", f"range {rep['range']}", iso(rep["since"]), iso(rep["until"]), t["total"], t["authorized"], t["denied"],
+                t["suspicious"], t["hold"], rep["alerts"]["total"]])
+    if rep["previous"] is not None:
+        p = rep["previous"]
+        w.writerow(["previous_period", "same length before", "", "", p["total"], p["authorized"], p["denied"], p["suspicious"], p["hold"], ""])
+    for b in rep["trend"]:
+        w.writerow(["trend", rep["bucket"], iso(b["start"]), iso(b["end"]), b["total"], b["authorized"], b["denied"], b["suspicious"], b["hold"], b["alerts"]])
+    for h in rep["by_hour"]:
+        w.writerow(["time_of_day", f"{h['hour']:02d}:00", "", "", h["total"], h["authorized"], h["denied"], h["suspicious"], h["hold"], ""])
+    for m in rep["members"]:
+        w.writerow([_safe_cell(x) for x in ("member", m["name"], "", iso(m["last_at"]), m["total"], m["authorized"], m["denied"], m["suspicious"], m["hold"], "")])
+    ho = rep["hold_outcomes"]
+    for k in ("raised", "approved", "denied", "expired", "superseded", "pending"):
+        w.writerow(["hold_outcomes", k, "", "", ho[k], "", "", "", "", ""])
+    return buf.getvalue()

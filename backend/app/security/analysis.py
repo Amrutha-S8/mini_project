@@ -51,25 +51,37 @@ def attempt_counts(db: Database, since: float, until: float | None = None) -> di
     One attempt = one decision that does not resolve an earlier HOLD; a resolved HOLD counts once, under its
     final outcome. allowed: final ALLOW · suspicious: unknown face denied · denied: other DENY · hold: undecided.
     """
-    sql = """SELECT a.outcome, a.member_id, a.kind,
-                    (SELECT c.outcome FROM access_decisions c WHERE c.parent_id = a.id ORDER BY c.id DESC LIMIT 1) AS final
-             FROM access_decisions a WHERE a.parent_id IS NULL AND a.created_at >= ?"""
-    params: list = [since]
+    counts = {"authorized": 0, "denied": 0, "suspicious": 0, "hold": 0}
+    for r in attempts(db, since, until):
+        counts[classify(r)] += 1
+    return {"total": sum(counts.values()), **counts}
+
+
+ATTEMPT_SQL = """SELECT a.id, a.created_at, a.outcome, a.kind, a.member_id, a.member_name,
+                        (SELECT c.outcome FROM access_decisions c WHERE c.parent_id = a.id ORDER BY c.id DESC LIMIT 1) AS final,
+                        (SELECT c.kind FROM access_decisions c WHERE c.parent_id = a.id ORDER BY c.id DESC LIMIT 1) AS final_kind
+                 FROM access_decisions a WHERE a.parent_id IS NULL AND a.created_at >= ?"""
+
+
+def attempts(db: Database, since: float, until: float | None = None) -> list[dict]:
+    """Root decisions (one per access attempt) with the outcome of their latest resolution, oldest first."""
+    sql, params = ATTEMPT_SQL, [since]
     if until is not None:
         sql += " AND a.created_at <= ?"
         params.append(until)
-    counts = {"authorized": 0, "denied": 0, "suspicious": 0, "hold": 0}
-    for r in db.query(sql, tuple(params)):
-        final = r["final"] or r["outcome"]
-        if final == "ALLOW":
-            counts["authorized"] += 1
-        elif final == "HOLD":
-            counts["hold"] += 1
-        elif r["outcome"] == "DENY" and r["member_id"] is None:
-            counts["suspicious"] += 1
-        else:
-            counts["denied"] += 1
-    return {"total": sum(counts.values()), **counts}
+    return db.query(sql + " ORDER BY a.created_at, a.id", tuple(params))
+
+
+def classify(r: dict) -> str:
+    """authorized | denied | suspicious | hold, by the attempt's final outcome."""
+    final = r["final"] or r["outcome"]
+    if final == "ALLOW":
+        return "authorized"
+    if final == "HOLD":
+        return "hold"
+    if r["outcome"] == "DENY" and r["member_id"] is None:
+        return "suspicious"
+    return "denied"
 
 
 def _span(seconds: float) -> str:

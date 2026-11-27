@@ -3,7 +3,8 @@ import { Header } from "./components/Header";
 import { AccessOverviewCard, QuickActionsCard, RecentActivityCard, SecurityStatusCard, TotalEventsCard } from "./components/Cards";
 import { LiveMonitoring } from "./pages/LiveMonitoring";
 import { AccessManagement } from "./pages/AccessManagement";
-import { InterimAnalytics, InterimSettings } from "./pages/Interim";
+import { InterimSettings } from "./pages/Interim";
+import { Analytics } from "./pages/Analytics";
 import { SecurityEvents } from "./pages/SecurityEvents";
 import { HologramStage } from "./scene/HologramStage";
 import { dashboardPreview } from "./data/preview";
@@ -42,11 +43,15 @@ export function App() {
               <Header title={title} theme={theme} onThemeChange={setTheme} showPreviewChip={false} titleIcon="shieldCheck" />
               <SecurityEvents />
             </div>
-          ) : route === "analytics" || route === "settings" ? (
-            <div class={`interim-grid interim-${route}`}>
-              <Header title={title} theme={theme} onThemeChange={setTheme} showPreviewChip={false}
-                titleIcon={route === "analytics" ? "chartNoAxesColumn" : "settings"} />
-              {route === "analytics" ? <InterimAnalytics /> : <InterimSettings />}
+          ) : route === "analytics" ? (
+            <div class="an-grid">
+              <Header title={title} theme={theme} onThemeChange={setTheme} showPreviewChip={false} titleIcon="chartNoAxesColumn" />
+              <Analytics />
+            </div>
+          ) : route === "settings" ? (
+            <div class="interim-grid interim-settings">
+              <Header title={title} theme={theme} onThemeChange={setTheme} showPreviewChip={false} titleIcon="settings" />
+              <InterimSettings />
             </div>
           ) : (
           <div class="main-grid">

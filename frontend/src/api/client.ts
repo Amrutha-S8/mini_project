@@ -6,6 +6,7 @@ import type {
   EventDto,
   MemberDto,
   MemberPhotoResult,
+  AnalyticsDto,
   SecurityAnalysisDto,
   SecurityCategory,
   SecurityEventDetail,
@@ -160,17 +161,11 @@ export const api = {
   securitySummary: (range: SecurityRange, signal?: AbortSignal) => get<SecuritySummaryDto>(`/api/security/summary?range=${range}`, signal),
   securityAnalysis: (range: SecurityRange, signal?: AbortSignal) => get<SecurityAnalysisDto>(`/api/security/analysis?range=${range}`, signal),
   securityEvent: (id: number, signal?: AbortSignal) => get<SecurityEventDetail>(`/api/security/events/${id}`, signal),
-  securityExport: async (q: SecurityQuery): Promise<{ blob: Blob; filename: string }> => {
-    let res: Response;
-    try {
-      res = await fetch(`${apiBase()}/api/security/export.csv?${securityParams(q)}`, { headers: { Accept: "text/csv" } });
-    } catch {
-      throw new ApiError(0, "Backend offline");
-    }
-    if (!res.ok) throw new ApiError(res.status, await errorDetail(res));
-    const name = /filename="([^"]+)"/.exec(res.headers.get("content-disposition") ?? "")?.[1] ?? "security-events.csv";
-    return { blob: await res.blob(), filename: name };
-  },
+  securityExport: (q: SecurityQuery) => download(`/api/security/export.csv?${securityParams(q)}`, "security-events.csv"),
+
+  // Page 5: Analytics (read-only)
+  analytics: (range: SecurityRange, signal?: AbortSignal) => get<AnalyticsDto>(`/api/analytics?range=${range}`, signal),
+  analyticsExport: (range: SecurityRange) => download(`/api/analytics/export.csv?range=${range}`, "analytics.csv"),
 };
 
 /** Subscribes to /ws/events with automatic reconnect. Returns an unsubscribe function. */
@@ -217,4 +212,28 @@ function securityParams(q: SecurityQuery, extra: Record<string, string> = {}): s
   const p = new URLSearchParams({ range: q.range, category: q.category, ...extra });
   if (q.member) p.set("member", q.member);
   return p.toString();
+}
+
+async function download(path: string, fallback: string): Promise<{ blob: Blob; filename: string }> {
+  let res: Response;
+  try {
+    res = await fetch(apiBase() + path, { headers: { Accept: "text/csv" } });
+  } catch {
+    throw new ApiError(0, "Backend offline");
+  }
+  if (!res.ok) throw new ApiError(res.status, await errorDetail(res));
+  const name = /filename="([^"]+)"/.exec(res.headers.get("content-disposition") ?? "")?.[1] ?? fallback;
+  return { blob: await res.blob(), filename: name };
+}
+
+/** Save a downloaded file in the browser. */
+export function saveFile({ blob, filename }: { blob: Blob; filename: string }) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 5000);
 }

@@ -30,7 +30,7 @@ const PAGE_MARK = {
   "Live Monitoring": '[aria-label="Front door camera"]',
   "Access Management": ".family-card",
   "Security Events": ".se-grid .se-table-card",
-  Analytics: ".interim-analytics .am-stats-card",
+  Analytics: ".an-trend-card",
   Settings: ".interim-settings .am-settings-card",
 };
 const noAssistantLinks = () =>

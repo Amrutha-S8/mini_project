@@ -1,15 +1,14 @@
 /**
- * Interim views for Analytics (Page 5) and Settings (Page 6).
+ * Interim view for Settings (Page 6).
  *
- * Those pages are not built yet. The access activity, statistics and access control settings cards that used
- * to sit on Access Management are shown here unchanged, so nothing that already worked is lost while the
- * project moves to its six-page structure. Each view is replaced when its page is built.
+ * Settings is not built yet. The access control settings card that used to sit on Access Management is shown
+ * here unchanged, so nothing that already worked is lost. This view is replaced when Page 6 is built.
  */
 import { useState } from "preact/hooks";
 import { Icon } from "../components/Icon";
 import { api } from "../api/client";
 import { Card, useAccessData } from "../access/shared";
-import { OverrideDialog, SettingsCard, StatsCard } from "../access/sections";
+import { OverrideDialog, SettingsCard } from "../access/sections";
 import { AdminTokenDialog, Toasts, useToasts } from "../access/ui";
 
 function InterimNotice({ page, later }: { page: string; later: string }) {
@@ -21,16 +20,6 @@ function InterimNotice({ page, later }: { page: string; later: string }) {
         <span class="text-(color:--text-muted)">The card below moved here from Access Management and works with the real backend. {later}</span>
       </div>
     </Card>
-  );
-}
-
-export function InterimAnalytics() {
-  const d = useAccessData();
-  return (
-    <>
-      <InterimNotice page="Analytics" later="Trends, time-based filters and reports come with Page 5." />
-      <StatsCard stats={d.stats} range={d.range} onRange={d.setRange} error={d.error} />
-    </>
   );
 }
 

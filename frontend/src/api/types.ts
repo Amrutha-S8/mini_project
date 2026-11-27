@@ -245,3 +245,44 @@ export interface SecurityEventDetail {
   similarity_note?: string;
   hold_timeout_s: number;
 }
+
+/* ---------- Page 5: Analytics ---------- */
+
+export interface AttemptCounts {
+  total: number;
+  authorized: number;
+  denied: number;
+  suspicious: number;
+  hold: number;
+}
+
+export interface AnalyticsBucket extends AttemptCounts {
+  start: number;
+  end: number;
+  alerts: number;
+  alerts_high: number;
+}
+
+export interface AnalyticsPerson extends AttemptCounts {
+  key: string;
+  kind: "member" | "unknown" | "uncertain" | "manual";
+  member_id: number | null;
+  name: string;
+  last_at: number | null;
+}
+
+export interface AnalyticsDto {
+  range: SecurityRange;
+  since: number;
+  until: number;
+  bucket: "hour" | "day" | "week";
+  first_record_at: number | null;
+  totals: AttemptCounts;
+  previous: AttemptCounts | null;
+  trend: AnalyticsBucket[];
+  by_hour: (AttemptCounts & { hour: number })[];
+  hold_outcomes: { raised: number; approved: number; denied: number; expired: number; superseded: number; pending: number };
+  members: AnalyticsPerson[];
+  pending_holds_now: number;
+  alerts: { total: number; high: number; medium: number };
+}

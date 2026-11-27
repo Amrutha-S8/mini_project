@@ -48,7 +48,10 @@ A rejected socket is closed with code 1008.
 | GET | `/api/security/analysis` | reader | `?range=`. Advisory analysis: `{threat_level, findings[], summary, method, advisory_only: true}`. Each finding has `severity`, `title`, `explanation` (why it was flagged), `recommendation`, `points`, evidence `decision_ids`/`event_ids`/`evidence_events` |
 | GET | `/api/security/export.csv` | reader | Same filters as the feed, as CSV (max 10 000 rows). Cells starting with `= + - @` are prefixed with `'` so spreadsheets don't run them |
 
-All `/api/security/*` routes are read-only (GET), enforced by a test.
+| GET | `/api/analytics` | reader | Page 5. `?range=24h\|7d\|30d\|all` (default `7d`). One report: `totals` (attempt counts), `trend[]` buckets (per hour for 24h, per day for 7d/30d, per week for "all" spans over 62 days) with attempts and `alerts`/`alerts_high`, `by_hour[24]`, `members[]` (`kind` member, uncertain, unknown or manual; removed members show as "(removed)"), `hold_outcomes` (raised, approved, denied, expired, superseded, pending), `alerts` by severity, and `previous` totals for the period before (null for "all"). Uses the same attempt rules as `/api/security/summary`, so every series adds up to `totals` |
+| GET | `/api/analytics/export.csv` | reader | `?range=`. The same report as CSV (summary, trend, time of day, members, HOLD outcomes). Cells are escaped like `/api/security/export.csv` |
+
+All `/api/security/*` and `/api/analytics*` routes are read-only (GET), enforced by tests. Analytics never decides access and never touches the door.
 
 ### Security analysis (`app/security/analysis.py`)
 

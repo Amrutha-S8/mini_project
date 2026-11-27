@@ -1,15 +1,12 @@
 /**
- * Access control settings and statistics cards. They used to live on Access Management; until Analytics and
- * Settings are built they are shown on those routes so they keep working.
+ * Access control settings card. It used to live on Access Management; until Settings is built it is shown on
+ * that route so it keeps working.
  */
 import type { ComponentChildren } from "preact";
 import { useState } from "preact/hooks";
 import { Icon, type IconName } from "../components/Icon";
-import { DonutChart } from "../components/DonutChart";
 import { api } from "../api/client";
-import type { AccessSettingsDto, AccessStatsDto, StatsRange, SystemStatusDto } from "../api/types";
-import type { AccessBreakdown } from "../data/preview";
-import { statSlices } from "./logic";
+import type { AccessSettingsDto, SystemStatusDto } from "../api/types";
 import { Modal, Toggle } from "./ui";
 import { Card, CardTitle } from "./shared";
 
@@ -140,63 +137,5 @@ export function OverrideDialog({ seconds, onClose, onDone }: { seconds: number |
         </div>
       </form>
     </Modal>
-  );
-}
-
-/* ------------------------------------------------------------------ statistics */
-
-const RANGE_LABEL: Record<StatsRange, string> = { today: "Today", week: "This Week", month: "This Month" };
-
-export function StatsCard({ stats, range, onRange, error }: { stats: AccessStatsDto | null; range: StatsRange; onRange: (r: StatsRange) => void; error: string | null }) {
-  const slices = stats ? statSlices(stats) : [];
-  return (
-    <Card label="Access statistics" class="am-stats-card flex min-h-0 flex-col px-16 pt-14 pb-10" delay={200}>
-      <div class="flex items-center justify-between">
-        <CardTitle icon="chartNoAxesColumn">Access Statistics</CardTitle>
-        <label class="am-range relative inline-flex items-center">
-          <span class="sr-only">Time range</span>
-          <select class="am-input am-select-sm" value={range} disabled={!!error} onChange={(e) => onRange((e.target as HTMLSelectElement).value as StatsRange)}>
-            {(Object.keys(RANGE_LABEL) as StatsRange[]).map((r) => <option key={r} value={r}>{RANGE_LABEL[r]}</option>)}
-          </select>
-        </label>
-      </div>
-      {!stats || error ? (
-        // Empty chart: grey track only, no totals or percentages.
-        <div class="flex min-h-0 flex-1 items-center gap-18 pl-6" role="status">
-          <DonutChart data={[]} size={112} thickness={12} class="shrink-0 opacity-70">
-            <Icon name="chartNoAxesColumn" size="1.1rem" class="text-(color:--text-muted)" />
-            <div class="mt-4 max-w-72 text-center text-10 leading-tight text-(color:--text-muted)">{error ? "No statistics available" : "Loading…"}</div>
-          </DonutChart>
-          <ul class="m-0 flex flex-1 list-none flex-col gap-10 p-0 text-12">
-            {statSlices({ total: 0, authorized: 0, denied: 0, suspicious: 0, hold: 0 }).map((s) => (
-              <li key={s.key} class="flex items-center gap-8 opacity-60">
-                <span class="h-9 w-9 shrink-0 rounded-full" style={{ background: s.color }} />
-                <span class="flex-1">{s.label}</span>
-                <span class="w-40 text-right text-(color:--text-muted)">–</span>
-              </li>
-            ))}
-            {error && <li class="am-warn-text text-10">{error}: statistics can't be loaded.</li>}
-          </ul>
-        </div>
-      ) : (
-        <div class="flex min-h-0 flex-1 items-center gap-18 pl-6">
-          {/* shared Dashboard donut (unchanged); its key type lists the Dashboard's categories, hence the cast */}
-          <DonutChart key={`${range}-${stats.total}`} data={slices.map((s) => ({ key: s.key, label: s.label, count: s.count, color: s.color })) as unknown as AccessBreakdown[]} size={112} thickness={12} class="shrink-0">
-            <div class="text-24 leading-none font-bold tabular-nums" data-testid="stats-total">{stats.total}</div>
-            <div class="mt-4 text-10 text-(color:--text-muted)" title={stats.total === 0 ? `No access attempts ${RANGE_LABEL[range].toLowerCase()}` : undefined}>Total Access</div>
-          </DonutChart>
-          <ul class="m-0 flex flex-1 list-none flex-col gap-10 p-0 text-12">
-            {slices.map((s) => (
-              <li key={s.key} class="flex items-center gap-8" data-testid={`stat-${s.key}`}>
-                <span class="status-dot h-9 w-9 shrink-0 rounded-full" style={{ background: s.color, color: s.color }} />
-                <span class="flex-1">{s.label}</span>
-                <span class="font-semibold tabular-nums">{s.count}</span>
-                <span class="w-40 text-right text-(color:--text-muted) tabular-nums">({s.percent}%)</span>
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-    </Card>
   );
 }

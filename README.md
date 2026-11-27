@@ -13,8 +13,8 @@ smart-home-security/
 | 1. Dashboard | Done (approved design, preview data, labelled `PREVIEW`) |
 | 2. Live Monitoring | Done. Connected to the backend |
 | 3. Access Management | Done, approved. Family members only: registration, photo upload, webcam capture, face enrollment, edit, remove |
-| 4. Security Events | Done, waiting for approval. Event history with tabs, member and time filters, CSV export, HOLD resolution, advisory security analysis with explanations, notification history. The header bell shows real backend alerts on every page |
-| 5. Analytics | Not built. Until then the route shows the access statistics card moved from Page 3 |
+| 4. Security Events | Done, approved. Event history with tabs, member and time filters, CSV export, HOLD resolution, advisory security analysis with explanations, notification history. The header bell shows real backend alerts on every page |
+| 5. Analytics | Done, waiting for approval. Read-only charts from recorded decisions: activity trend, ALLOW/DENY/HOLD distribution with HOLD outcomes, suspicious activity, attempts by time of day, per-member statistics, 24 h / 7 d / 30 d / all-time filters, CSV export. Empty and backend-offline states |
 | 6. Settings | Not built. Until then the route shows the access control settings card (Face Recognition, Manual Override, Auto Lock) moved from Page 3 |
 
 The app has exactly these six pages. There is no separate AI Assistant, notification centre or access-history

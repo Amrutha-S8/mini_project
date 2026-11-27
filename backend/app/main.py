@@ -28,7 +28,7 @@ from .access.door import VirtualDoor
 from .access.engine import AccessEngine, HoldError, OverrideError
 from .access.settings import AccessSettings, AccessSettingsStore, SettingsError
 from .camera import CameraService
-from .security import feed
+from .security import analytics, feed
 from .security.analysis import SecurityAnalyzer, attempt_counts
 from .config import Settings, load_settings
 from .db import Database, member_photo_file
@@ -600,6 +600,17 @@ def create_app(
                                          "The thresholds are applied by AccessEngine.")
         detail["hold_timeout_s"] = pol.hold_timeout_s
         return detail
+
+    # ------------------------------------------------------------ analytics (read-only)
+    @app.get("/api/analytics", dependencies=[Depends(require_reader)])
+    def analytics_report(range: str = Query("7d", pattern=RANGE_PATTERN)):  # noqa: A002
+        return analytics.report(db, range, clock())
+
+    @app.get("/api/analytics/export.csv", dependencies=[Depends(require_reader)])
+    def analytics_export(range: str = Query("7d", pattern=RANGE_PATTERN)):  # noqa: A002
+        body = analytics.report_csv(analytics.report(db, range, clock()))
+        name = f"analytics-{range}-{datetime.fromtimestamp(clock()).strftime('%Y%m%d-%H%M')}.csv"
+        return Response(body, media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
     # ------------------------------------------------------------ door
     @app.get("/api/door", dependencies=[Depends(require_reader)])

@@ -1,0 +1,329 @@
+/**
+ * Page 5 - Analytics.
+ *
+ * Read-only charts over recorded AccessEngine decisions and security alerts, all from GET /api/analytics.
+ * Each series is built from the same attempt rows, so trend, distribution, time of day and member rows add
+ * up to the totals. With no records the cards say so; with no backend they say the backend is offline.
+ */
+import type { ComponentChildren } from "preact";
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+import { Icon, type IconName } from "../components/Icon";
+import { DonutChart } from "../components/DonutChart";
+import { MemberAvatar } from "../components/Avatar";
+import { api, saveFile, subscribeEvents } from "../api/client";
+import type { AnalyticsDto, SecurityRange } from "../api/types";
+import type { AccessBreakdown } from "../data/preview";
+import { Card, CardTitle, errText } from "../access/shared";
+import { Toasts, useToasts } from "../access/ui";
+import { fmtEventTime, fmtFull } from "../events/logic";
+import { useClock } from "../lib/hooks";
+import { HourBars, SuspiciousChart, TrendChart, TrendLegend } from "../analytics/charts";
+import { busiestHour, change, RANGE_TEXT, SERIES, share } from "../analytics/logic";
+
+const RANGES: { id: SecurityRange; label: string; long: string }[] = [
+  { id: "24h", label: "24H", long: "last 24 hours" },
+  { id: "7d", label: "7D", long: "last 7 days" },
+  { id: "30d", label: "30D", long: "last 30 days" },
+  { id: "all", label: "All", long: "all time" },
+];
+const LIVE = new Set(["access_decision", "security_alert"]);
+
+function useAnalytics(range: SecurityRange) {
+  const [data, setData] = useState<AnalyticsDto | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const r = useRef(range);
+  r.current = range;
+  const load = useCallback(() => {
+    const want = r.current;
+    return api.analytics(want).then(
+      (d) => {
+        if (r.current === want) {
+          setData(d);
+          setError(null);
+        }
+      },
+      (e) => setError(errText(e)),
+    );
+  }, []);
+  useEffect(() => {
+    setData(null);
+    load();
+  }, [range]);
+  useEffect(() => {
+    let timer = 0;
+    const unsub = subscribeEvents(
+      (e) => {
+        if (!LIVE.has(e.type)) return;
+        window.clearTimeout(timer);
+        timer = window.setTimeout(load, 800);
+      },
+      (connected) => (connected ? load() : setError((x) => x ?? "Backend offline")),
+    );
+    const poll = window.setInterval(() => setError((x) => (x ? (load(), x) : x)), 10000); // retry while offline
+    return () => {
+      unsub();
+      window.clearTimeout(timer);
+      window.clearInterval(poll);
+    };
+  }, []);
+  return { data: error ? null : data, error, loading: !data && !error };
+}
+
+/* ------------------------------------------------------------------ page */
+
+export function Analytics() {
+  const [range, setRange] = useState<SecurityRange>("7d");
+  const { data, error, loading } = useAnalytics(range);
+  const toasts = useToasts();
+  const empty = !!data && data.totals.total === 0;
+  const long = RANGES.find((x) => x.id === range)!.long;
+
+  const exportCsv = async () => {
+    try {
+      const f = await api.analyticsExport(range);
+      saveFile(f);
+      toasts.push("ok", `Exported ${f.filename}`);
+    } catch (e) {
+      toasts.push("bad", `Export failed: ${errText(e)}`, 8000);
+    }
+  };
+
+  return (
+    <>
+      <div class="an-toolbar rise-in flex items-center justify-between gap-10" style={{ "--d": "40ms" }}>
+        <p class="m-0 truncate text-11 text-(color:--text-muted)" data-testid="an-basis">
+          {error ? "Backend unavailable: no analytics can be shown."
+            : !data ? "Loading analytics…"
+            : empty ? `No access attempts recorded in the ${long}.`
+            : `${data.totals.total} recorded access attempt${data.totals.total === 1 ? "" : "s"} · ${fmtFull(data.since * 1000)} – now · per ${data.bucket}`}
+        </p>
+        <div class="flex shrink-0 items-center gap-8">
+          <div class="an-seg flex rounded-8 p-2" role="radiogroup" aria-label="Date range">
+            {RANGES.map((x) => (
+              <button key={x.id} type="button" role="radio" aria-checked={range === x.id} title={x.long}
+                class={`an-seg-btn h-24 cursor-pointer rounded-6 px-12 text-11 font-semibold ${range === x.id ? "an-seg-on" : ""}`}
+                onClick={() => setRange(x.id)}>{x.label}</button>
+            ))}
+          </div>
+          <button type="button" class="neon-button inline-flex h-28 cursor-pointer items-center gap-6 rounded-8 px-10 text-11 font-medium disabled:cursor-default disabled:opacity-50"
+            disabled={!data} title={data ? "Download this report as CSV" : "Backend unavailable"} onClick={exportCsv}>
+            <Icon name="download" size="0.9rem" strokeWidth={2.2} /> Export CSV
+          </button>
+        </div>
+      </div>
+
+      <Kpis data={data} error={error} range={range} />
+
+      <ChartCard cls="an-trend-card" icon="chartNoAxesColumn" title="Access Activity Trend" delay={140} state={{ data, error, loading, empty, long }} right={data && !empty ? <TrendLegend /> : null}>
+        {data && <TrendChart data={data} range={range} />}
+      </ChartCard>
+      <ChartCard cls="an-dist-card" icon="shieldCheck" title="Decision Distribution" delay={170} state={{ data, error, loading, empty, long }}>
+        {data && <Distribution data={data} />}
+      </ChartCard>
+      <ChartCard cls="an-hour-card" icon="clock" title="Attempts by Time of Day" delay={200} state={{ data, error, loading, empty, long }}
+        right={data && !empty ? <BusiestHour data={data} /> : null}>
+        {data && <HourBars data={data} />}
+      </ChartCard>
+      <ChartCard cls="an-susp-card" icon="triangleAlert" title="Suspicious Activity" delay={230}
+        state={{ data, error, loading, empty: !!data && data.totals.suspicious === 0 && data.alerts.total === 0, long, emptyText: `No suspicious activity in the ${long}.`, emptyOk: true }}
+        right={data && (data.totals.suspicious || data.alerts.total) ? <SuspiciousLegend /> : null}>
+        {data && <SuspiciousChart data={data} range={range} />}
+      </ChartCard>
+      <ChartCard cls="an-members-card" icon="users" title="Member Statistics" delay={260} state={{ data, error, loading, empty, long }}
+        right={data && !empty ? <span class="text-10 text-(color:--text-muted)" data-testid="an-member-count">{data.members.length} {data.members.length === 1 ? "row" : "rows"}</span> : null}>
+        {data && <Members data={data} />}
+      </ChartCard>
+      <Toasts items={toasts.items} dismiss={toasts.dismiss} />
+    </>
+  );
+}
+
+/* ------------------------------------------------------------------ KPI cards */
+
+function Kpis({ data, error, range }: { data: AnalyticsDto | null; error: string | null; range: SecurityRange }) {
+  const t = data?.totals;
+  const denied = t ? t.denied + t.suspicious : 0;
+  const rate = t ? share(t.authorized, t.total) : null;
+  const ch = data ? change(data.totals.total, data.previous?.total) : null;
+  const cards: { key: string; label: string; icon: IconName; color: string; value: string | null; sub: ComponentChildren }[] = [
+    {
+      key: "total", label: "Total Attempts", icon: "users", color: "#4aa8ff", value: t ? String(t.total) : null,
+      sub: !data ? null : range === "all"
+        ? data.first_record_at ? `Since ${fmtFull(data.first_record_at * 1000).slice(0, 11)}` : "No records yet"
+        : <span class={ch?.dir === "up" ? "text-[#4aa8ff]" : ch?.dir === "down" ? "text-[#8ea4d2]" : ""}>
+            {ch?.dir === "up" ? "▲ " : ch?.dir === "down" ? "▼ " : ""}{ch?.text} {ch?.dir !== "none" && `vs ${RANGE_TEXT[range]}`}
+          </span>,
+    },
+    {
+      key: "rate", label: "Allowed", icon: "circleCheck", color: SERIES.authorized.color, value: t ? (rate === null ? "–" : `${rate}%`) : null,
+      sub: t ? (t.total ? `${t.authorized} of ${t.total} attempts` : "No attempts") : null,
+    },
+    {
+      key: "denied", label: "Denied", icon: "circleX", color: SERIES.denied.color, value: t ? String(denied) : null,
+      sub: t ? `${t.suspicious} unknown face${t.suspicious === 1 ? "" : "s"} · ${t.denied} registered` : null,
+    },
+    {
+      key: "alerts", label: "Security Alerts", icon: "triangleAlert", color: SERIES.suspicious.color, value: data ? String(data.alerts.total) : null,
+      sub: data ? `${data.alerts.high} high · ${data.alerts.medium} medium` : null,
+    },
+  ];
+  return (
+    <div class="an-kpis grid gap-10" role="list" aria-label="Key figures">
+      {cards.map((c, i) => (
+        <section key={c.key} role="listitem" aria-label={c.label} class="glass-card se-stat rise-in flex items-center gap-10 px-12" style={{ "--d": `${60 + i * 30}ms`, "--c": c.color }}>
+          <span class="se-stat-icon grid h-30 w-30 shrink-0 place-items-center rounded-8"><Icon name={c.icon} size="1.1rem" strokeWidth={2.3} /></span>
+          <div class="min-w-0">
+            <div class="truncate text-10 text-(color:--text-muted)">{c.label}</div>
+            <div class="text-16 leading-tight font-bold tabular-nums" data-testid={`an-kpi-${c.key}`}
+              title={c.value === null ? (error ? `${error}: no figures available` : "Loading…") : undefined}>
+              {c.value ?? <span class="text-(color:--text-muted)">–</span>}
+            </div>
+            <div class="truncate text-9 text-(color:--text-muted)" data-testid={`an-kpi-${c.key}-sub`}>{c.sub ?? (error ? "Backend offline" : "")}</div>
+          </div>
+        </section>
+      ))}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ card shell with empty / offline states */
+
+function ChartCard({ cls, icon, title, delay, state, right, children }: {
+  cls: string;
+  icon: IconName;
+  title: string;
+  delay: number;
+  state: { data: AnalyticsDto | null; error: string | null; loading: boolean; empty: boolean; long: string; emptyText?: string; emptyOk?: boolean };
+  right?: ComponentChildren;
+  children: ComponentChildren;
+}) {
+  const { error, loading, empty } = state;
+  return (
+    <Card label={title} class={`${cls} flex min-h-0 flex-col px-14 pt-12 pb-10`} delay={delay}>
+      <div class="flex min-h-22 flex-wrap items-center justify-between gap-x-8 gap-y-2">
+        <div class="whitespace-nowrap">
+          <CardTitle icon={icon}>{title}</CardTitle>
+        </div>
+        {right && <div class="whitespace-nowrap">{right}</div>}
+      </div>
+      <div class="relative mt-6 min-h-0 flex-1">
+        {error || loading || empty ? (
+          <div class="an-empty absolute inset-0 grid place-items-center text-center" role="status" data-state={error ? "offline" : loading ? "loading" : "empty"}>
+            <div class="max-w-260">
+              <Icon name={error ? "circleAlert" : loading ? "clock" : state.emptyOk ? "circleCheck" : "chartNoAxesColumn"} size="1.3rem"
+                class={`mx-auto ${error ? "text-[#ffc53d]" : state.emptyOk ? "text-ok" : "text-(color:--text-muted)"}`} />
+              <div class="mt-6 text-12 font-semibold">{error ? "Backend offline" : loading ? "Loading…" : state.emptyText ?? "No data for this period"}</div>
+              {(error || (!loading && !state.emptyOk)) && (
+                <div class="mt-2 text-10 leading-snug text-(color:--text-muted)">
+                  {error ? "Analytics use real records only, so nothing is shown until the backend is running." : `No access attempts recorded in the ${state.long}.`}
+                </div>
+              )}
+            </div>
+          </div>
+        ) : (
+          children
+        )}
+      </div>
+    </Card>
+  );
+}
+
+/* ------------------------------------------------------------------ distribution */
+
+function Distribution({ data }: { data: AnalyticsDto }) {
+  const t = data.totals;
+  const slices = [
+    { key: "allowed", label: "Allowed", full: "Allowed (ALLOW)", count: t.authorized, color: "#20F5A0" },
+    { key: "denied", label: "Denied (known)", full: "Denied (DENY), registered member", count: t.denied, color: SERIES.denied.color },
+    { key: "suspicious", label: "Unknown face", full: "Denied (DENY), unknown face", count: t.suspicious, color: SERIES.suspicious.color },
+    { key: "hold", label: "On hold", full: "Still on HOLD, waiting for a decision", count: t.hold, color: SERIES.hold.color },
+  ];
+  const ho = data.hold_outcomes;
+  return (
+    <div class="flex h-full flex-col">
+      <div class="flex min-h-0 flex-1 items-center gap-10">
+        <DonutChart key={`${data.range}-${t.total}`} data={slices as unknown as AccessBreakdown[]} size={94} thickness={11} class="shrink-0">
+          <div class="text-22 leading-none font-bold tabular-nums" data-testid="an-dist-total">{t.total}</div>
+          <div class="mt-3 text-9 text-(color:--text-muted)">attempts</div>
+        </DonutChart>
+        <ul class="m-0 flex min-w-0 flex-1 list-none flex-col gap-6 p-0 text-11">
+          {slices.map((s) => (
+            <li key={s.key} class="flex items-center gap-6" title={s.full} data-slice={s.key} data-count={s.count}>
+              <span class="status-dot h-8 w-8 shrink-0 rounded-full" style={{ background: s.color, color: s.color }} />
+              <span class="min-w-0 flex-1 truncate">{s.label}</span>
+              <span class="font-semibold tabular-nums">{s.count}</span>
+              <span class="w-26 text-right text-10 text-(color:--text-muted) tabular-nums">{share(s.count, t.total)}%</span>
+            </li>
+          ))}
+        </ul>
+      </div>
+      <p class="m-0 mt-4 text-10 leading-snug text-(color:--text-muted)" data-testid="an-hold-outcomes">
+        {ho.raised === 0 ? "No HOLD decisions in this period." : (
+          <>HOLD decisions: <b class="text-(color:--text)">{ho.raised}</b> · {ho.approved} approved · {ho.denied} denied · {ho.expired} expired
+            {ho.superseded ? ` · ${ho.superseded} replaced by a later decision` : ""} · {ho.pending} waiting</>
+        )}
+      </p>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ small legends */
+
+function BusiestHour({ data }: { data: AnalyticsDto }) {
+  const b = busiestHour(data.by_hour);
+  return b ? (
+    <span class="text-10 text-(color:--text-muted)" data-testid="an-busiest">
+      Busiest: <b class="text-(color:--text)">{String(b.hour).padStart(2, "0")}:00</b> ({b.total})
+    </span>
+  ) : null;
+}
+
+function SuspiciousLegend() {
+  return (
+    <div class="flex items-center gap-10 text-10 text-(color:--text-muted)">
+      <span class="inline-flex items-center gap-4"><span class="h-8 w-8 rounded-2" style={{ background: SERIES.suspicious.color }} /> Unknown faces</span>
+      <span class="inline-flex items-center gap-4"><span class="h-7 w-7 rotate-45 bg-[#ff3d5e]" /> Alerts</span>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ members */
+
+const KIND_ICON: Record<string, IconName> = { unknown: "triangleAlert", uncertain: "circlePause", manual: "tabletDoor" };
+
+function Members({ data }: { data: AnalyticsDto }) {
+  const now = useClock().getTime();
+  const max = Math.max(...data.members.map((m) => m.total), 1);
+  return (
+    <ul class="an-members m-0 flex h-full list-none flex-col gap-7 overflow-y-auto p-0 pr-4 pb-14">
+      {data.members.map((m) => {
+        const rate = share(m.authorized, m.total);
+        return (
+          <li key={m.key} class="flex items-center gap-8" data-member-key={m.key} data-total={m.total} data-allowed={m.authorized}>
+            {m.kind === "member" && m.member_id !== null ? (
+              <span class="an-ava grid h-24 w-24 shrink-0 place-items-center overflow-hidden rounded-full"><MemberAvatar seed={m.member_id} class="h-24 w-24" /></span>
+            ) : (
+              <span class="an-ava grid h-24 w-24 shrink-0 place-items-center rounded-full" style={{ color: m.kind === "unknown" ? SERIES.suspicious.color : m.kind === "uncertain" ? SERIES.hold.color : "#4aa8ff" }}>
+                <Icon name={KIND_ICON[m.kind]} size="0.85rem" strokeWidth={2.3} />
+              </span>
+            )}
+            <div class="min-w-0 flex-1">
+              <div class="flex items-baseline justify-between gap-6">
+                <span class="truncate text-11 font-semibold" title={m.name}>{m.name}</span>
+                <span class="shrink-0 text-11 font-bold tabular-nums">{m.total}</span>
+              </div>
+              <div class="an-mbar mt-3 flex h-4 overflow-hidden rounded-full" style={{ width: `${Math.max(8, (m.total / max) * 100)}%` }}
+                title={`Allowed ${m.authorized} · Denied ${m.denied + m.suspicious} · On hold ${m.hold}`}>
+                {(["authorized", "denied", "suspicious", "hold"] as const).map((k) => m[k] ? <span key={k} style={{ flex: m[k], background: SERIES[k].color }} /> : null)}
+              </div>
+              <div class="mt-2 truncate text-9 text-(color:--text-muted)">
+                {rate === null ? "" : `${rate}% allowed`}
+                {m.last_at ? ` · last ${fmtEventTime(m.last_at * 1000, now)}` : ""}
+              </div>
+            </div>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
