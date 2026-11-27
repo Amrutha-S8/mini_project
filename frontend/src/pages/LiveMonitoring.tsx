@@ -349,7 +349,7 @@ function CameraStatusCard({ cam, rec, backend }: { cam: ReturnType<typeof useCam
         <span class={`status-dot inline-block h-16 w-16 rounded-full ${live ? "bg-ok text-ok" : cam.status === "error" ? "bg-bad text-bad" : "bg-hold text-hold"}`} />
         <span class={`text-20 font-bold ${live ? "text-ok text-glow-green" : cam.status === "error" ? "text-bad" : "text-hold"}`}>{headline}</span>
       </div>
-      <p class="m-0 mt-4 line-clamp-2 text-11 text-(color:--text-muted)">{sub}</p>
+      <p class="m-0 mt-4 text-11 leading-snug text-(color:--text-muted) [overflow-wrap:anywhere]">{sub}</p>
       <div class="mt-8 border-t border-(color:--card-border)/40 pt-6">
         <Row icon="monitor" label="Resolution" value={live && cam.width ? `${cam.width} × ${cam.height}` : "-"} />
         <Row icon="gauge" label="FPS" value={live ? `${cam.fps} FPS` : "-"} />

@@ -98,7 +98,7 @@ export function Settings({ theme, onThemeChange }: { theme: Theme; onThemeChange
   return (
     <>
       <div class="st-toolbar rise-in flex items-center justify-between gap-10" style={{ "--d": "40ms" }}>
-        <p class="m-0 truncate text-11 text-(color:--text-muted)" data-testid="st-basis">
+        <p class="st-wrap m-0 text-11 text-(color:--text-muted)" data-testid="st-basis">
           {d.error ? "Backend offline: settings can't be loaded or changed. Nothing below is a saved value."
             : !s ? "Loading settings from the backend…"
             : <>Saved settings loaded from the backend at {formatClock(new Date(d.loadedAt ?? Date.now()))}. Changes need the admin token, save immediately and are logged in Security Events.</>}
@@ -172,12 +172,12 @@ function SCard({ cls, icon, title, delay, ctx, right, children }: {
   );
 }
 
-function Row({ title, sub, children, testid, wrap }: { title: ComponentChildren; sub?: ComponentChildren; children?: ComponentChildren; testid?: string; wrap?: boolean }) {
+function Row({ title, sub, children, testid }: { title: ComponentChildren; sub?: ComponentChildren; children?: ComponentChildren; testid?: string }) {
   return (
     <div class="st-row flex min-h-26 shrink-0 items-center gap-10 py-1" data-testid={testid}>
       <div class="min-w-0 flex-1">
-        <div class="truncate text-12 font-medium">{title}</div>
-        {sub !== undefined && <div class={`${wrap ? "line-clamp-2 break-words" : "truncate"} text-10 leading-snug text-(color:--text-muted)`}>{sub}</div>}
+        <div class="st-wrap text-12 font-medium">{title}</div>
+        {sub !== undefined && <div class="st-wrap text-10 leading-snug text-(color:--text-muted)">{sub}</div>}
       </div>
       {children}
     </div>
@@ -285,10 +285,10 @@ function CameraCard({ ctx, onFrameRate, onDevice }: { ctx: Ctx; onFrameRate: (fp
   return (
     <SCard cls="st-camera-card" icon="camera" title="Camera" delay={100} ctx={ctx}
       right={c ? <State ok={c.vision.ready}>{c.vision.ready ? (c.vision.test_double ? "TEST DOUBLE" : "Recognition ready") : "Recognition unavailable"}</State> : null}>
-      <Row title="Recognition engine" testid="st-vision" wrap
+      <Row title="Recognition engine" testid="st-vision"
         sub={!c ? <Unknown ctx={ctx} /> : c.vision.ready ? `Ready · ${c.enrolled_faces} enrolled face${c.enrolled_faces === 1 ? "" : "s"}`
           : <span class="am-warn-text" title={c.vision.reason ?? ""}>{c.vision.reason ?? "Not running"}</span>} />
-      <Row title="Live camera" testid="st-camera-live" wrap
+      <Row title="Live camera" testid="st-camera-live"
         sub={!c ? <Unknown ctx={ctx} /> : sess
           ? `Connected: ${sess.label ?? "camera"}${sess.width ? ` ${sess.width}×${sess.height}` : ""} · ${sess.frames} frames${sess.last_frame_at ? ` · last ${fmtEventTime(sess.last_frame_at * 1000, now)}` : ""}`
           : "Not streaming. Live Monitoring starts it"}>
@@ -336,7 +336,7 @@ function NotifyCard({ ctx, onTest }: { ctx: Ctx; onTest: () => void }) {
   return (
     <SCard cls="st-notify-card" icon="mail" title="WhatsApp / SMS" delay={130} ctx={ctx}
       right={n ? <State ok={any}>{any ? "Alerts can be sent" : "Alerts not sent"}</State> : null}>
-      <Row title="Twilio account" testid="st-twilio" wrap
+      <Row title="Twilio account" testid="st-twilio"
         sub={!n ? <Unknown ctx={ctx} /> : account.length ? `Missing ${account.join(", ")}` : "SID and auth token set, never shown"}>
         {n && <State ok={!account.length}>{account.length ? "Not set" : "Set"}</State>}
       </Row>
@@ -347,7 +347,7 @@ function NotifyCard({ ctx, onTest }: { ctx: Ctx; onTest: () => void }) {
           {ctx.busy === "test" ? "Sending…" : "Send test"}
         </button>
       </Row>
-      <p class="m-0 mt-auto truncate pt-3 text-10 text-(color:--text-muted)" data-testid="st-last-delivery" title={n?.last_delivery?.detail ?? ""}>
+      <p class="st-wrap m-0 mt-auto pt-3 text-10 text-(color:--text-muted)" data-testid="st-last-delivery" title={n?.last_delivery?.detail ?? ""}>
         Last message: {n ? deliveryText(n.last_delivery, now) : "–"}
       </p>
     </SCard>
@@ -396,7 +396,7 @@ function AdminCard({ ctx, onVerify, onForget }: { ctx: Ctx; onVerify: () => void
   }, []);
   return (
     <SCard cls="st-admin-card" icon="keyRound" title="Admin & Security" delay={190} ctx={ctx}>
-      <Row title="Backend admin token" testid="st-admin-token" wrap
+      <Row title="Backend admin token" testid="st-admin-token"
         sub={!a ? <Unknown ctx={ctx} /> : a.admin_token_set ? "In backend/.env · never shown" : <span class="am-warn-text">Add SHS_ADMIN_TOKEN to backend/.env</span>}>
         {a && <State ok={a.admin_token_set}>{a.admin_token_set ? "Set" : "Not set"}</State>}
       </Row>
@@ -416,7 +416,7 @@ function AdminCard({ ctx, onVerify, onForget }: { ctx: Ctx; onVerify: () => void
       </Row>
       <Row title="Other devices" testid="st-remote"
         sub={!a ? <Unknown ctx={ctx} /> : <span title={a.allowed_origins.join("\n")}>Need the token · {a.allowed_origins.length} web origin{a.allowed_origins.length === 1 ? "" : "s"} allowed</span>} />
-      <Row title="Access decisions" testid="st-authority" wrap
+      <Row title="Access decisions" testid="st-authority"
         sub={ctx.s ? `${ctx.s.system.decision_authority} only. AI and the ${ctx.s.system.security_analysis.split(",")[0]} analysis can't change them` : <Unknown ctx={ctx} />} />
     </SCard>
   );

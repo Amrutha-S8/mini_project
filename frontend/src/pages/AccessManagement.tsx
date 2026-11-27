@@ -154,7 +154,7 @@ function MemberCard({ member, index, onEdit, onRemove, onRetry }: {
   const canRetry = member.has_photo && !member.enrolled;
   const item = "flex w-full cursor-pointer items-center gap-8 rounded-6 border-0 bg-transparent px-8 py-6 text-left text-12 hover:bg-[rgba(70,140,255,0.15)]";
   return (
-    <div role="listitem" class="am-member rise-in relative flex flex-col items-center justify-center rounded-10 px-8 pt-10 pb-10" style={{ "--d": `${120 + index * 50}ms` }} data-member-id={member.id}>
+    <div role="listitem" class="am-member rise-in relative flex flex-col items-center justify-start rounded-10 px-8 pt-16 pb-10" style={{ "--d": `${120 + index * 50}ms` }} data-member-id={member.id}>
       <div class="absolute top-6 right-4" ref={ref}>
         <button type="button" class="am-icon-btn grid h-22 w-22 cursor-pointer place-items-center rounded-6" aria-label={`Actions for ${member.name}`} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
           <Icon name="ellipsisVertical" size="1rem" strokeWidth={2.6} />
@@ -182,8 +182,8 @@ function MemberCard({ member, index, onEdit, onRemove, onRetry }: {
       <div class="am-avatar-ring grid h-72 w-72 shrink-0 place-items-center rounded-full">
         <MemberPhoto member={member} class="h-66 w-66 rounded-full" />
       </div>
-      <div class="mt-9 w-full shrink-0 truncate px-4 text-center text-13 leading-[1.25] font-semibold" title={`${member.name} · ${member.relation}`}>{member.name}</div>
-      <span class={`am-badge am-badge-${badge.tone} mt-8 inline-flex h-22 shrink-0 items-center gap-5 rounded-full px-10 text-11 font-medium whitespace-nowrap`} title={badge.title}>
+      <div class="mt-9 mb-8 line-clamp-3 w-full shrink-0 px-4 text-center text-13 leading-[1.25] font-semibold [overflow-wrap:anywhere]" title={`${member.name} · ${member.relation}`}>{member.name}</div>
+      <span class={`am-badge am-badge-${badge.tone} mt-auto inline-flex h-22 shrink-0 items-center gap-5 rounded-full px-10 text-11 font-medium whitespace-nowrap`} title={badge.title}>
         <Icon name={badge.tone === "ok" ? "circleCheck" : "circleAlert"} size="0.8rem" strokeWidth={2.4} />
         {retrying ? "Enrolling…" : badge.label}
       </span>
@@ -217,9 +217,9 @@ function EnrollmentStatusCard({ members, status, error }: { members: MemberDto[]
           Face recognition
         </div>
         <div class="mt-3 text-11 leading-snug">{engine.text}</div>
-        {engine.reason && <div class="mt-2 truncate text-10 leading-snug text-(color:--text-muted)" title={engine.reason}>{engine.reason}</div>}
+        {engine.reason && <div class="mt-2 text-10 leading-snug text-(color:--text-muted) [overflow-wrap:anywhere]">{engine.reason}</div>}
       </div>
-      <ul class="m-0 mt-8 flex list-none flex-col gap-5 p-0 text-12">
+      <ul class="m-0 mt-6 flex list-none flex-col gap-4 p-0 text-12">
         {rows.map((r) => (
           <li key={r.label} class="flex items-center gap-8">
             <span class="h-8 w-8 shrink-0 rounded-full" style={{ background: r.color }} aria-hidden="true" />
@@ -228,7 +228,7 @@ function EnrollmentStatusCard({ members, status, error }: { members: MemberDto[]
           </li>
         ))}
       </ul>
-      <button type="button" class="mt-auto flex cursor-pointer items-center gap-5 self-start border-0 bg-transparent p-0 pt-6 text-11 font-semibold text-[#4aa8ff] hover:text-cyan"
+      <button type="button" class="mt-auto flex cursor-pointer items-center gap-5 self-start border-0 bg-transparent p-0 pt-4 text-11 font-semibold text-[#4aa8ff] hover:text-cyan"
         onClick={() => navigate("security-events")}>
         Member access records: Security Events <Icon name="arrowRight" size="0.8rem" strokeWidth={2.4} />
       </button>

@@ -82,10 +82,10 @@ export function RecentActivityCard({ data, error }: { data: DashboardData | null
           )}
           <span class="thumb-scan absolute right-0 left-0 h-2 bg-cyan/80 shadow-[0_0_0.4rem_#00D9FF]" aria-hidden="true" />
         </div>
-        <ul class="m-0 flex min-w-0 list-none flex-col gap-8 p-0 text-12 whitespace-nowrap">
+        <ul class="m-0 flex min-w-0 list-none flex-col gap-6 p-0 text-12 whitespace-nowrap">
           <li class="flex min-w-0 items-center gap-8" data-testid="dash-recent">
             <span class={`status-dot h-6 w-6 shrink-0 rounded-full ${v ? "" : "bg-[#8ea4d2] text-[#8ea4d2]"}`} style={v ? { background: badgeColor(v.badge), color: badgeColor(v.badge) } : undefined} />
-            <span class="truncate" title={v ? `${v.title} · ${v.who}` : undefined}>
+            <span class="line-clamp-2 leading-tight whitespace-normal [overflow-wrap:anywhere]" title={v ? `${v.title} · ${v.who}` : undefined}>
               {v ? v.title : !data ? (error ? "Backend offline" : "Loading…") : "No activity in 24 h"}
             </span>
           </li>

@@ -90,7 +90,7 @@ export function Analytics() {
   return (
     <>
       <div class="an-toolbar rise-in flex items-center justify-between gap-10" style={{ "--d": "40ms" }}>
-        <p class="m-0 truncate text-11 text-(color:--text-muted)" data-testid="an-basis">
+        <p class="m-0 text-11 text-(color:--text-muted) [overflow-wrap:anywhere]" data-testid="an-basis">
           {error ? "Backend unavailable: no analytics can be shown."
             : !data ? "Loading analytics…"
             : empty ? `No access attempts recorded in the ${long}.`
@@ -177,7 +177,7 @@ function Kpis({ data, error, range }: { data: AnalyticsDto | null; error: string
               title={c.value === null ? (error ? `${error}: no figures available` : "Loading…") : undefined}>
               {c.value ?? <span class="text-(color:--text-muted)">–</span>}
             </div>
-            <div class="truncate text-9 text-(color:--text-muted)" data-testid={`an-kpi-${c.key}-sub`}>{c.sub ?? (error ? "Backend offline" : "")}</div>
+            <div class="text-9 leading-tight text-(color:--text-muted)" data-testid={`an-kpi-${c.key}-sub`}>{c.sub ?? (error ? "Backend offline" : "")}</div>
           </div>
         </section>
       ))}

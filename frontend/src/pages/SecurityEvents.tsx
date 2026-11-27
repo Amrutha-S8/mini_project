@@ -287,7 +287,7 @@ function EventsTable({ list, error, page, onPage, onOpen, category, member, memb
   const first = total ? (page - 1) * PAGE_SIZE + 1 : 0;
   return (
     <Card label="Recent security events" class="se-table-card flex min-h-0 flex-col px-14 pt-12 pb-10" delay={140}>
-      <div class="flex items-center justify-between gap-10">
+      <div class="se-table-head flex items-center justify-between gap-x-10 gap-y-6">
         <CardTitle icon="shieldCheck">{category === "all" ? "Recent Security Events" : TABS.find((t) => t.id === category)!.label}</CardTitle>
         <select class="am-input am-select-sm se-select w-auto" aria-label="Member or visitor" value={member} onChange={(e) => onMember((e.target as HTMLSelectElement).value)}>
           <option value="">All members and visitors</option>
@@ -296,10 +296,10 @@ function EventsTable({ list, error, page, onPage, onOpen, category, member, memb
           {member && member !== "unknown" && !members.some((m) => String(m.id) === member) && <option value={member}>Member #{member}</option>}
         </select>
       </div>
-      <div class="mt-8 min-h-0 flex-1 overflow-hidden">
+      <div class="se-table-wrap mt-8 min-h-0 flex-1 overflow-hidden">
         <table class="se-table w-full text-11">
           <colgroup>
-            <col class="w-[4.25rem]" /><col class="w-[8.5rem]" /><col class="w-[6.5rem]" /><col /><col class="w-[4.5rem]" />
+            <col class="w-[4.25rem]" /><col class="w-[9.75rem]" /><col class="w-[6.5rem]" /><col /><col class="w-[4.5rem]" />
           </colgroup>
           <thead>
             <tr>

@@ -741,11 +741,11 @@ button {
   overflow-x: auto;
   overflow-y: hidden;
   padding: 0.125rem 0.125rem 0.375rem;
-  align-items: start;
+  align-items: stretch; /* a two-line name makes every card in the row the same, taller height */
   scrollbar-width: thin;
 }
 .am-member {
-  height: 9.5rem;
+  min-height: 9.5rem;
   box-sizing: border-box;
   background: linear-gradient(180deg, rgba(10, 40, 110, 0.55), rgba(4, 16, 46, 0.7));
   border: 0.0625rem solid rgba(8, 123, 255, 0.7);
@@ -1276,6 +1276,20 @@ button.se-ai-alert:hover {
   .se-ai-card {
     min-height: 20rem;
   }
+  /* narrow screens: the filter drops below the title and the table scrolls sideways instead of cutting off Status */
+  .se-table-head {
+    flex-wrap: wrap;
+  }
+  .se-table-head > select {
+    max-width: 100%;
+  }
+  .se-table-wrap {
+    overflow-x: auto;
+    scrollbar-width: thin;
+  }
+  .se-table-wrap > .se-table {
+    min-width: 36rem;
+  }
 }
 
 /* Header bell dropdown: keep its button text sizes on every page (base `button { font: inherit }` is unlayered) */
@@ -1291,7 +1305,7 @@ button.se-ai-alert:hover {
   box-sizing: border-box;
   display: grid;
   grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) 17.5rem;
-  grid-template-rows: 4.375rem 1.75rem 3.25rem minmax(0, 1.1fr) minmax(0, 1fr);
+  grid-template-rows: 4.375rem minmax(1.75rem, auto) minmax(3.25rem, auto) minmax(0, 1.1fr) minmax(0, 1fr);
   column-gap: 0.6875rem;
   row-gap: 0.625rem;
   padding: 0 0.9375rem 0.75rem;
@@ -1411,7 +1425,7 @@ button.se-ai-alert:hover {
   box-sizing: border-box;
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  grid-template-rows: 4.375rem 1.5rem minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-rows: 4.375rem minmax(1.5rem, auto) minmax(0, 1fr) minmax(0, 1fr);
   column-gap: 0.6875rem;
   row-gap: 0.625rem;
   padding: 0 0.9375rem 0.75rem;
@@ -1423,6 +1437,10 @@ button.se-ai-alert:hover {
 /* utility-styled buttons need their layered font back; .am-btn and .st-select set their own (unlayered) sizes */
 .st-grid button:not(.am-btn) {
   font: revert-layer;
+}
+/* descriptions and status text wrap in full; long env names (TWILIO_ACCOUNT_SID) may break anywhere */
+.st-wrap {
+  overflow-wrap: anywhere;
 }
 .st-row + .st-row {
   border-top: 0.0625rem solid rgba(120, 160, 230, 0.12);
