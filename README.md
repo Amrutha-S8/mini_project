@@ -39,6 +39,16 @@ AI may analyse and flag events; it can never authorize access or unlock the door
 
 Unknown faces are **never enrolled automatically**. Members are enrolled only through the admin API.
 
+## Analytics and AI
+
+* **Analytics (Page 5)** are calculated from the database with SQL and plain Python (`backend/app/security/analytics.py`),
+  using the same attempt rules as Page 4. No LLM, LangChain or LangGraph is involved in any number.
+* **Security analysis (Page 4)** is rule-based and deterministic (`backend/app/security/analysis.py`). It is the baseline
+  and stays in place.
+* **Planned, optional:** after all six pages are done, LangChain may add AI explanations of security events and
+  LangGraph may coordinate the analysis workflow. That layer will be advisory only: it cannot approve access or unlock
+  the door, and the rule-based analysis keeps working without it.
+
 ## Requirements
 
 * Python **3.11 or 3.12**, 64-bit (3.10 works with an older ONNX Runtime; 3.13 and 3.14 are untested), about 1 GB of
@@ -139,4 +149,5 @@ Please run `python -m pytest -q tests/test_vision_runtime.py` on your machine an
 * The door is **virtual**. Nothing physical is controlled.
 * The InsightFace `buffalo_l` models are licensed for **non-commercial research use only**.
 * The thresholds (0.50 / 0.35) are starting values. Tune them with `SHS_MATCH_THRESHOLD` and `SHS_UNCERTAIN_THRESHOLD`.
-* The notification bell badge in the header is still preview data from Page 1.
+* The header's "System Online" label is fixed text from the approved Page 1 design. It does not check the
+  backend, so it still says "System Online" when the backend is down (the page cards do show "Backend offline").
