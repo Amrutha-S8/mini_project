@@ -89,6 +89,7 @@ class Notifier:
         self._q: queue.Queue = queue.Queue(maxsize=100)
         self._retries: list[tuple[float, int | None, str, int]] = []  # (due, event_id, text, attempt)
         self._retry_lock = threading.Lock()
+        self._busy = 0  # items the worker thread is processing right now
         self._last_sent: dict[str, float] = {}
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -340,10 +341,23 @@ class Notifier:
                 break
             try:
                 if item:
-                    self.send_now(*item)
+                    self._busy += 1
+                    try:
+                        self.send_now(*item)
+                    finally:
+                        self._busy -= 1
                 self.run_due_retries()
             except Exception:
                 log.exception("notification worker error")
+
+    def wait_idle(self, timeout: float = 5.0) -> bool:
+        """True once nothing is queued or being sent (tests and orderly shutdown)."""
+        end = time.time() + timeout
+        while time.time() < end:
+            if self._q.empty() and self._busy == 0:
+                return True
+            time.sleep(0.01)
+        return False
 
     # --- controlled retry (only for sends that never reached Twilio)
     def _schedule_retry(self, event_id, text, attempt: int) -> str | None:

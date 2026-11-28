@@ -22,6 +22,9 @@ def setup(app, clock):
     d.uncertain(mid)
     clock.advance(3600)
     app.state.events.emit("system", "warning", "Disk 100% full_test value", camera_id=None)
+    # the notifier thread records "alert not sent" events asynchronously: wait, so totals cannot change mid-test
+    app.state.notifier.drain()
+    assert app.state.notifier.wait_idle()
     return c, mid, t0, t1
 
 
