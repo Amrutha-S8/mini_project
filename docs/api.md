@@ -26,9 +26,11 @@ API description.
 | GET | `/api/system/status` | reader | Vision readiness and reason, enrolled face count, door state, notification channels |
 | GET | `/api/members` | reader | List members with `has_photo`, `enrolled` (has a face embedding), `face_count`, `enroll_error` |
 | POST | `/api/members` | admin | Create a member: `{"name", "relation"?, "schedule"?}`. Schedule: `{"days": [0-6, Mon=0], "start": "HH:MM", "end": "HH:MM"}` |
-| POST | `/api/members/register` | admin | Add Member form (`multipart/form-data`: `name`, `relation`, optional `photo`). With face recognition running, a photo without exactly one usable face is rejected (422) and nothing is saved. Without it, the photo is saved and the member is not enrolled (`enroll_error` says why) |
+| POST | `/api/members/register` | admin | Add Member form (`multipart/form-data`: `name`, `relation`, optional `photo`; for a face scan also `scan_left`, `scan_right`, `scan_up`, `scan_down`, with `photo` as the front view, checked like `PUT /face-scan` before the member is created). With face recognition running, a photo without exactly one usable face is rejected (422) and nothing is saved. Without it, the photo is saved and the member is not enrolled (`enroll_error` says why) |
 | PUT | `/api/members/{id}/photo` | admin | Replace the profile photo (field `photo`, JPEG/PNG/WebP, max 5 MB). Enrolled photo is swapped atomically; a rejected photo keeps the old one |
-| DELETE | `/api/members/{id}/photo` | admin | Remove the profile photo and its face embedding (default avatar is shown) |
+| DELETE | `/api/members/{id}/photo` | admin | Remove the profile photo and its face embeddings, including a face scan (default avatar is shown) |
+| POST | `/api/enroll/scan-check` | admin | Guided face scan, one frame (`multipart/form-data`: `frame`, `target` = front\|left\|right\|up\|down, `front_pitch` after the front step). Returns `{faces, ok, pose, yaw, pitch, hint, test_double}`. Stores nothing; 503 without face recognition |
+| PUT | `/api/members/{id}/face-scan` | admin | Replace photo and face data with a five-angle scan (fields `front`, `left`, `right`, `up`, `down`). All five are checked first; 422 names the failing angle, 409 if the face is already enrolled as another member, and nothing changes |
 | POST | `/api/members/{id}/enroll` | admin | Enrol the stored photo again (e.g. after face recognition became available). 503 if still unavailable |
 | GET | `/api/members/{id}/photo` | reader | The stored photo. Photos live in `data/photos` with random names and are not served statically |
 | GET | `/api/members/{id}` | admin | Member with enrolled faces |

@@ -45,7 +45,8 @@ double that lives only under `backend/tests/` or `frontend/scripts/`.
 
 ## Needs the Windows laptop (not verified here)
 
-Real webcam; model loading and real recognition; threshold calibration; liveness against a real printed photo
+Real webcam; model loading and real recognition; threshold calibration; whether real SCRFD landmarks follow a
+real head turning through the five face-scan angles (the limits in `app/vision/pose.py` were set on a simulated head); liveness against a real printed photo
 and phone screen (`scripts/liveness_probe.py`); a real language model (Ollama or cloud) and neural embeddings;
 WhatsApp/SMS delivery (and snapshot media through a public https address); a real phone on the home network;
 the full Windows install.

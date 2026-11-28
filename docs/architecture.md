@@ -78,8 +78,17 @@ measured on the real camera with `scripts/liveness_probe.py`. Does not stop vide
 
 ## Enrolment
 
-Members are enrolled **only** by an admin action with an explicit member: the Add/Edit Member photo (upload or
-webcam capture), "Retry enrollment", or `POST /api/members/{id}/faces`. The photo must contain exactly one clear face.
+Members are enrolled **only** by an admin action with an explicit member: the Add/Edit Member photo (upload,
+webcam capture or guided face scan), "Retry enrollment", or `POST /api/members/{id}/faces`.
+
+**Guided face scan** (`app/vision/pose.py`). Head direction comes from SCRFD's five landmarks, after rotating the eyes
+level: yaw = nose offset from the face's centre line / eye distance; pitch = nose height between the eye line and the
+mouth line, judged against the same person's front value. Limits: front |yaw| ≤ 0.07; left/right 0.15–0.50
+(about 15–45°); up/down 0.09–0.32 change in pitch (about 9–30°). On the simulated 3D head a flat photo never exceeds
+|yaw| 0.06, so it cannot pass the left/right steps. During the scan the browser posts frames to
+`POST /api/enroll/scan-check`, which stores nothing and never reaches AccessEngine (the Live Monitoring camera socket
+is not used). Registration re-checks the five kept frames and stores them as `profile` (front) and `scan-left`,
+`scan-right`, `scan-up`, `scan-down`. Matching is unchanged: the best similarity over a member's embeddings counts. The photo must contain exactly one clear face.
 Camera frames are never enrolled, so an unknown visitor can never become a member by being seen. Illustrated
 default avatars are never used for recognition. Embeddings are stored as float32 BLOBs and never returned by the API.
 

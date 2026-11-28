@@ -91,7 +91,15 @@ origins, and the backend only answers to the host names in `SHS_ALLOWED_HOSTS`. 
 ## Enrol a family member
 
 Open **http://127.0.0.1:8000/#/access-management**, click **Add Member**, enter the name and relationship,
-then **Upload Photo** or **Capture Photo** (webcam), and **Register Member**. On this laptop no admin token is
+then **Scan Face (5 angles)** (recommended), **Upload Photo** or **Capture Photo** (webcam), and **Register Member**.
+
+**Scan Face** works like setting up face unlock on a phone. The camera opens with an oval; on-screen text and an
+arrow ask the person to look straight ahead, then turn left, turn right, tilt up and tilt down. The backend reads
+the head direction from the face's landmarks about three times a second. Each angle is captured automatically once it
+has been held for a moment, and the step turns green. When all five are captured, **Register Member** checks them
+again (one clear face each, turned the right way, the same person in all five, not already enrolled as someone else)
+and enrols all five; the front view becomes the profile photo. The scan needs face recognition running; without it the
+dialog says so and Upload/Capture still work. A rescan from the card's **Update photo** replaces the earlier scan. On this laptop no admin token is
 needed; a phone or another computer is asked for `SHS_ADMIN_TOKEN` from `backend\.env`. The card shows **Enrolled** only after the backend found
 exactly one usable face in the photo and stored its ArcFace embedding. The illustrated default avatars are
 placeholders and are never used for recognition.

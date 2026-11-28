@@ -298,6 +298,19 @@ class Database:
             )
             return int(cur.lastrowid)
 
+    def replace_scan_faces(self, member_id: int, items: list[tuple[str, list[float], float | None]]) -> list[int]:
+        """Replace the member's face-scan embeddings (source 'scan-<angle>') with `items` in one transaction."""
+        with self.tx() as c:
+            c.execute("DELETE FROM face_embeddings WHERE member_id = ? AND source LIKE 'scan-%'", (member_id,))
+            ids = []
+            for angle, embedding, det_score in items:
+                cur = c.execute(
+                    "INSERT INTO face_embeddings (member_id, embedding, dim, det_score, source, created_at) VALUES (?,?,?,?,?,?)",
+                    (member_id, pack_embedding(embedding), len(embedding), det_score, f"scan-{angle}", time.time()),
+                )
+                ids.append(int(cur.lastrowid))
+            return ids
+
     def delete_faces_from(self, member_id: int, source: str) -> int:
         with self.tx() as c:
             return c.execute("DELETE FROM face_embeddings WHERE member_id = ? AND source = ?", (member_id, source)).rowcount

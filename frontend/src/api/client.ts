@@ -1,5 +1,7 @@
 import type {
   AccessDecisionRow,
+  FaceScanAngles,
+  ScanCheckDto,
   AccessSettingsDto,
   DoorDto,
   EventDto,
@@ -163,12 +165,29 @@ export const api = {
   status: (signal?: AbortSignal) => get<SystemStatusDto>("/api/system/status", signal),
   /* ---- Page 3: members ---- */
   members: (signal?: AbortSignal) => get<{ items: MemberDto[] }>("/api/members", signal).then((r) => r.items),
-  registerMember: (name: string, relation: string, photo: Blob | null) => {
+  /** `scan`: the four other angles of a guided face scan; `photo` is then its front view. */
+  registerMember: (name: string, relation: string, photo: Blob | null, scan?: FaceScanAngles | null) => {
     const fd = new FormData();
     fd.append("name", name);
     fd.append("relation", relation);
     if (photo) fd.append("photo", photo, "photo.jpg");
+    if (scan) for (const [a, b] of Object.entries(scan)) fd.append(`scan_${a}`, b, `${a}.jpg`);
     return admin<MemberPhotoResult>("POST", "/api/members/register", fd);
+  },
+  /** Replace a member's photo and face data with a guided five-angle scan. */
+  setFaceScan: (id: number, front: Blob, scan: FaceScanAngles) => {
+    const fd = new FormData();
+    fd.append("front", front, "front.jpg");
+    for (const [a, b] of Object.entries(scan)) fd.append(a, b, `${a}.jpg`);
+    return admin<MemberPhotoResult>("PUT", `/api/members/${id}/face-scan`, fd);
+  },
+  /** One camera frame during the scan: is the head turned towards `target`? Stores nothing. */
+  scanCheck: (frame: Blob, target: string, frontPitch: number | null) => {
+    const fd = new FormData();
+    fd.append("frame", frame, "frame.jpg");
+    fd.append("target", target);
+    if (frontPitch !== null) fd.append("front_pitch", String(frontPitch));
+    return admin<ScanCheckDto>("POST", "/api/enroll/scan-check", fd);
   },
   updateMember: (id: number, fields: { name?: string; relation?: string }) => admin<MemberDto>("PATCH", `/api/members/${id}`, fields),
   setMemberPhoto: (id: number, photo: Blob) => {

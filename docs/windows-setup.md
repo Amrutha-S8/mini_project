@@ -307,6 +307,13 @@ To choose a different webcam: **Settings → Camera → Camera device**, then St
 3. **Expected:** the card shows **Enrolled**. If it says the photo was not enrolled, the reason is shown
    (for example no face, two faces, too blurry); try again with a clearer photo.
 
+**Recommended: Scan Face (5 angles).** In step 1 click **Scan Face (5 angles)** instead. Sit about an arm's length
+from the camera in good light and follow the text and arrow on the camera view: look straight, turn left, turn right,
+tilt up, tilt down, slowly. Each step turns green by itself. Then **Register Member**.
+**Expected:** the message says *enrolled from 5 angles (front, left, right, up, down)*. If one step does not turn
+green within about 15 seconds, the dialog shows tips; **Start over** restarts the scan. Please note how easily each
+angle is reached on your camera: the angle limits were set on a simulated head and may need tuning.
+
 ## I1. Test recognition: ALLOW, DENY, HOLD
 
 1. **Live Monitoring → Start**, look at the camera.

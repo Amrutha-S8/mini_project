@@ -145,6 +145,22 @@ export interface EnrollmentResult {
   enrolled: boolean;
   reason: string | null;
   det_score?: number;
+  /** set after a guided face scan: the angles that were enrolled */
+  angles?: string[];
+}
+
+/** The four non-front views of a guided face scan (JPEG blobs). */
+export type FaceScanAngles = { left: Blob; right: Blob; up: Blob; down: Blob };
+
+/** POST /api/enroll/scan-check: one frame during the guided scan. */
+export interface ScanCheckDto {
+  faces: number;
+  ok: boolean;
+  pose: "front" | "left" | "right" | "up" | "down" | null;
+  yaw: number | null;
+  pitch: number | null;
+  hint: string;
+  test_double: boolean;
 }
 
 export interface MemberPhotoResult {

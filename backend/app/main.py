@@ -8,6 +8,7 @@ import hmac
 import ipaddress
 import os
 import logging
+import math
 import re
 import struct
 import threading
@@ -31,6 +32,7 @@ from .access.door import VirtualDoor
 from .access.engine import AccessEngine, HoldError, OverrideError
 from .access.settings import AccessSettings, AccessSettingsStore, SettingsError
 from .camera import CameraService
+from .vision import pose
 from .streaming import BOUNDARY, StreamTickets, Viewers, mjpeg
 from .security import analytics, feed
 from .security.analysis import SecurityAnalyzer, attempt_counts
@@ -487,8 +489,120 @@ def create_app(
     def list_members():
         return {"items": db.list_members()}
 
+    # ------------------------------------------------------------ guided multi-angle face scan
+    SCAN_ANGLES = ("left", "right", "up", "down")  # plus the front photo, which becomes the profile photo
+
+    def _cosine(a: list[float], b: list[float]) -> float:
+        na, nb = math.sqrt(sum(x * x for x in a)), math.sqrt(sum(x * x for x in b))
+        return sum(x * y for x, y in zip(a, b)) / (na * nb) if na and nb else -1.0
+
+    async def _check_scan(front: bytes, angles: dict[str, bytes], member_id: Optional[int]):
+        """Check a five-angle scan before anything is saved. Raises 4xx with the failing angle; returns (kind, front_face, faces).
+
+        Every image must show exactly one clear face, turned the way its angle says (checked from the landmarks), and
+        every angle must be the same person as the front photo. A scan that already matches ANOTHER member is refused.
+        """
+        analyzer, reason = vision()
+        if analyzer is None:
+            raise HTTPException(503, f"the face scan needs face recognition running: {reason}")
+        missing = [a for a in SCAN_ANGLES if not angles.get(a)]
+        if missing:
+            raise HTTPException(422, f"face scan incomplete: missing {', '.join(missing)}")
+        try:
+            kind = photos.validate(front, settings.max_photo_bytes)
+            for a in SCAN_ANGLES:
+                photos.validate(angles[a], settings.max_photo_bytes)
+        except photos.PhotoError as e:
+            raise HTTPException(422, f"face scan: {e}")
+        front_face, err = await _one_face(analyzer, front)
+        if front_face is None:
+            raise HTTPException(422, f"front: {err}. Look straight at the camera.")
+        fp = pose.estimate(front_face.kps)
+        if fp is None or pose.classify(fp, None) != "front":
+            raise HTTPException(422, "front: the face is not looking straight at the camera")
+        faces = {}
+        for a in SCAN_ANGLES:
+            face, err = await _one_face(analyzer, angles[a])
+            if face is None:
+                raise HTTPException(422, f"{a}: {err}")
+            p = pose.estimate(face.kps)
+            got = pose.classify(p, fp.pitch) if p else None
+            if got != a:
+                raise HTTPException(422, f"{a}: the head is not turned {a} ({'looks ' + got if got else 'between angles'})")
+            sim = _cosine(face.embedding, front_face.embedding)
+            if sim < settings.policy.uncertain_threshold:
+                raise HTTPException(422, f"{a}: this does not look like the same person as the front photo (similarity {sim:.2f})")
+            faces[a] = face
+        other = gallery.match(front_face.embedding)
+        if other.member_id is not None and other.member_id != member_id and other.similarity >= settings.policy.match_threshold:
+            who = db.get_member(other.member_id)
+            raise HTTPException(409, f"this face is already enrolled as {who['name'] if who else 'another member'}; remove it there first")
+        return kind, front_face, faces
+
+    def _apply_scan(member: dict, front: bytes, kind: str, front_face, faces: dict) -> dict:
+        """Save the front photo as the profile photo and store the five angles; replaces any earlier scan."""
+        result = _apply_photo(member, front, kind, front_face, None)
+        db.replace_scan_faces(member["id"], [(a, faces[a].embedding, faces[a].det_score) for a in SCAN_ANGLES])
+        gallery.load(db.all_embeddings())
+        events.emit("enrollment", "info", f"Face scan enrolled for {member['name']}: front, {', '.join(SCAN_ANGLES)}",
+                    member_id=member["id"], data={"angles": ["front", *SCAN_ANGLES]})
+        result["member"] = db.get_member(member["id"])
+        result["enrollment"]["angles"] = ["front", *SCAN_ANGLES]
+        return result
+
+    @app.post("/api/enroll/scan-check", dependencies=[Depends(require_admin)])
+    async def scan_check(frame: UploadFile = File(...), target: str = Form(...), front_pitch: Optional[float] = Form(None)):
+        """One camera frame during the guided scan: is there one clear face, and is it turned towards `target`?
+
+        Nothing is stored and nothing reaches AccessEngine (the Live Monitoring camera socket is not used).
+        """
+        if target not in pose.POSES:
+            raise HTTPException(422, f"target must be one of {', '.join(pose.POSES)}")
+        if front_pitch is not None and not (math.isfinite(front_pitch) and -1.0 < front_pitch < 2.0):
+            raise HTTPException(422, "front_pitch out of range")
+        analyzer, reason = vision()
+        if analyzer is None:
+            raise HTTPException(503, f"the face scan needs face recognition running: {reason}")
+        data = await frame.read(settings.max_photo_bytes + 1)
+        try:
+            photos.validate(data, settings.max_photo_bytes)
+        except photos.PhotoError as e:
+            raise HTTPException(422, str(e))
+        try:
+            analysis = await run_in_threadpool(analyzer.analyze, data)
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        out = {"faces": len(analysis.faces), "ok": False, "pose": None, "yaw": None, "pitch": None,
+               "test_double": bool(getattr(analyzer, "is_test_double", False))}
+        if len(analysis.faces) != 1:
+            return {**out, "hint": "No face found: move into the oval" if not analysis.faces else "Only one person in front of the camera"}
+        face = analysis.faces[0]
+        p = pose.estimate(face.kps)
+        if p is None:
+            return {**out, "hint": "Face not clear: move closer and look at the camera"}
+        label = pose.classify(p, front_pitch)
+        out.update(pose=label, yaw=round(p.yaw, 3), pitch=round(p.pitch, 3))
+        if not face.quality_ok or face.embedding is None:
+            return {**out, "hint": f"Hold still: {face.quality_reason or 'face not clear enough'}"}
+        return {**out, "ok": label == target, "hint": pose.hint(p, target, front_pitch)}
+
+    @app.put("/api/members/{member_id}/face-scan", dependencies=[Depends(require_admin)])
+    async def set_face_scan(member_id: int, front: UploadFile = File(...), left: UploadFile = File(...), right: UploadFile = File(...),
+                            up: UploadFile = File(...), down: UploadFile = File(...)):
+        """Replace the member's photo and face data with a guided five-angle scan. Nothing changes if any angle fails."""
+        member = db.get_member(member_id)
+        if not member:
+            raise HTTPException(404, "member not found")
+        lim = settings.max_photo_bytes + 1
+        front_b = await front.read(lim)
+        angles = {"left": await left.read(lim), "right": await right.read(lim), "up": await up.read(lim), "down": await down.read(lim)}
+        kind, front_face, faces = await _check_scan(front_b, angles, member_id)
+        return _apply_scan(member, front_b, kind, front_face, faces)
+
     @app.post("/api/members/register", status_code=201, dependencies=[Depends(require_admin)])
-    async def register_member(name: str = Form(...), relation: str = Form("family"), photo: Optional[UploadFile] = File(None)):
+    async def register_member(name: str = Form(...), relation: str = Form("family"), photo: Optional[UploadFile] = File(None),
+                              scan_left: Optional[UploadFile] = File(None), scan_right: Optional[UploadFile] = File(None),
+                              scan_up: Optional[UploadFile] = File(None), scan_down: Optional[UploadFile] = File(None)):
         """Add Member form: details plus an optional photo, checked before the member is created.
 
         With face recognition running, a photo without exactly one usable face is rejected (422) and nothing is
@@ -496,7 +610,18 @@ def create_app(
         """
         name = _clean_text(name, "Full name", 80, True)
         relation = _clean_text(relation, "Relationship", 40, False) or "family"
-        data = await photo.read(settings.max_photo_bytes + 1) if photo is not None else b""
+        lim = settings.max_photo_bytes + 1
+        data = await photo.read(lim) if photo is not None else b""
+        scan_files = {"left": scan_left, "right": scan_right, "up": scan_up, "down": scan_down}
+        if any(f is not None for f in scan_files.values()):
+            # guided face scan: `photo` is the front view; all five are checked before the member is created
+            if not data:
+                raise HTTPException(422, "face scan incomplete: missing front")
+            angles = {a: (await f.read(lim) if f is not None else b"") for a, f in scan_files.items()}
+            kind, front_face, faces = await _check_scan(data, angles, None)
+            m = db.create_member(name, relation, None)
+            events.emit("enrollment", "info", f"Member registered: {m['name']}", member_id=m["id"])
+            return _apply_scan(m, data, kind, front_face, faces)
         checked = await _check_photo(data) if data else None
         m = db.create_member(name, relation, None)
         events.emit("enrollment", "info", f"Member registered: {m['name']}", member_id=m["id"])
@@ -519,6 +644,8 @@ def create_app(
             raise HTTPException(404, "member not found")
         old = member_photo_file(db, member_id)
         db.delete_faces_from(member_id, "profile")
+        for a in SCAN_ANGLES:  # the face scan's angles belong with the photo: the member must not stay recognisable
+            db.delete_faces_from(member_id, f"scan-{a}")
         db.set_photo(member_id, None, None)
         photos.remove(settings.photos_dir, old)
         gallery.load(db.all_embeddings())
