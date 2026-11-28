@@ -155,11 +155,11 @@ def test_model_answer_is_validated_cited_and_cannot_lower_risk(settings, clock):
         ids = [d.id for d in decisions]
         run(app)  # the automatic investigation (default mock reply)
         inv = c.get("/api/intel/investigations").json()["items"][0]
-        r = c.post("/api/intel/investigations", json={"fingerprint": inv["fingerprint"]}, headers=ADMIN)
-        assert r.status_code == 202
         fake.replies.append({"risk": "low", "summary": f"Three unknown faces were denied (#{ids[0]}, #999999).",
                              "explanation": "Matches the burst rule [S1]; see also [S9].", "recommendation": "Check the snapshots.",
                              "cited_events": [ids[0], 999999], "cited_sources": [1, 9], "more": []})
+        r = c.post("/api/intel/investigations", json={"fingerprint": inv["fingerprint"]}, headers=ADMIN)  # reply queued first: no race
+        assert r.status_code == 202
         run(app)
         inv = c.get(f"/api/intel/investigations/{r.json()['id']}").json()
         assert inv["status"] == "completed" and inv["model"] == "test-model via api.example.com"
@@ -258,11 +258,11 @@ def test_names_are_pseudonymised_for_remote_provider_only(settings, clock):
         app = build(settings, clock, fake, base=base)
         with TestClient(app) as c:
             mid = c.post("/api/members", json={"name": "Lakshmi Iyer", "relation": "family"}, headers=ADMIN).json()["id"]
+            fake.replies.append({"risk": "medium", "summary": "Member-1 was put on hold three times.", "explanation": "e",
+                                 "recommendation": "Re-enrol Member-1.", "more": []})
             d = Driver(app, clock)
             for _ in range(3):
                 d.uncertain(mid)  # three HOLDs for a member -> repeated-HOLD finding (medium)
-            fake.replies.append({"risk": "medium", "summary": "Member-1 was put on hold three times.", "explanation": "e",
-                                 "recommendation": "Re-enrol Member-1.", "more": []})
             run(app)
             items = c.get("/api/intel/investigations").json()["items"]
             assert items, "the repeated-HOLD alert should start an investigation"

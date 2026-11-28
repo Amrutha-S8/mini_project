@@ -56,7 +56,7 @@ if not log.handlers:
     log.propagate = False
 API_VERSION = "1.0"
 
-_TOKEN_IN_TEXT = re.compile(r"((?:token|ticket)=)[^&\s\"']+", re.IGNORECASE)
+_TOKEN_IN_TEXT = re.compile(r"((?:token|ticket|sig)=)[^&\s\"']+", re.IGNORECASE)
 
 
 class _RedactTokens(logging.Filter):
@@ -67,7 +67,7 @@ class _RedactTokens(logging.Filter):
             msg = record.getMessage()
         except Exception:
             return True
-        if "token=" in msg.lower() or "ticket=" in msg.lower():
+        if "token=" in msg.lower() or "ticket=" in msg.lower() or "sig=" in msg.lower():
             record.msg, record.args = _TOKEN_IN_TEXT.sub(r"\1[redacted]", msg), ()
         return True
 
@@ -890,6 +890,24 @@ def create_app(
         return StreamingResponse(mjpeg(lambda: camera.latest_frame(camera_id), fps, viewers, limit=frames),
                                  media_type=f"multipart/x-mixed-replace; boundary={BOUNDARY}",
                                  headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+
+    @app.get("/api/media/snapshot/{event_id}.jpg")
+    def media_snapshot(event_id: int, request: Request, exp: int = Query(...), sig: str = Query(..., min_length=64, max_length=64)):
+        """Signed 15-minute link to one alert snapshot, for Twilio WhatsApp media (see app/media.py)."""
+        from . import media
+
+        host = _client(request)
+        if throttle.blocked(host):
+            raise HTTPException(429, "too many attempts")
+        if not settings.public_base_url or not media.check(settings.admin_token, event_id, exp, sig, clock()):
+            _bad_token(host)
+            raise HTTPException(404, "not found")
+        row = db.one("SELECT snapshot FROM events WHERE id = ?", (event_id,))
+        path = (settings.snapshots_dir / row["snapshot"]) if row and row["snapshot"] else None
+        if path is None or path.parent != settings.snapshots_dir or not path.is_file():
+            raise HTTPException(404, "not found")
+        audit(db, f"media@{host}", "snapshot_link_fetched", target=f"event #{event_id}", clock=clock)
+        return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
     @app.get("/api/system/health", dependencies=[Depends(require_reader)])
     def system_health(request: Request):

@@ -50,3 +50,9 @@ describe("header backend status", () => {
     expect(backendLabel("checking").text).not.toContain("Online");
   });
 });
+
+test("deliveryText: a scheduled retry is not reported as sent", () => {
+  const t = deliveryText({ created_at: 1000, event_id: 1, channel: "none", status: "retrying", detail: "retry 1 of 3 in 30 s" } as never, 1000_000 + 5000);
+  expect(t.startsWith("Not sent")).toBe(true);
+  expect(t).toContain("retrying");
+});

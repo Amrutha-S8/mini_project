@@ -52,6 +52,27 @@ def twilio_transport(url: str, form: dict | None, auth: tuple[str, str]) -> tupl
         return e.code, e.read(2000).decode(errors="replace")
 
 
+RETRY_DELAYS_S = (30.0, 120.0, 300.0)  # after a send that never reached Twilio
+
+
+class SendError(Exception):
+    """Transport failure with a safe-to-retry flag (True only when the request certainly did not reach Twilio)."""
+
+    def __init__(self, msg: str, retry_safe: bool):
+        super().__init__(msg)
+        self.retry_safe = retry_safe
+
+
+def classify_transport_error(e: BaseException) -> bool:
+    """True when the request certainly never reached the provider (safe to retry without a duplicate)."""
+    import socket
+
+    reason = getattr(e, "reason", e)
+    if isinstance(reason, (TimeoutError, socket.timeout)) or "timed out" in str(reason).lower():
+        return False  # may have been received: retrying could send the message twice
+    return isinstance(reason, (ConnectionRefusedError, socket.gaierror, ConnectionResetError)) or isinstance(e, SendError) and e.retry_safe
+
+
 class Notifier:
     def __init__(self, settings: Settings, db: Database, events, transport: Transport = twilio_transport, clock=time.time,
                  prefs: Callable[[], AlertPrefs] | None = None, confirm_timeout: float = 90.0, poll_interval: float = 5.0,
@@ -66,6 +87,8 @@ class Notifier:
         self.transport = transport
         self.clock = clock
         self._q: queue.Queue = queue.Queue(maxsize=100)
+        self._retries: list[tuple[float, int | None, str, int]] = []  # (due, event_id, text, attempt)
+        self._retry_lock = threading.Lock()
         self._last_sent: dict[str, float] = {}
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -176,7 +199,7 @@ class Notifier:
         self._last_sent[key] = now
         return True
 
-    def send_now(self, event_id: int | None, text: str) -> dict:
+    def send_now(self, event_id: int | None, text: str, attempt: int = 0) -> dict:
         """Send now (used by the worker and by POST /api/notifications/test).
 
         Returns as soon as Twilio has accepted the message (status "accepted") or every channel has failed.
@@ -192,7 +215,19 @@ class Notifier:
             attempts.append(("whatsapp", f"whatsapp:{self.s.twilio_whatsapp_from}", f"whatsapp:{self.s.homeowner_phone}"))
         if self.sms_configured:
             attempts.append(("sms", self.s.twilio_sms_from, self.s.homeowner_phone))
+        self._attempt = attempt
         return self._send(event_id, text, attempts, [])
+
+    # --- snapshot as WhatsApp media (off unless SHS_PUBLIC_BASE_URL is an https URL Twilio can reach)
+    def media_url(self, event_id: int | None) -> str | None:
+        from .media import signed_snapshot_url
+
+        if not event_id or not self.s.public_base_url or not self.s.admin_token:
+            return None
+        row = self.db.one("SELECT snapshot FROM events WHERE id = ?", (event_id,))
+        if not row or not row["snapshot"]:
+            return None
+        return signed_snapshot_url(self.s.public_base_url, self.s.admin_token, event_id, self.clock())
 
     def _base(self) -> str:
         return f"https://api.twilio.com/2010-04-01/Accounts/{self.s.twilio_account_sid}"
@@ -201,17 +236,27 @@ class Notifier:
         return (self.s.twilio_account_sid, self.s.twilio_auth_token)  # type: ignore[return-value]
 
     def _send(self, event_id, text, attempts: list, errors: list) -> dict:
+        retry_safe = bool(attempts)  # every channel failed before reaching Twilio
         for n, (channel, from_, to) in enumerate(attempts):
+            form = {"From": from_, "To": to, "Body": text}
+            media = self.media_url(event_id) if channel == "whatsapp" else None
+            if media:
+                form["MediaUrl"] = media
             try:
-                status, body = self.transport(f"{self._base()}/Messages.json", {"From": from_, "To": to, "Body": text}, self._auth())
+                status, body = self.transport(f"{self._base()}/Messages.json", form, self._auth())
             except Exception as e:  # network error
-                status, body = 0, str(e)
+                status, body = 0, str(getattr(e, "reason", e))
+                retry_safe = retry_safe and classify_transport_error(e)
+            else:
+                retry_safe = retry_safe and status in (429, 502, 503, 504)  # not processed; a 500 is ambiguous
             info = _json(body)
             tw = str(info.get("status") or "").lower()
             if not 200 <= status < 300 or tw in FAILED:
-                detail = self._redact(f"HTTP {status}: {body[:300]}")
+                detail = self._redact(f"HTTP {status}: {body[:300]}" if status else f"network error: {body[:200]}")
                 errors.append(f"{channel}: {detail}")
                 self._record(event_id, channel, "failed", detail)
+                if 200 <= status < 300:
+                    retry_safe = False  # Twilio received it and reported failure: never resend automatically
                 continue
             sid = info.get("sid") if isinstance(info.get("sid"), str) and re.fullmatch(r"[A-Z]{2}[0-9a-f]{32}", info.get("sid")) else None
             self._record(event_id, channel, "accepted", f"accepted by Twilio ({tw or 'queued'})" + (f", message {sid}" if sid else ", no message id returned"))
@@ -226,8 +271,18 @@ class Notifier:
             else:
                 return self._confirm(event_id, text, channel, sid, rest, errors)
             return {"status": "accepted", "channel": channel}
+        attempt = getattr(self, "_attempt", 0) + 1
+        plan = self._schedule_retry(event_id, text, attempt) if retry_safe and attempts else None
+        if plan:
+            self._record(event_id, "none", "retrying", f"not sent (Twilio not reached); {plan}")
+            return {"status": "retrying", "channel": None, "errors": errors, "retry": plan}
+        why = "" if not attempts else (" after all retries" if retry_safe else
+                                       " (not retried: Twilio received or refused the request, or it timed out, so a retry could send a duplicate or fail again)")
+        if attempts and not retry_safe:
+            self._record(event_id, "none", "failed", "not retried" + why[len(" (not retried"):].rstrip(")"))
         if self.events:
-            self.events.emit("notification_failed", "warning", "Homeowner notification failed on all channels", data={"for_event": event_id, "errors": errors})
+            self.events.emit("notification_failed", "warning", f"Homeowner notification failed on all channels{why}",
+                             data={"for_event": event_id, "errors": errors, "retries": attempt - 1})
         return {"status": "failed", "channel": None, "errors": errors}
 
     def _confirm(self, event_id, text, channel, sid, rest, errors) -> dict:
@@ -272,13 +327,42 @@ class Notifier:
 
     def _run(self) -> None:
         while not self._stop.is_set():
-            item = self._q.get()
+            try:
+                item = self._q.get(timeout=1.0)
+            except queue.Empty:
+                item = False
             if item is None:
                 break
             try:
-                self.send_now(*item)
+                if item:
+                    self.send_now(*item)
+                self.run_due_retries()
             except Exception:
                 log.exception("notification worker error")
+
+    # --- controlled retry (only for sends that never reached Twilio)
+    def _schedule_retry(self, event_id, text, attempt: int) -> str | None:
+        if attempt > len(RETRY_DELAYS_S):
+            return None
+        delay = RETRY_DELAYS_S[attempt - 1]
+        with self._retry_lock:
+            if any(r[1] == event_id and r[2] == text for r in self._retries):
+                return "already scheduled"
+            self._retries.append((self.clock() + delay, event_id, text, attempt))
+        return f"retry {attempt} of {len(RETRY_DELAYS_S)} in {delay:.0f} s"
+
+    def run_due_retries(self) -> int:
+        now = self.clock()
+        with self._retry_lock:
+            due = [r for r in self._retries if r[0] <= now]
+            self._retries = [r for r in self._retries if r[0] > now]
+        for _, event_id, text, attempt in due:
+            self.send_now(event_id, text, attempt=attempt)
+        return len(due)
+
+    def pending_retries(self) -> int:
+        with self._retry_lock:
+            return len(self._retries)
 
     def drain(self, timeout: float = 2.0) -> None:
         """Process queued alerts synchronously (tests)."""

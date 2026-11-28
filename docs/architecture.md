@@ -112,6 +112,17 @@ default avatars are never used for recognition. Embeddings are stored as float32
 
 ## Notifications
 
+Reliability (`notify.py`, Stage 6):
+- **Retry only when it cannot duplicate.** A send that never reached Twilio (connection refused, DNS failure) or got
+  HTTP 429/502/503/504 is retried after 30 s, 2 min and 5 min, then reported as failed. A timeout, an HTTP 500 or a
+  Twilio refusal (4xx, `failed`/`undelivered` status) is not resent automatically, because Twilio may already have
+  the message or a resend would fail the same way. The same alert is scheduled at most once.
+- **WhatsApp → SMS fallback** is unchanged, including after a WhatsApp `undelivered` report.
+- **Snapshot on WhatsApp (opt-in).** Twilio downloads media from the internet. Only when `SHS_PUBLIC_BASE_URL` is
+  an https address that reaches the backend (e.g. a tunnel) does a WhatsApp alert get a `MediaUrl`: a signed link
+  (HMAC-SHA256, 15 minutes, one event) to `/api/media/snapshot/{id}.jpg`. Tampered or expired links return 404 and
+  count toward the token throttle; every fetch is audited. SMS never carries media. Default: no snapshot leaves the laptop.
+
 `notify.py` listens to events and, according to the Settings alert preferences, sends WhatsApp (Twilio) first and
 SMS as fallback: unknown person, HOLD, manual override, and analysis alerts (off / high / medium and high), each at
 most once per repeat limit. Without Twilio values every alert is recorded as `not_configured`. Delivery is recorded as

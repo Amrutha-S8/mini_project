@@ -92,6 +92,9 @@ class Settings:
     ai_auto_investigate: bool = True
     ai_daily_report_hour: int = 21  # local hour after which the day's report is generated (-1 = off)
     knowledge_dir: Path = BACKEND_ROOT / "knowledge"
+    # https address Twilio can reach (e.g. a tunnel). Set = WhatsApp alerts attach the snapshot via a signed,
+    # 15-minute link. Unset (default) = no snapshot leaves the laptop.
+    public_base_url: str | None = None
 
     @property
     def snapshots_dir(self) -> Path:
@@ -152,4 +155,14 @@ def load_settings() -> Settings:
         ai_auto_investigate=(os.environ.get("SHS_AI_AUTO_INVESTIGATE", "1").strip().lower() not in ("0", "false", "no", "off")),
         ai_daily_report_hour=_i("SHS_AI_DAILY_REPORT_HOUR", 21),
         knowledge_dir=_path("SHS_KNOWLEDGE_DIR", BACKEND_ROOT / "knowledge"),
+        public_base_url=_https_or_none(os.environ.get("SHS_PUBLIC_BASE_URL")),
     )
+
+
+def _https_or_none(v: str | None) -> str | None:
+    v = (v or "").strip().rstrip("/")
+    if not v:
+        return None
+    if not v.startswith("https://"):
+        raise ValueError("SHS_PUBLIC_BASE_URL must start with https://")
+    return v
