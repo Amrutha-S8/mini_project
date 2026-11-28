@@ -228,7 +228,7 @@ def create_app(
         dist_ok = (settings.frontend_dist / "index.html").is_file()
         log.info("database: %s", settings.db_path)
         log.info("frontend: %s", f"serving {settings.frontend_dist}" if dist_ok else f"NOT FOUND at {settings.frontend_dist} (API only)")
-        log.info("admin token: %s", "set" if settings.admin_token else "NOT SET (admin endpoints return 503; see .env.example)")
+        log.info("admin token: %s", "set" if settings.admin_token else "not set (changes only from this laptop; other devices are refused)")
         if settings.admin_token and len(settings.admin_token) < 24:
             log.warning("admin token is short (%d characters). Use: python -c \"import secrets; print(secrets.token_urlsafe(32))\"", len(settings.admin_token))
         log.info("allowed hosts: %s", ", ".join(settings.allowed_hosts))
@@ -320,9 +320,29 @@ def create_app(
             log.warning("too many wrong admin tokens from %s: refusing tokens from it for %.0f s", host, throttle.window)
             events.emit("system", "warning", f"Too many wrong admin tokens from {host}; further tries are refused for 5 minutes")
 
+    def local_changes_ok(conn) -> bool:
+        """A change from this laptop that needs no admin token (SHS_LOOPBACK_TRUSTED=1, the default).
+
+        Other web pages open in the same browser also connect from 127.0.0.1, and a plain HTML form can POST to
+        the backend without a CORS preflight. So a browser request must come from one of the app's own origins:
+        browsers always send Origin on POST/PUT/PATCH/DELETE, and Sec-Fetch-Site marks cross-site requests.
+        Programs on this laptop (curl, scripts) send neither header and are trusted like before for reads.
+        """
+        if not (_loopback(conn.client.host if conn.client else None) and not _via_public_address(conn)):
+            return False
+        origin = conn.headers.get("origin")
+        if origin is not None and origin not in settings.allowed_origins:
+            return False
+        return conn.headers.get("sec-fetch-site") != "cross-site"
+
     def require_admin(request: Request):
+        if local_changes_ok(request):  # this laptop: no token needed (a stale or wrong token in the tab is ignored)
+            if request.method != "GET":
+                who = "admin" if _token_ok(request.headers.get("authorization")) else "local"
+                audit(db, f"{who}@{_client(request)}", f"{request.method} {request.url.path}", clock=clock)
+            return
         if not settings.admin_token:
-            raise HTTPException(503, "admin endpoints disabled: set SHS_ADMIN_TOKEN in backend/.env")
+            raise HTTPException(503, "changes from other devices are disabled: set SHS_ADMIN_TOKEN in backend/.env")
         host, header = _client(request), request.headers.get("authorization")
         if throttle.blocked(host):
             raise HTTPException(429, "too many wrong admin tokens; try again in a few minutes")
@@ -367,8 +387,9 @@ def create_app(
 
     # ------------------------------------------------------------ system
     @app.get("/api/health")
-    def health():
-        return {"ok": True, "version": API_VERSION, "time": clock(), "token_for_reading": not settings.loopback_trusted}
+    def health(request: Request):
+        return {"ok": True, "version": API_VERSION, "time": clock(), "token_for_reading": not settings.loopback_trusted,
+                "token_for_changes": not local_changes_ok(request)}
 
     @app.get("/api/system/status", dependencies=[Depends(require_reader)])
     def system_status():
@@ -730,8 +751,10 @@ def create_app(
         }
 
     @app.get("/api/settings", dependencies=[Depends(require_reader)])
-    def get_all_settings():
-        return _settings_view()
+    def get_all_settings(request: Request):
+        v = _settings_view()
+        v["admin"]["changes_need_token"] = not local_changes_ok(request)  # False on this laptop (SHS_LOOPBACK_TRUSTED=1)
+        return v
 
     @app.patch("/api/settings/alerts", dependencies=[Depends(require_admin)])
     def update_alert_prefs(body: AlertPrefsUpdate):

@@ -60,12 +60,12 @@ check("Every finding shows its investigation or an Investigate button", withInv 
 check("Reports panel is in the dialog", (await dialog().locator('[data-testid="se-reports"]').count()) === 1);
 await snap("findings-before");
 
-// re-run the top finding's investigation (needs the admin token)
+// re-run the top finding's investigation (this laptop: no admin token prompt)
 const before = (await apiGet("/api/intel/investigations?limit=50")).items.filter((x) => x.fingerprint === top.fingerprint).length;
 await dialog().locator("[data-finding]").first().getByRole("button", { name: /Investigate with AI|Re-run/ }).click();
 const tok = page.locator("#am-token");
-const asked = await waitFor(async () => (await tok.count()) > 0, 4000);
-check("Investigating asks for the admin token", asked);
+const asked = await waitFor(async () => (await tok.count()) > 0, 2500);
+check("Investigating on this laptop needs no admin token", !asked);
 if (asked) {
   await tok.fill(TOKEN);
   await page.locator('[role="dialog"]').last().getByRole("button", { name: /Continue|Use token|Save|OK/ }).first().click();

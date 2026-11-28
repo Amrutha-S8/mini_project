@@ -131,8 +131,8 @@ export function AdminTokenDialog() {
       >
         {req.reason === "rejected" && <p class="am-error mb-10 rounded-8 px-10 py-6 text-12">The backend rejected that token. Check it and try again.</p>}
         <p class="mt-0 mb-12 text-12 leading-relaxed text-(color:--text-muted)">
-          Changes need the admin token. Copy the value of <code>SHS_ADMIN_TOKEN</code> from <code>backend\.env</code> on this laptop. It is kept only
-          until you close this tab.
+          This device needs the admin token (the laptop running the backend does not). Copy the value of <code>SHS_ADMIN_TOKEN</code> from
+          <code>backend\.env</code> on that laptop. It is kept only until you close this tab.
         </p>
         <label class="am-label" for="am-token">Admin token</label>
         <input id="am-token" type="password" autoComplete="off" spellcheck={false} class="am-input" value={value} onInput={(e) => setValue((e.target as HTMLInputElement).value)} />

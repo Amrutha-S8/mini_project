@@ -23,7 +23,7 @@ from app.access.engine import AccessEngine, Observation
 from app.config import AccessPolicy
 from app.db import Database
 from app.main import _RedactTokens, create_app
-from conftest import FakeAnalyzer
+from conftest import FakeAnalyzer, remote
 
 APP = Path(__file__).resolve().parent.parent / "app"
 ADMIN = {"Authorization": "Bearer test-admin-token"}
@@ -159,18 +159,20 @@ def test_oversized_bodies_are_refused_before_reading(client):
 
 
 def test_wrong_admin_tokens_are_throttled(client):
+    local, client = client, remote(client)  # tokens are only checked for other devices
     bad = {"Authorization": "Bearer wrong"}
     for _ in range(10):
         assert client.patch("/api/access/settings", json={"face_access_enabled": False}, headers=bad).status_code == 401
     assert client.patch("/api/access/settings", json={"face_access_enabled": False}, headers=bad).status_code == 429
     assert client.patch("/api/access/settings", json={"face_access_enabled": False}, headers=ADMIN).status_code == 429  # same client blocked
-    assert any("Too many wrong admin tokens" in e["message"] for e in client.get("/api/events?type=system").json()["items"])
-    assert client.get("/api/access/settings").json()["face_access_enabled"] is True
-    client.app_.state.throttle.clock = lambda: 10_000_000_000  # window passed
+    assert any("Too many wrong admin tokens" in e["message"] for e in client.get("/api/events?type=system", headers=ADMIN).json()["items"])
+    assert local.get("/api/access/settings").json()["face_access_enabled"] is True
+    local.app_.state.throttle.clock = lambda: 10_000_000_000  # window passed
     assert client.patch("/api/access/settings", json={"face_access_enabled": True}, headers=ADMIN).status_code == 200
 
 
 def test_missing_token_is_not_counted_as_an_attack(client):
+    client = remote(client)
     for _ in range(15):
         assert client.patch("/api/access/settings", json={}).status_code == 401
     assert client.patch("/api/access/settings", json={}, headers=ADMIN).status_code == 200

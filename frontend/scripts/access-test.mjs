@@ -119,10 +119,10 @@ check("Remove Selected Photo returns to default avatar", (await page.locator('[d
 await page.locator('[data-testid="photo-input"]').setInputFiles({ name: "upload-test.jpg", mimeType: "image/jpeg", buffer: await testJpeg("Amrutha S") });
 await page.waitForTimeout(600);
 
-// register -> admin token prompt -> backend
+// register -> backend (this laptop: no admin token prompt)
 await page.getByRole("button", { name: "Register Member" }).click();
 const asked = await enterTokenIfAsked();
-check("Register asks for the admin token", asked);
+check("Register on this laptop needs no admin token", !asked);
 await page.waitForTimeout(1500);
 const t1 = await toastText();
 await snap("registered-toast");

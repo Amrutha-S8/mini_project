@@ -1,8 +1,8 @@
 /**
  * Page 6 - Settings.
  *
- * Every value shown comes from GET /api/settings, and every change is sent to the backend with the admin token
- * and shown only after the backend returns the saved value. Nothing here decides access: AccessEngine makes every
+ * Every value shown comes from GET /api/settings, and every change is sent to the backend (on this laptop without a
+ * token; other devices send the admin token) and shown only after the backend returns the saved value. Nothing here decides access: AccessEngine makes every
  * ALLOW / DENY / HOLD decision and is the only code that unlocks the virtual door.
  *
  * Saved in this browser, not the backend: the theme and which webcam Live Monitoring opens (browser device IDs
@@ -71,7 +71,8 @@ export function Settings({ theme, onThemeChange }: { theme: Theme; onThemeChange
   const [busy, setBusy] = useState<string | null>(null);
   const [override, setOverride] = useState(false);
   const s = d.data;
-  const locked = !!s && !s.admin.admin_token_set; // backend has no admin token: every change returns 503
+  const local = !!s && !s.admin.changes_need_token; // this laptop's browser: changes need no token
+  const locked = !!s && !local && !s.admin.admin_token_set; // another device and no admin token: every change returns 503
 
   /** Send a change; show the saved value only after the backend confirms it. */
   const save = async <T,>(key: string, label: string, call: () => Promise<T>, apply: (r: T) => void) => {
@@ -94,16 +95,16 @@ export function Settings({ theme, onThemeChange }: { theme: Theme; onThemeChange
   const saveAlerts = (key: string, label: string, changes: Partial<AlertPrefsDto>) =>
     save(key, label, () => api.updateAlertPrefs(changes), (r) => d.setData((x) => (x ? { ...x, alerts: r } : x)));
 
-  const ctx: Ctx = { s, error: d.error, busy, locked };
+  const ctx: Ctx = { s, error: d.error, busy, locked, local };
   return (
     <>
       <div class="st-toolbar rise-in flex items-center justify-between gap-10" style={{ "--d": "40ms" }}>
         <p class="st-wrap m-0 text-11 text-(color:--text-muted)" data-testid="st-basis">
           {d.error ? "Backend offline: settings can't be loaded or changed. Nothing below is a saved value."
             : !s ? "Loading settings from the backend…"
-            : <>Saved settings loaded from the backend at {formatClock(new Date(d.loadedAt ?? Date.now()))}. Changes need the admin token, save immediately and are logged in Security Events.</>}
+            : <>Saved settings loaded from the backend at {formatClock(new Date(d.loadedAt ?? Date.now()))}. {local ? "Changes" : "Changes need the admin token,"} save immediately and are logged in Security Events.</>}
         </p>
-        {locked && <span class="am-chip-warn shrink-0 rounded-full px-8 py-2 text-10 font-semibold" data-testid="st-locked">Admin token not set: changes disabled</span>}
+        {locked && <span class="am-chip-warn shrink-0 rounded-full px-8 py-2 text-10 font-semibold" data-testid="st-locked">Admin token not set: changes only on the laptop running the backend</span>}
       </div>
 
       <AccessCard ctx={ctx} onSave={saveAccess} onOverride={() => setOverride(true)}
@@ -153,6 +154,8 @@ interface Ctx {
   error: string | null;
   busy: string | null;
   locked: boolean;
+  /** this laptop's browser: changes need no token */
+  local: boolean;
 }
 
 /* ------------------------------------------------------------------ building blocks */
@@ -224,7 +227,7 @@ function AccessCard({ ctx, onSave, onOverride, onLock }: {
       </Row>
       <Row title="Manual Override" testid="st-override"
         sub={!a ? <Unknown ctx={ctx} /> : a.manual_override_enabled ? (
-          <span>Needs admin token ·{" "}
+          <span>{ctx.local ? "On" : "Needs admin token"} ·{" "}
             <button type="button" class="am-link cursor-pointer border-0 bg-transparent p-0 text-10 font-semibold disabled:opacity-50" disabled={ctx.locked} onClick={onOverride}>Unlock now…</button>
           </span>) : "Off: nobody can grant access by hand"}>
         <Toggle label="Manual Override" checked={!!a?.manual_override_enabled} disabled={off} busy={ctx.busy === "manual"}
@@ -395,11 +398,18 @@ function AdminCard({ ctx, onVerify, onForget }: { ctx: Ctx; onVerify: () => void
   }, []);
   return (
     <SCard cls="st-admin-card" icon="keyRound" title="Admin & Security" delay={190} ctx={ctx}>
-      <Row title="Backend admin token" testid="st-admin-token"
-        sub={!a ? <Unknown ctx={ctx} /> : a.admin_token_set ? "In backend/.env · never shown" : <span class="am-warn-text">Add SHS_ADMIN_TOKEN to backend/.env</span>}>
-        {a && <State ok={a.admin_token_set}>{a.admin_token_set ? "Set" : "Not set"}</State>}
+      {ctx.local && (
+        <Row title="This laptop" testid="st-local" sub="Changes allowed without a token">
+          <State ok>No token needed</State>
+        </Row>
+      )}
+      <Row title={ctx.local ? "Admin token for other devices" : "Backend admin token"} testid="st-admin-token"
+        sub={!a ? <Unknown ctx={ctx} /> : a.admin_token_set ? "In backend/.env · never shown"
+          : ctx.local ? "Not set: other devices are refused"
+          : <span class="am-warn-text">Add SHS_ADMIN_TOKEN to backend/.env</span>}>
+        {a && <State ok={a.admin_token_set || ctx.local}>{a.admin_token_set ? "Set" : ctx.local ? "Optional" : "Not set"}</State>}
       </Row>
-      <Row title="This browser tab" testid="st-tab-token"
+      {!ctx.local && <Row title="This browser tab" testid="st-tab-token"
         sub={hasToken ? "Kept until the tab closes" : "Asked for on the first change"}>
         {hasToken ? (
           <span class="flex shrink-0 gap-6">
@@ -413,7 +423,7 @@ function AdminCard({ ctx, onVerify, onForget }: { ctx: Ctx; onVerify: () => void
           // enabled without loaded settings: after a cancelled prompt the reads fail (401) and this is the way back
           <button type="button" class="am-btn am-btn-sm shrink-0" disabled={ctx.locked || ctx.busy === "verify"} onClick={onVerify}>Enter token…</button>
         )}
-      </Row>
+      </Row>}
       <Row title="Other devices" testid="st-remote"
         sub={!a ? <Unknown ctx={ctx} /> : <span title={a.allowed_origins.join("\n")}>Need the token · {a.allowed_origins.length} web origin{a.allowed_origins.length === 1 ? "" : "s"} allowed</span>} />
       <Row title="Access decisions" testid="st-authority"

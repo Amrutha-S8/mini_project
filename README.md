@@ -80,7 +80,7 @@ py -3.11 -m venv .venv
 pip install --no-cache-dir -r requirements.txt
 python scripts\download_models.py
 copy .env.example .env
-rem set SHS_ADMIN_TOKEN in .env (see the file), then:
+rem SHS_ADMIN_TOKEN is optional (only phones/other computers need it), then:
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
@@ -91,8 +91,8 @@ origins, and the backend only answers to the host names in `SHS_ALLOWED_HOSTS`. 
 ## Enrol a family member
 
 Open **http://127.0.0.1:8000/#/access-management**, click **Add Member**, enter the name and relationship,
-then **Upload Photo** or **Capture Photo** (webcam), and **Register Member**. The first change asks for the
-admin token (`SHS_ADMIN_TOKEN` from `backend\.env`). The card shows **Enrolled** only after the backend found
+then **Upload Photo** or **Capture Photo** (webcam), and **Register Member**. On this laptop no admin token is
+needed; a phone or another computer is asked for `SHS_ADMIN_TOKEN` from `backend\.env`. The card shows **Enrolled** only after the backend found
 exactly one usable face in the photo and stored its ArcFace embedding. The illustrated default avatars are
 placeholders and are never used for recognition.
 

@@ -68,6 +68,21 @@ Six pages, their design and every feature are unchanged. No new libraries were a
 | S1 | Uploaded images were limited only by file size. A small, highly compressed file can declare a huge image (a decompression bomb), and OpenCV would allocate memory for all of its pixels. | `photos.py`, `vision/runtime.py` | One upload or camera frame could use gigabytes of memory and stop the backend. | The width and height are read from the JPEG, PNG or WebP header before any decoding. The limits are 8192 px per side and 40 MP in total. A missing or broken header is refused. Profile photos and photo replacement return 422, enrolment uploads report the reason per file, and camera frames are refused in `FaceAnalyzer.decode` before OpenCV runs. | 22 of 24 tests in `tests/test_security_fixes.py` FAIL on `d1dc0b9`, then 24 PASS |
 | S2 | Approving a HOLD did not check the member again. A member who was deactivated or deleted while their HOLD was waiting could still be let in. | `access/engine.py` | The door unlocked for someone the homeowner had removed. | For ALLOW, the member is re-read inside the same database transaction that records the ALLOW. A missing or inactive member raises a 409 error and rolls the transaction back, so no ALLOW is recorded, the HOLD stays pending (it can still be denied) and the door stays locked. | `test_approving_a_hold_is_refused_after_the_member_is_deactivated`, `..._deleted`, `test_deactivation_racing_the_approval_cannot_unlock` FAIL, then PASS |
 
+### Change requested by the owner: no admin token on this laptop (Option A)
+
+The owner asked to remove the token prompt. The browser on the laptop running the backend (`http://127.0.0.1:8000`) now views and changes everything without a token, and each change is still written to the audit log as `local@...`. Phones and other computers still need `SHS_ADMIN_TOKEN`; if no token is set, they are refused. `SHS_ADMIN_TOKEN` is now optional.
+
+What still protects the door:
+
+- **Other websites open in the same browser** also connect from 127.0.0.1, and a plain HTML form can post to the backend without a CORS check. The backend accepts a change without a token only when the request has no `Origin` header or comes from one of the app's own origins, and is not marked `Sec-Fetch-Site: cross-site`. A `file://` page sends `Origin: null` and is refused.
+- **Requests through a tunnel or proxy, or the public address**, still need the token.
+- **Strict mode** (`SHS_LOOPBACK_TRUSTED=0`) still needs the token everywhere.
+- **AccessEngine** is unchanged: it records every ALLOW before it unlocks.
+
+Files: `backend/app/main.py` (`local_changes_ok`, `require_admin`, `/api/health` `token_for_changes`, `/api/settings` `admin.changes_need_token`), `backend/app/config_check.py`, `frontend/src/api/client.ts` (sends a change without a token and asks only on 401), `frontend/src/pages/Settings.tsx`, `frontend/src/access/ui.tsx`, `frontend/src/events/intel.tsx`, `.env.example`, `README.md`, `docs/windows-setup.md`. The existing tests that expected a 401 from this laptop now send those requests from another device's address (`tests/conftest.py` `remote()`).
+
+New tests: `backend/tests/test_local_changes.py`, 16 cases, all passing. They cover: this laptop works without a token; other websites, `file://` pages, another local port and cross-site fetches are refused; tunnels and the public address are refused; other devices are refused; strict mode is unchanged; the change is recorded in the audit log.
+
 ## 3. Files changed
 
 23 files, +621 / −94 lines, compared with `main`:
@@ -115,7 +130,7 @@ Six pages, their design and every feature are unchanged. No new libraries were a
 
 | Suite | Result |
 |---|---|
-| Backend pytest (whole suite) | **273 passed, 1 skipped** after S1 and S2 (249 before them). Run 3 times with the same result each time. The skip is `test_vision_runtime.py`, which needs numpy. |
+| Backend pytest (whole suite) | **289 passed, 1 skipped** after S1, S2 and the Option A change (273 before Option A, 249 before S1 and S2). Run 3 times with the same result each time. The skip is `test_vision_runtime.py`, which needs numpy. |
 | New backend regression tests on `main` (old code) | **17 failed** (`.vt/audit-before.txt`) |
 | New backend regression tests on this branch | **17 passed** (`.vt/audit-after.txt`) |
 | TypeScript (`tsc --noEmit --noUnusedLocals`) | clean |

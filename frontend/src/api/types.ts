@@ -343,7 +343,7 @@ export interface SettingsDto {
     recipient: string | null;
     last_delivery: DeliveryDto | null;
   };
-  admin: { admin_token_set: boolean; remote_reads_need_token: boolean; allowed_origins: string[] };
+  admin: { admin_token_set: boolean; remote_reads_need_token: boolean; allowed_origins: string[]; /** false in this laptop's browser */ changes_need_token: boolean };
   system: {
     recognized_at_similarity: number;
     unknown_below_similarity: number;

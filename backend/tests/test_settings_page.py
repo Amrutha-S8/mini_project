@@ -13,7 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
-from conftest import FakeAnalyzer
+from conftest import FakeAnalyzer, remote
 from test_api import ADMIN, stream
 
 CREDS = dict(twilio_account_sid="ACsecretsid123", twilio_auth_token="tw-secret-auth-token", twilio_whatsapp_from="+15550001",
@@ -103,7 +103,7 @@ def test_provider_errors_are_stored_without_credentials(settings, clock):
 
 # ------------------------------------------------------------ alert preferences
 def test_alert_prefs_need_admin_validate_persist_and_are_logged(settings, clock, client):
-    assert client.patch("/api/settings/alerts", json={"notify_hold": False}).status_code == 401
+    assert remote(client).patch("/api/settings/alerts", json={"notify_hold": False}).status_code == 401
     for bad in ({"security_alert_level": "low"}, {"cooldown_seconds": 5}, {"cooldown_seconds": 4000}, {"nope": 1}):
         r = client.patch("/api/settings/alerts", json=bad, headers=ADMIN)
         assert r.status_code == 422 or (bad == {"nope": 1} and r.json()["notify_hold"] is True), (bad, r.text)
@@ -155,7 +155,7 @@ def test_cooldown_preference_is_used(client):
 def test_camera_frame_rate_validated_saved_and_sent_to_the_camera(client):
     for bad in (0, 11, 7.5, True, "5"):
         assert client.patch("/api/settings/camera", json={"frame_rate": bad}, headers=ADMIN).status_code == 422, bad
-    assert client.patch("/api/settings/camera", json={"frame_rate": 3}).status_code == 401
+    assert remote(client).patch("/api/settings/camera", json={"frame_rate": 3}).status_code == 401
     assert client.patch("/api/settings/camera", json={"frame_rate": 3}, headers=ADMIN).json() == {"frame_rate": 3, "frame_rate_range": [1, 10]}
     ready, _ = stream(client, [])
     assert ready["frame_rate"] == 3
@@ -164,12 +164,13 @@ def test_camera_frame_rate_validated_saved_and_sent_to_the_camera(client):
 
 # ------------------------------------------------------------ admin
 def test_admin_check(settings, clock, client):
-    assert client.get("/api/settings/admin-check").status_code == 401
-    assert client.get("/api/settings/admin-check", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    assert remote(client).get("/api/settings/admin-check").status_code == 401
+    assert remote(client).get("/api/settings/admin-check", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    assert client.get("/api/settings/admin-check").json() == {"ok": True}  # this laptop: no token needed
     assert client.get("/api/settings/admin-check", headers=ADMIN).json() == {"ok": True}
     c = make_client(replace(settings, admin_token=None, db_path=settings.data_dir / "other.db"), clock)
     try:
-        assert c.get("/api/settings/admin-check", headers=ADMIN).status_code == 503
+        assert remote(c).get("/api/settings/admin-check", headers=ADMIN).status_code == 503
         assert c.get("/api/settings").json()["admin"]["admin_token_set"] is False
     finally:
         c.__exit__(None, None, None)
@@ -179,7 +180,7 @@ def test_settings_changes_are_admin_only_and_cannot_unlock(client):
     for route in client.app_.routes:
         path, methods = getattr(route, "path", ""), getattr(route, "methods", set()) or set()
         if path.startswith("/api/settings") and methods - {"GET", "HEAD"}:
-            assert client.request(sorted(methods - {"GET", "HEAD"})[0], path, json={}).status_code == 401, path
+            assert remote(client).request(sorted(methods - {"GET", "HEAD"})[0], path, json={}).status_code == 401, path
     for body in ({"notify_hold": False}, {"security_alert_level": "off"}):
         client.patch("/api/settings/alerts", json=body, headers=ADMIN)
     client.patch("/api/settings/camera", json={"frame_rate": 1}, headers=ADMIN)

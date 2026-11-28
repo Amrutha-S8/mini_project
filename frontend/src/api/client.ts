@@ -129,10 +129,11 @@ async function errorDetail(res: Response): Promise<string> {
  * Throws ApiError(401, "cancelled") if the user cancels the prompt.
  */
 async function admin<T>(method: string, path: string, body?: unknown): Promise<T> {
-  let token = getAdminToken() ?? (await requestAdminToken("missing"));
-  for (let attempt = 0; attempt < 3; attempt++) {
-    if (!token) throw new ApiError(401, "Admin token required. The change was not made.");
-    const headers: Record<string, string> = { Accept: "application/json", Authorization: `Bearer ${token}` };
+  // On the laptop running the backend no token is needed: send the change without one and ask only when the
+  // backend answers 401 (another device, or SHS_LOOPBACK_TRUSTED=0). A 401 is returned before anything changes.
+  let token = getAdminToken();
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const headers: Record<string, string> = token ? { Accept: "application/json", Authorization: `Bearer ${token}` } : { Accept: "application/json" };
     let payload: BodyInit | undefined;
     if (body instanceof FormData) payload = body;
     else if (body !== undefined) {
@@ -146,8 +147,10 @@ async function admin<T>(method: string, path: string, body?: unknown): Promise<T
       throw new ApiError(0, "Backend unreachable. Is it running at " + apiBase() + "?");
     }
     if (res.status === 401) {
+      const sent = token !== null;
       setAdminToken(null);
-      token = await requestAdminToken("rejected");
+      token = await requestAdminToken(sent ? "rejected" : "missing");
+      if (!token) throw new ApiError(401, "Admin token required. The change was not made.");
       continue;
     }
     if (!res.ok) throw new ApiError(res.status, await errorDetail(res));

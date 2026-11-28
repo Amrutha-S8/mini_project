@@ -101,6 +101,16 @@ def frame(*who: str, ok: bool = True, boxes=None) -> bytes:
     return json.dumps({"faces": faces}).encode()
 
 
+REMOTE = ("192.168.1.50", 50000)  # another device on the home network (the default TestClient address counts as this laptop)
+
+
+def remote(c):
+    """A client for the same running app that connects from another device. Changes from it need the admin token."""
+    from fastapi.testclient import TestClient
+
+    return TestClient(c.app, client=REMOTE)
+
+
 @pytest.fixture
 def clock():
     return Clock()

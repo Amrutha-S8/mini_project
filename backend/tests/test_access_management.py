@@ -11,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
-from conftest import FakeAnalyzer, frame, photo
+from conftest import FakeAnalyzer, frame, photo, remote
 from test_api import ADMIN, stream
 
 
@@ -151,7 +151,7 @@ def test_photo_endpoint_never_serves_other_files(client):
 def test_settings_defaults_persist_and_need_admin(client, settings, clock):
     s = client.get("/api/access/settings").json()
     assert s["face_access_enabled"] and s["manual_override_enabled"] and s["auto_relock_enabled"] and s["relock_seconds"] == 5.0
-    assert client.patch("/api/access/settings", json={"relock_seconds": 10}).status_code == 401
+    assert remote(client).patch("/api/access/settings", json={"relock_seconds": 10}).status_code == 401  # another device, no token
     assert client.patch("/api/access/settings", json={"relock_seconds": 1}, headers=ADMIN).status_code == 422
     assert client.patch("/api/access/settings", json={"relock_seconds": 10, "face_access_enabled": False}, headers=ADMIN).status_code == 200
     ev = [e for e in client.get("/api/events?type=settings").json()["items"]]

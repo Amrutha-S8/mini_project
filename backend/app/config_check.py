@@ -43,14 +43,18 @@ def check(s: Settings, env: dict | None = None) -> list[Item]:
     # admin
     t = s.admin_token
     if not t:
-        add("Admin", "SHS_ADMIN_TOKEN", "ERROR", "not set: every change (members, settings, override) is refused. "
-            "Make one: python -c \"import secrets; print(secrets.token_urlsafe(32))\"")
+        if s.loopback_trusted:
+            add("Admin", "SHS_ADMIN_TOKEN", "INFO", "not set: changes work only from this laptop's browser; other devices are refused. "
+                "Set one only if you use a phone: python -c \"import secrets; print(secrets.token_urlsafe(32))\"")
+        else:
+            add("Admin", "SHS_ADMIN_TOKEN", "ERROR", "not set, and SHS_LOOPBACK_TRUSTED=0: every request is refused. "
+                "Make one: python -c \"import secrets; print(secrets.token_urlsafe(32))\"")
     elif len(t) < 24 or t.lower() in ("changeme", "admin", "password", "test-admin-token"):
         add("Admin", "SHS_ADMIN_TOKEN", "WARN", f"set but weak ({len(t)} characters). Use at least 32 random characters (command above)")
     else:
         add("Admin", "SHS_ADMIN_TOKEN", "OK", f"set ({len(t)} characters)")
     add("Admin", "SHS_LOOPBACK_TRUSTED", "OK",
-        "on: programs on this laptop can read without the token" if s.loopback_trusted else "off: every request needs the token")
+        "on: this laptop can read and change without the token (other devices need it)" if s.loopback_trusted else "off: every request needs the token")
 
     # face models
     for f in ("det_10g.onnx", "w600k_r50.onnx"):

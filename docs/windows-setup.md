@@ -190,13 +190,14 @@ If the download fails (proxy, antivirus): open the URL above in the browser, sav
 
 ```bat
 copy .env.example .env
-python -c "import secrets; print(secrets.token_urlsafe(32))"
 notepad .env
 ```
 
-In Notepad, paste the printed value after `SHS_ADMIN_TOKEN=` (no spaces, no quotes), leave the `TWILIO_*` and
-`HOMEOWNER_PHONE` lines empty for now, save and close. Keep the token private: it is the password for every change
-(members, settings, manual override). The browser asks for it the first time you change something.
+Leave the `TWILIO_*` and `HOMEOWNER_PHONE` lines empty for now, save and close. `SHS_ADMIN_TOKEN` can stay empty:
+the browser on this laptop (`http://127.0.0.1:8000`) changes members, settings and HOLD decisions without a token.
+Set one only if you will use a phone or another computer (section on phone access): run
+`python -c "import secrets; print(secrets.token_urlsafe(32))"` and paste the value after `SHS_ADMIN_TOKEN=`
+(no spaces, no quotes). Those devices ask for it; keep it private.
 
 `backend\.env` is never shown by the app, never sent to the browser and is not in the zip.
 
@@ -206,13 +207,14 @@ In Notepad, paste the printed value after `SHS_ADMIN_TOKEN=` (no spaces, no quot
 python scripts\check_config.py
 ```
 
-**Expected** now: `OK SHS_ADMIN_TOKEN: set (43 characters)`, `OK det_10g.onnx: found (16 MB)`,
+**Expected** now: `INFO SHS_ADMIN_TOKEN: not set: changes work only from this laptop's browser` (or `OK ... set` if you
+made one), `OK det_10g.onnx: found (16 MB)`,
 `OK w600k_r50.onnx: found (174 MB)`, the rest `INFO` (not configured yet), and a last line like `0 ERROR, ...`.
 It prints names and problems only, never your values. Run it again after every change to `.env`.
 
 | Output | Fix |
 |---|---|
-| `ERROR SHS_ADMIN_TOKEN: not set` | D1: paste the token after `SHS_ADMIN_TOKEN=` and save |
+| `ERROR SHS_ADMIN_TOKEN: not set, and SHS_LOOPBACK_TRUSTED=0` | Strict mode needs a token: D1, or remove `SHS_LOOPBACK_TRUSTED=0` |
 | `WARN SHS_ADMIN_TOKEN: set but weak` | Use the printed 43-character value, not your own word |
 | `ERROR det_10g.onnx: missing` | C |
 | `backend/.env cannot be loaded: ...` | The message names the wrong line (for example `SHS_LIVENESS must be off or hold`) |
@@ -250,7 +252,7 @@ INFO:     Started server process [....]
 INFO:     Waiting for application startup.
 INFO:     [shs] database: D:\smart-home-security\backend\data\shs.db
 INFO:     [shs] frontend: serving D:\smart-home-security\frontend\dist
-INFO:     [shs] admin token: set
+INFO:     [shs] admin token: not set (changes only from this laptop; other devices are refused)
 INFO:     [shs] allowed hosts: 127.0.0.1, localhost, ::1
 INFO:     [shs] notifications: not configured
 INFO:     [shs] loading face recognition models...
@@ -301,7 +303,7 @@ To choose a different webcam: **Settings → Camera → Camera device**, then St
 
 1. **Access Management → Add Member**: your name, relationship, then **Capture Photo** (look straight at the
    camera, good light, only your face) or **Upload Photo**.
-2. **Register Member**. Enter the admin token from D1 when asked.
+2. **Register Member**. On this laptop no token is asked for.
 3. **Expected:** the card shows **Enrolled**. If it says the photo was not enrolled, the reason is shown
    (for example no face, two faces, too blurry); try again with a clearer photo.
 
@@ -320,7 +322,7 @@ We use them to check the thresholds (0.50 recognized / 0.35 unknown) for your ca
 
 ## I2. Test the Face Recognition switch
 
-1. **Settings → Access Control → Face Recognition** off (admin token).
+1. **Settings → Access Control → Face Recognition** off.
 2. Look at the camera. **Expected:** you are recognized, but the result is **Access On Hold** ("face recognition
    access is turned off"), and the door stays locked.
 3. Turn the switch back on.
@@ -386,7 +388,7 @@ WhatsApp alerts (signed link, valid 15 minutes). Without it, both are simply off
 ## L. Test real WhatsApp delivery
 
 1. Send your phone a WhatsApp message to the sender first (opens the 24-hour window), unless you use a template.
-2. **Settings → WhatsApp / SMS → Send test** (admin token).
+2. **Settings → WhatsApp / SMS → Send test**.
 3. **Expected** on the phone within a minute: "Smart Home Security: test notification."
    **Expected** in Settings → Last message: *Queued at Twilio (WHATSAPP)* first, then *Delivered by WHATSAPP (confirmed by Twilio)*.
 4. Security Events → Notifications tab: `Alert accepted by Twilio`, then `Homeowner notified via WHATSAPP: delivered`.
@@ -510,7 +512,8 @@ The next start creates a new empty database. Nothing needs to be deleted.
 | `[Errno 10048] ... only one usage of each socket address` | Port 8000 in use | Stop the other server, or use `--port 8001` and add `http://127.0.0.1:8001` to `SHS_ALLOWED_ORIGINS` in `.env` |
 | `Invalid host header` in the browser | Opened by IP address or a different name | Use `http://127.0.0.1:8000` or `http://localhost:8000` |
 | Header says **Backend Offline** | Backend window closed or crashed | Look at the backend window; start it again (D3) |
-| Every change says **Admin token required** | Token not entered or wrong | Copy `SHS_ADMIN_TOKEN` from `backend\.env` exactly |
+| **Admin token required** on this laptop | Page not opened as `http://127.0.0.1:8000` (for example a `file:///` page or another port), or `SHS_LOOPBACK_TRUSTED=0` in `.env` | Open `http://127.0.0.1:8000`; remove `SHS_LOOPBACK_TRUSTED=0` |
+| **Admin token required** on a phone | Expected: other devices need it | Copy `SHS_ADMIN_TOKEN` from `backend\.env` exactly |
 | "too many wrong admin tokens" | 10 wrong tokens in 5 minutes | Wait 5 minutes, then use the right token |
 | Camera "permission was denied" | Browser blocked the camera | Camera icon in the address bar → Allow → Start |
 | Live Monitoring says "This file was opened from disk" | `.html` opened directly | Open http://127.0.0.1:8000 |

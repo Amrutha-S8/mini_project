@@ -7,7 +7,7 @@
  *          with GET /api/settings; each change is made in the UI and checked in the backend, after a reload too.
  * twilio:  backend started with made-up Twilio values (env SHS_FAKE_SID / SHS_FAKE_AUTH / SHS_FAKE_PHONE):
  *          channels show as configured, and none of the values appears in the page. No message is sent.
- * notoken: backend without SHS_ADMIN_TOKEN: changes are disabled and the page says why.
+ * notoken: backend without SHS_ADMIN_TOKEN: on this laptop every change still works; the page says the token is optional.
  * offline: frontend only: no page says "System Online", every card says the backend is offline.
  */
 import { createRequire } from "node:module";
@@ -89,9 +89,10 @@ if (mode === "offline") {
   await snap("settings-no-admin-token");
   const v = await apiGet("/api/settings");
   check("Backend reports no admin token", v.admin.admin_token_set === false);
-  check("Page says changes are disabled", /Admin token not set/.test(await text('[data-testid="st-locked"]')) && /Not set/.test(await text('[data-testid="st-admin-token"]')));
+  check("Page says the token is optional on this laptop", (await page.locator('[data-testid="st-locked"]').count()) === 0
+    && /Optional/.test(await text('[data-testid="st-admin-token"]')) && /No token needed/.test(await text('[data-testid="st-local"]')));
   const sws = await page.getByRole("switch").evaluateAll((xs) => xs.map((x) => x.disabled));
-  check("Every switch is disabled", sws.length === 6 && sws.every(Boolean), JSON.stringify(sws));
+  check("Every switch is usable on this laptop", sws.length === 6 && sws.every((x) => !x), JSON.stringify(sws));
   check("Saved values are still shown", await checked("Face Recognition access") === v.access.face_access_enabled && (await text('[data-testid="backend-status"]')) === "System Online");
 } else if (mode === "twilio") {
   await snap("settings-twilio-configured");
@@ -134,24 +135,14 @@ if (mode === "offline") {
   check("Read-only system values come from the backend", sys.includes(`≥ ${v.system.recognized_at_similarity.toFixed(2)}`) && sys.includes(`${v.system.snapshot_retention_days} days`), sys);
   check("Camera card shows the real recognition engine state", (await text('[data-testid="st-vision"]')).includes(v.camera.vision.ready ? "Ready" : (v.camera.vision.reason ?? "").slice(0, 20)), await text('[data-testid="st-vision"]'));
 
-  // ---------------------------------------------------------------- change without a token: refused, nothing saved
+  // ---------------------------------------------------------------- change on this laptop: no token prompt
+  check("Admin & Security says this laptop needs no token", /No token needed/.test(await text('[data-testid="st-local"]'))
+    && (await page.locator('[data-testid="st-tab-token"]').count()) === 0, await text('[data-testid="st-local"]'));
   await sw("Face Recognition access").click();
-  await page.locator("#am-token").waitFor({ state: "visible", timeout: 3000 });
-  await snap("02-admin-token-prompt");
-  await page.getByRole("button", { name: "Cancel" }).click();
-  await settle(900);
-  v = await apiGet("/api/settings");
-  check("Cancelling the token prompt saves nothing and says so", v.access.face_access_enabled === true && /Not saved: Admin token required/.test(await toastText()) && await checked("Face Recognition access"), await toastText());
-  await clearToasts();
-
-  // wrong token: rejected by the backend
-  await sw("Face Recognition access").click();
-  await enterTokenIfAsked("wrong-token");
-  const rejected = await page.locator(".am-error", { hasText: "rejected" }).count();
-  await enterTokenIfAsked(TOKEN);
+  const promptShown = await page.locator("#am-token").waitFor({ state: "visible", timeout: 2500 }).then(() => true, () => false);
   await settle(800);
   v = await apiGet("/api/settings");
-  check("A wrong token is rejected; the right one saves the change", rejected === 1 && v.access.face_access_enabled === false && !(await checked("Face Recognition access")), `rejected=${rejected}`);
+  check("A change on this laptop saves without asking for the token", !promptShown && v.access.face_access_enabled === false && !(await checked("Face Recognition access")), `prompt=${promptShown}`);
   check("Success message names the change", /Saved: Face Recognition off/.test(await toastText()), await toastText());
   check("Face Recognition off explains the HOLD", /wait for your approval/.test(await text('[data-testid="st-face"]')));
   await clearToasts();
@@ -240,15 +231,8 @@ if (mode === "offline") {
   check("Last delivery shows the recorded result", /not configured/.test(await text('[data-testid="st-last-delivery"]')), await text('[data-testid="st-last-delivery"]'));
   await snap("06-test-message");
 
-  // ---------------------------------------------------------------- admin token in this tab
-  await clearToasts();
-  await page.getByRole("button", { name: "Forget" }).click();
-  await settle(600);
-  const forgotten = await page.evaluate(() => sessionStorage.getItem("shs-admin-token"));
-  await page.getByRole("button", { name: "Enter token…" }).click();
-  await enterTokenIfAsked(TOKEN);
-  await settle(800);
-  check("Forget removes the token; Enter token verifies it with the backend", forgotten === null && /admin token verified/.test(await toastText()), await toastText());
+  // ---------------------------------------------------------------- no token buttons on this laptop
+  check("No Enter token / Forget buttons on this laptop", (await page.getByRole("button", { name: /Enter token|Forget|Verify/ }).count()) === 0);
 
   // ---------------------------------------------------------------- theme
   await page.getByRole("radio", { name: "Light" }).click();

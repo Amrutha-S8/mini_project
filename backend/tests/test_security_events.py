@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 
 from app.access.engine import Observation
 from app.main import create_app
-from conftest import Clock, FakeAnalyzer
+from conftest import Clock, FakeAnalyzer, remote
 
 ADMIN = {"Authorization": "Bearer test-admin-token"}
 SECURITY_DIR = Path(__file__).resolve().parent.parent / "app" / "security"
@@ -186,7 +186,7 @@ def test_hold_resolution_shows_in_detail_chain(app, client, clock):
     hold_event = events(client, category="access")["items"][0]
     assert hold_event["decision_id"] == hold.id
 
-    assert client.post(f"/api/access/holds/{hold.id}/resolve", json={"action": "ALLOW"}).status_code == 401  # admin only
+    assert remote(client).post(f"/api/access/holds/{hold.id}/resolve", json={"action": "ALLOW"}).status_code == 401  # admin only
     r = client.post(f"/api/access/holds/{hold.id}/resolve", json={"action": "ALLOW"}, headers=ADMIN)
     assert r.status_code == 200 and r.json()["kind"] == "MANUAL"
 

@@ -180,7 +180,7 @@ await dialog().getByRole("button", { name: "Allow" }).click();
 const asked = await enterTokenIfAsked();
 await settle(1500);
 const ch = await apiGet(`/api/security/events/${approve.id}`);
-check("Allow asks for the admin token", asked);
+check("Allow on this laptop needs no admin token", !asked);
 check("Approval recorded by AccessEngine (HOLD -> MANUAL ALLOW)", ch.decision.hold_state === "resolved" && ch.chain.at(-1).outcome === "ALLOW" && ch.chain.at(-1).kind === "MANUAL",
   ch.chain.map((c) => `${c.outcome}/${c.kind}`).join(" -> "));
 check("Virtual door unlocked through AccessEngine", ch.door.some((e) => e.data.state === "UNLOCKED"));
