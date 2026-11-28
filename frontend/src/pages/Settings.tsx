@@ -14,11 +14,11 @@ import { useCallback, useEffect, useState } from "preact/hooks";
 import { Icon, type IconName } from "../components/Icon";
 import { api, subscribeEvents } from "../api/client";
 import { getAdminToken, setAdminToken } from "../api/admin";
-import type { AlertLevel, AlertPrefsDto, SettingsDto } from "../api/types";
+import type { AlertLevel, AlertPrefsDto, IntelStatusDto, SettingsDto, SystemHealthDto, SystemLogsDto } from "../api/types";
 import { Card, CardTitle, errText } from "../access/shared";
-import { AdminTokenDialog, Toasts, Toggle, useToasts } from "../access/ui";
+import { AdminTokenDialog, Modal, Toasts, Toggle, useToasts } from "../access/ui";
 import { OverrideDialog } from "../access/sections";
-import { fmtEventTime } from "../events/logic";
+import { fmtEventTime, fmtFull } from "../events/logic";
 import { formatClock, useClock, type Theme } from "../lib/hooks";
 import { getCameraDevice, setCameraDevice } from "../live/cameraDevice";
 import { ALERT_LEVEL_TEXT, choices, COOLDOWN_CHOICES, deliveryText, durationText, FRAME_RATE_CHOICES, RELOCK_CHOICES, splitMissing } from "../settings/logic";
@@ -446,6 +446,7 @@ function SystemCard({ ctx, theme, onThemeChange }: { ctx: Ctx; theme: Theme; onT
         <p class="m-0 py-6 text-11"><Unknown ctx={ctx} /></p>
       )}
       <p class="m-0 mt-3 text-9 text-(color:--text-muted)">From backend/.env at startup · read-only</p>
+      <StatusRows ctx={ctx} />
       <Row title="Theme" testid="st-theme" sub="Saved in this browser">
         <div class="an-seg flex shrink-0 rounded-8 p-2" role="radiogroup" aria-label="Theme">
           {(["dark", "light"] as const).map((t) => (
@@ -456,5 +457,93 @@ function SystemCard({ ctx, theme, onThemeChange }: { ctx: Ctx; theme: Theme; onT
         </div>
       </Row>
     </SCard>
+  );
+}
+
+/* ------------------------------------------------------------------ AI, knowledge base, network, health, logs (read-only) */
+
+function StatusRows({ ctx }: { ctx: Ctx }) {
+  const [ai, setAi] = useState<IntelStatusDto | null>(null);
+  const [health, setHealth] = useState<SystemHealthDto | null>(null);
+  const [logs, setLogs] = useState<SystemLogsDto | null | "open">(null);
+  const [logErr, setLogErr] = useState<string | null>(null);
+  useEffect(() => {
+    if (ctx.error) return;
+    const load = () => {
+      api.intelStatus().then(setAi, () => setAi(null));
+      api.systemHealth().then(setHealth, () => setHealth(null));
+    };
+    load();
+    const t = window.setInterval(load, 15000);
+    return () => window.clearInterval(t);
+  }, [ctx.error, ctx.s]);
+  const openLogs = async () => {
+    setLogs("open");
+    setLogErr(null);
+    try {
+      setLogs(await api.systemLogs());
+    } catch (e) {
+      setLogErr(errText(e));
+    }
+  };
+  if (ctx.error) return null;
+  const llm = ai?.llm;
+  const kb = ai?.knowledge_base;
+  const net = health?.network;
+  return (
+    <>
+      <Row title="AI model" testid="st-ai-model"
+        sub={!ai ? "Loading…" : llm?.configured ? `${llm.model} via ${llm.provider}${llm.local ? " (this computer)" : ""}${llm.last_error ? ` · last error: ${llm.last_error}` : ""}`
+          : "Off: rule-based summaries (set SHS_LLM_* in backend/.env)"}>
+        {ai && <State ok={llm?.configured ? !llm.last_error : null}>{llm?.configured ? (llm.last_error ? "Error" : "Ready") : "Off"}</State>}
+      </Row>
+      <Row title="Knowledge base (RAG)" testid="st-kb"
+        sub={!kb ? "Loading…" : `${kb.documents} documents · ${kb.chunks} chunks · ${kb.embedder ?? "not indexed"}${ai?.retrieval_eval ? ` · retrieval hit@3 ${Math.round(ai.retrieval_eval.hit_at_3 * 100)}%` : ""}`}>
+        {kb && <State ok={kb.chunks > 0}>{kb.chunks > 0 ? "Indexed" : "Empty"}</State>}
+      </Row>
+      <Row title="Network" testid="st-network"
+        sub={!net ? "Loading…" : `${net.scheme.toUpperCase()} · ${net.lan_ready ? `LAN access on: ${net.allowed_hosts.filter((h) => !["127.0.0.1", "localhost", "::1"].includes(h)).join(", ")}` : "this computer only"}${net.lan_addresses.length ? ` · laptop IP ${net.lan_addresses.join(", ")}` : ""} · other devices need the token`}>
+        {net && <State ok={net.scheme === "https" ? true : null}>{net.scheme === "https" ? "HTTPS" : "HTTP"}</State>}
+      </Row>
+      <Row title="System health" testid="st-health"
+        sub={!health ? "Loading…" : `Database ${health.database ? "OK" : "ERROR"} · face recognition ${health.face_recognition ? "running" : "not running"} · up ${durationText(health.uptime_s)}`}>
+        <button type="button" class="am-btn am-btn-sm shrink-0" onClick={openLogs}>Logs</button>
+      </Row>
+      {logs !== null && (
+        <Modal title="System logs" icon="fileChartColumn" wide onClose={() => setLogs(null)}>
+          {logErr ? <p class="am-error m-0 rounded-8 px-10 py-6 text-12" role="alert">{logErr}</p>
+            : logs === "open" ? <p class="m-0 text-12 text-(color:--text-muted)">Loading…</p>
+            : (
+              <div class="flex max-h-[65vh] flex-col gap-12 overflow-y-auto pr-4 text-11" data-testid="st-logs">
+                <section>
+                  <div class="text-12 font-semibold">Audit trail</div>
+                  <p class="m-0 mt-2 text-10 text-(color:--text-muted)">Admin changes and every AI agent tool call. Refused calls are attempts outside the agent's allow-list.</p>
+                  <ul class="m-0 mt-6 flex list-none flex-col gap-3 p-0">
+                    {logs.audit.length === 0 && <li class="text-(color:--text-muted)">No entries yet.</li>}
+                    {logs.audit.map((a) => (
+                      <li key={a.id} class="flex gap-8">
+                        <span class="shrink-0 tabular-nums text-(color:--text-muted)">{fmtFull(a.created_at * 1000)}</span>
+                        <span class={a.outcome === "ok" ? "" : "text-[#ffc53d]"}>{a.actor} · {a.action}{a.target ? ` · ${a.target}` : ""} · {a.outcome}{a.detail ? ` · ${a.detail}` : ""}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+                <section>
+                  <div class="text-12 font-semibold">System warnings</div>
+                  <ul class="m-0 mt-6 flex list-none flex-col gap-3 p-0">
+                    {logs.system.length === 0 && <li class="text-(color:--text-muted)">No warnings.</li>}
+                    {logs.system.map((e) => (
+                      <li key={e.id} class="flex gap-8">
+                        <span class="shrink-0 tabular-nums text-(color:--text-muted)">{fmtFull(e.created_at * 1000)}</span>
+                        <span>{e.message}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              </div>
+            )}
+        </Modal>
+      )}
+    </>
   );
 }

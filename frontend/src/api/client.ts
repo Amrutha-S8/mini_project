@@ -21,6 +21,7 @@ import type {
   AiReport,
   IntelStatusDto,
   SystemLogsDto,
+  SystemHealthDto,
 } from "./types";
 import { getAdminToken, requestAdminToken, setAdminToken } from "./admin";
 
@@ -178,6 +179,7 @@ export const api = {
   adminCheck: () => admin<{ ok: true }>("GET", "/api/settings/admin-check"),
   lockDoor: () => admin<DoorDto>("POST", "/api/door/lock", { reason: "from Settings" }),
   testNotification: () => admin<TestNotificationResult>("POST", "/api/notifications/test"),
+  systemHealth: (signal?: AbortSignal) => get<SystemHealthDto>("/api/system/health", signal),
   systemLogs: () => admin<SystemLogsDto>("GET", "/api/system/logs?limit=100"),
 
   // AI Security Intelligence (advisory: explains findings, never decides access)

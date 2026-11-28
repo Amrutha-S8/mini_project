@@ -1515,3 +1515,8 @@ button.se-ai-alert:hover {
     min-height: 15rem;
   }
 }
+
+/* Live Monitoring alert card: its utility-sized button needs its layered font back (base `button { font: inherit }`) */
+.live-grid .alert-button {
+  font: revert-layer;
+}

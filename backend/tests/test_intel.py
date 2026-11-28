@@ -400,3 +400,12 @@ def test_intel_package_has_no_access_to_decisions_or_door():
         src = path.read_text()
         for word in (".unlock(", "manual_unlock", "resolve_hold", "add_face", "create_member", "put_settings"):
             assert word not in src, f"{path.name} mentions {word}"
+
+
+def test_system_health_reports_components_without_secrets(settings, clock):
+    app = build(settings, clock)
+    with TestClient(app) as c:
+        h = c.get("/api/system/health").json()
+        assert h["database"] is True and h["face_recognition"] is True and h["network"]["scheme"] == "http"
+        assert h["network"]["lan_ready"] is ("testserver" in h["network"]["allowed_hosts"]) and h["network"]["client_is_local"] is True
+        assert "test-admin-token" not in json.dumps(h)

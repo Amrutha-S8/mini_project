@@ -312,7 +312,7 @@ function ActivityCard({ events, reachable }: { events: EventDto[]; reachable: bo
           {items.map((it) => (
             <li key={it.id} class="activity-row relative flex h-28 items-center gap-12 pl-6 text-12">
               <span class={`status-dot relative z-1 h-9 w-9 shrink-0 rounded-full ${dot[it.tone]}`} />
-              <span class="flex-1 truncate">{it.text}</span>
+              <span class="flex-1 truncate" title={it.text}>{it.text}</span>
               <time class="tabular-nums text-(color:--text-muted)" dateTime={new Date(it.at).toISOString()}>
                 {fmtTime(it.at)}
               </time>
@@ -416,8 +416,8 @@ function AlertCard({ event, reachable }: { event: EventDto | null; reachable: bo
     <Card label="Suspicious activity alert" class={`alert-card flex flex-1 flex-col px-14 pt-10 pb-8 ${event ? "alert-active" : ""}`} delay={220}>
       <CardTitle icon="triangleAlert" tone={event ? "text-bad" : "text-[#9fd0ff]"}>Suspicious Activity Alert</CardTitle>
       {event ? (
-        <div class="mt-8 flex flex-1 items-center gap-12">
-          <div class="h-60 w-60 shrink-0 overflow-hidden rounded-8 border border-[rgba(255,61,94,0.6)] bg-[#01040f]">
+        <div class="mt-6 flex min-h-0 flex-1 items-center gap-12">
+          <div class="h-52 w-52 shrink-0 overflow-hidden rounded-8 border border-[rgba(255,61,94,0.6)] bg-[#01040f]">
             {event.has_snapshot && imgOk ? (
               <img src={api.snapshotUrl(event.id)} alt="Snapshot of the unknown person" class="h-full w-full object-cover" onError={() => setImgOk(false)} />
             ) : (
@@ -429,7 +429,7 @@ function AlertCard({ event, reachable }: { event: EventDto | null; reachable: bo
             <div class="mt-3 text-10 text-(color:--text-muted)">
               {fmtTime(event.created_at * 1000)} · {prettyCamera(event.camera_id)}
             </div>
-            <button type="button" class="alert-button mt-6 flex h-22 cursor-pointer items-center gap-6 rounded-6 px-10 text-11 font-semibold" onClick={() => setOpen(true)}>
+            <button type="button" class="alert-button mt-4 flex h-22 cursor-pointer items-center gap-6 rounded-6 px-10 text-11 font-semibold" onClick={() => setOpen(true)}>
               View Details <Icon name="arrowRight" size="0.75rem" strokeWidth={2.4} />
             </button>
           </div>

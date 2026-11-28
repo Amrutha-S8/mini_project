@@ -445,3 +445,13 @@ export interface SystemLogsDto {
   audit: AuditRow[];
   system: { id: number; created_at: number; type: string; severity: string; message: string }[];
 }
+
+export interface SystemHealthDto {
+  uptime_s: number;
+  database: boolean;
+  face_recognition: boolean;
+  face_recognition_reason: string | null;
+  notifications: { whatsapp: boolean; sms: boolean };
+  ai_queue: number;
+  network: { scheme: string; client_is_local: boolean; allowed_hosts: string[]; allowed_origins: number; lan_addresses: string[]; lan_ready: boolean; websocket_clients_need_token: boolean };
+}

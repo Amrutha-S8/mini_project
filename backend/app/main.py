@@ -837,6 +837,45 @@ def create_app(
     # ------------------------------------------------------------ websockets
     register_intel(app, intel, require_admin, require_reader, lambda r: f"admin@{_client(r)}")
 
+    started_at = clock()
+
+    @app.get("/api/system/health", dependencies=[Depends(require_reader)])
+    def system_health(request: Request):
+        """Component health and network facts for Settings. No secrets, no full IP list of clients."""
+        import socket
+
+        try:
+            db.one("SELECT 1 AS ok")
+            db_ok = True
+        except Exception:
+            db_ok = False
+        lan = set()
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                ip = info[4][0]
+                if not ip.startswith("127."):
+                    lan.add(ip)
+        except OSError:
+            pass
+        analyzer_obj, reason = vision()
+        return {
+            "uptime_s": round(clock() - started_at),
+            "database": db_ok,
+            "face_recognition": analyzer_obj is not None,
+            "face_recognition_reason": reason,
+            "notifications": notifier.channels(),
+            "ai_queue": intel.status()["queue"],
+            "network": {
+                "scheme": request.url.scheme,
+                "client_is_local": _loopback(request.client.host if request.client else None),
+                "allowed_hosts": list(settings.allowed_hosts),
+                "allowed_origins": len(settings.allowed_origins),
+                "lan_addresses": sorted(lan),
+                "lan_ready": any(h not in ("127.0.0.1", "localhost", "::1") for h in settings.allowed_hosts),
+                "websocket_clients_need_token": True,
+            },
+        }
+
     @app.get("/api/system/logs", dependencies=[Depends(require_admin)])
     def system_logs(limit: int = Query(100, ge=1, le=500)):
         """Audit trail (admin changes, AI agent tool calls) and recent system warnings, newest first."""
