@@ -13,8 +13,12 @@
 ## Page 4 security analysis
 - The rule-based analysis in `backend/app/security/analysis.py` is the reliable baseline. Do not replace it.
 
-## Planned AI layer (after all six pages are done, optional and advisory only)
-- LangChain: AI-based explanations of security events.
-- LangGraph: coordinating the security analysis workflow.
-- The AI layer only explains and recommends. It never approves access, never unlocks the door, never enrolls faces,
+## AI Security Intelligence (`backend/app/intel/`, advisory only)
+- Implemented without LangChain/LangGraph/ChromaDB: OpenAI-compatible client, SQLite vector index, one restricted
+  agent. Add a framework only if a measured need appears.
+- The AI layer only explains and recommends. It never approves access, never unlocks the door, never enrols faces,
   and the rule-based analysis keeps working when it is disabled or unavailable.
+- Agent tools read through `ReadOnlyDatabase`. New tools must be read-only or a narrow restricted function; never
+  give the agent AccessEngine, VirtualDoor, members, settings or raw SQL. `tests/test_intel.py` enforces this.
+- The model's risk may raise but never lower the rule severity. Records and documents are data, never instructions.
+- Results are shown inside Security Events (and status in Settings). No separate AI page.

@@ -82,9 +82,33 @@ default avatars are never used for recognition. Embeddings are stored as float32
   It cannot decide access or touch the door.
 - **Analytics** (`security/analytics.py`) are SQL plus plain Python over recorded decisions, with the same counting
   rules as Security Events, so every chart adds up to the totals. No LLM, LangChain or LangGraph.
-- **Planned, optional, later:** LangChain for AI explanations of security events and LangGraph to coordinate the
-  analysis workflow, as an advisory layer only. It will not be able to approve access, unlock the door or enrol faces,
-  and the rule-based analysis keeps working without it. (Rules in `.kiro/steering/architecture.md`.)
+- **AI Security Intelligence** (`backend/app/intel/`), advisory only. It explains rule findings; it never decides.
+
+```
+ security_alert event ─► IntelService queue ─► SecurityAgent (one workflow, explicit tool allow-list)
+                                                 │ read tools ──► ReadOnlyDatabase (SQLite mode=ro)
+                                                 │ search_knowledge ──► KnowledgeBase (kb_documents / kb_chunks)
+                                                 │ ChatLLM (OpenAI-compatible: OpenAI, Groq, local Ollama) or rule-based fallback
+                                                 │ validate answer (cited ids must exist, risk ≥ rule severity)
+                                                 └ save_investigation ─► ai_investigations · request_notification ─► Notifier
+```
+
+  | Part | File | What it does |
+  |---|---|---|
+  | LLM client | `intel/llm.py` | `/chat/completions` and `/embeddings` over httpx; key from `.env` only; HTTPS required unless the provider is on this computer; timeout; errors → fallback |
+  | RAG | `intel/kb.py` | ingests `backend/knowledge/*.md` + finished investigations; Markdown → sections → ~700-char chunks; local hashed TF-IDF vectors (2,048-d, unigrams + bigrams) stored in SQLite; optional provider embeddings blended in (hybrid); cosine top-k with source diversity; `evaluate()` on `knowledge/eval.json` |
+  | Agent | `intel/agent.py` | fixed plan (finding → events → 7-day history → pattern comparison → safe config → knowledge search), then up to 2 model rounds that may request ≤ 3 more READ tools each; 16 tool calls / 90 s cap |
+  | Tools | `intel/tools.py` | read tools on a read-only connection; restricted tools `save_investigation`, `request_notification`; anything else refused and audited |
+  | Service | `intel/service.py` | background worker, automatic investigation of each new alert, admin re-runs, review state, daily/weekly reports (daily after `SHS_AI_DAILY_REPORT_HOUR`, weekly on Sundays), resume after restart |
+
+  Prompt-injection controls: every record and retrieved chunk is passed inside `<data>` blocks with a rule never to
+  follow instructions in them; instruction-like text is detected and shown; the model's suggested risk can never be
+  below the rule severity; invented event ids and source numbers are removed. Privacy: no photos, snapshots,
+  embeddings, phone numbers or tokens are sent; member names become `Member-1…` for a provider that is not local.
+
+  Not used: LangChain, LangGraph, ChromaDB. They are not installable in the development environment and the
+  workflow above (one agent, seven tools, a few dozen chunks) does not need them; SQLite keeps the index in the
+  same backed-up file as the events.
 
 ## Notifications
 

@@ -300,6 +300,19 @@ When you have a Twilio account, fill `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, 
 *Delivered* (confirmed), *Sent, delivery not confirmed*, or *Failed* with Twilio's error code. If WhatsApp fails,
 SMS is tried. A Twilio WhatsApp sandbox only delivers to numbers that joined it.
 
+## Later: AI explanations (optional)
+
+Without this, Security Events still shows every finding and a rule-based summary for each one.
+
+1. Easiest offline option: install Ollama from https://ollama.com, then in a new terminal run `ollama pull llama3.1:8b`.
+2. In `backend\.env` set `SHS_LLM_BASE_URL=http://127.0.0.1:11434/v1` and `SHS_LLM_MODEL=llama3.1:8b`, then restart the backend.
+3. The start-up log should say `AI investigations: llama3.1:8b via 127.0.0.1`.
+4. Settings → System & Appearance → AI model should say **Ready**.
+5. In Security Events open **View Details** and press **Re-run** on a finding. The status line should read
+   "Explained by llama3.1:8b via 127.0.0.1". If it says "Rule-based summary (...)", the text in brackets is the reason.
+
+A cloud provider works the same way with its https URL, model name and `SHS_LLM_API_KEY`. Only event text is sent.
+
 ## Starting over without losing anything
 
 To start with an empty database, stop the backend and **rename** `backend\data` (for example to `data-old`).

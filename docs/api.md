@@ -88,6 +88,24 @@ medium/high findings once as `security_alert` events; `high` ones are also sent 
 | Door unlocked by manual override | low | every manual override |
 | WhatsApp/SMS not set up | low | alerts recorded as not sent |
 
+## AI Security Intelligence (advisory only)
+
+| Method | Path | Auth | Notes |
+|---|---|---|---|
+| GET | `/api/intel/status` | reader | model/provider (never the key), knowledge-base size, last retrieval score, counts |
+| GET | `/api/intel/investigations?limit&fingerprint&event_id` | reader | newest first |
+| GET | `/api/intel/investigations/{id}` | reader | summary, explanation, recommendation, risk, rule severity, evidence ids, sources, tool trace, flags, model, status |
+| POST | `/api/intel/investigations` `{fingerprint}` or `{event_id}` | admin | 202, runs in the background (`status: running`) |
+| PATCH | `/api/intel/investigations/{id}` `{review_state: open\|reviewed\|dismissed}` | admin | dismissed ones leave the knowledge base |
+| GET / POST | `/api/intel/reports` `{period: daily\|weekly}` | reader / admin | generated report text with sources |
+| GET | `/api/intel/kb` · `/api/intel/kb/search?q=` · `/api/intel/kb/eval` | reader | documents, retrieval, hit@1 / hit@3 / MRR |
+| POST | `/api/intel/kb/reindex` | admin | re-reads `backend/knowledge` |
+| GET | `/api/system/health` | reader | database, face recognition, notification channels, network facts |
+| GET | `/api/system/logs` | admin | `audit_log` (admin changes, agent tool calls incl. refused ones) and system warnings |
+
+Investigation `status`: `completed` (model answer, validated), `fallback` (rule-based summary; `error` says why),
+`failed`, `running`.
+
 ## WebSocket `/ws/camera`
 
 1. Client sends JSON: `{"type": "hello", "camera_id": "front-door", "label", "width", "height", "fps"}` within 10 s.

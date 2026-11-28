@@ -1,4 +1,4 @@
-# Implementation audit (27 Nov 2026, before the AI Security Intelligence stage)
+# Implementation audit (27 Nov 2026; statuses updated after stages 1–3)
 
 Checked against the source, the API routes in `backend/app/main.py`, the SQLite schema in `backend/app/db.py`
 and the test suites. "Tested" means an automated test exercises it in the sandbox. The sandbox has **no PyPI,
@@ -18,10 +18,10 @@ Status: COMPLETE (implemented and tested) · PARTIAL · MISSING · UNVERIFIED (c
 | Access Management: add/edit/delete, upload/capture photo, enrol, re-enrol, never enrol unknowns | COMPLETE (test double) / UNVERIFIED (real models) | `pages/AccessManagement.tsx`, `access/*`; `tests/test_access_management.py` |
 | Security Events: categories, range, member filter, detail, snapshots, reasons, findings, CSV | COMPLETE | `pages/SecurityEvents.tsx`, `security/feed.py`; `tests/test_security_events.py` |
 | Security Events: free-text search, custom date range | MISSING | Only fixed ranges (24 h / 7 d / 30 d / all) |
-| Security Events: AI investigation results | MISSING | Card is titled "AI Security Analysis" but shows deterministic rules only |
+| Security Events: AI investigation results | COMPLETE (mock model) | `events/intel.tsx`; browser suite `intel` 23/23 |
 | Analytics: trends, distribution, members, time of day, comparisons, CSV | COMPLETE | `security/analytics.py`, `pages/Analytics.tsx`; `tests/test_analytics.py` |
 | Settings: face/override/relock/camera/WhatsApp/SMS/alerts/admin token, persisted | COMPLETE | `prefs.py`, `access/settings.py`; `tests/test_settings_page.py` |
-| Settings: AI model, RAG status, network, health, logs | MISSING | |
+| Settings: AI model, RAG status, network, health, logs | COMPLETE | System card rows, `/api/system/health`, `/api/system/logs` |
 
 ## Backend, database, security
 
@@ -34,9 +34,9 @@ Status: COMPLETE (implemented and tested) · PARTIAL · MISSING · UNVERIFIED (c
 | Admin accounts and roles | MISSING | One shared admin token; no user table (decision needed, see plan) |
 | Host check (DNS rebinding), CORS allow-list, body limits, upload validation, log redaction | COMPLETE | `main.py` middleware, `photos.py`; `tests/test_security_audit.py` |
 | Loopback clients read without a token | By design (documented) | `docs/remaining-issues.md` |
-| Dedicated audit log | PARTIAL | Admin changes are recorded as `events`; no separate audit table |
+| Dedicated audit log | COMPLETE | `audit_log`: every authorised admin change and every agent tool call |
 | Schema: members, faces, decisions, events, notifications, door log, settings | COMPLETE | `db.py` |
-| Schema: AI findings, knowledge base, audit log | MISSING | |
+| Schema: AI findings, knowledge base, audit log | COMPLETE | schema v3, migration test |
 
 ## Vision / ML
 
@@ -53,16 +53,16 @@ Status: COMPLETE (implemented and tested) · PARTIAL · MISSING · UNVERIFIED (c
 | Requirement | Status | Evidence |
 |---|---|---|
 | Rule detectors: denied bursts, night unknowns, HOLD bursts, member denied, unusual time, expired HOLDs, overrides, notification failures | COMPLETE | `security/analysis.py`; `tests/test_security_events.py` |
-| Per-finding investigation status | MISSING | |
-| LLM integration | MISSING | |
-| RAG (ingest, chunk, embed, index, retrieve, cite, evaluate) | MISSING | |
-| Restricted security agent | MISSING | |
-| Generated daily/weekly reports | MISSING | |
+| Per-finding investigation status | COMPLETE | `ai_investigations.status` + `review_state` |
+| LLM integration | COMPLETE (mock) / UNVERIFIED (real provider) | `intel/llm.py`; `tests/test_intel.py` |
+| RAG (ingest, chunk, embed, index, retrieve, cite, evaluate) | COMPLETE (local index) | `intel/kb.py`; hit@1 0.73, hit@3 1.00, MRR 0.87 on 15 questions |
+| Restricted security agent | COMPLETE | `intel/agent.py`, `intel/tools.py`; refusal, read-only DB and import tests |
+| Generated daily/weekly reports | COMPLETE (mock) | `intel/agent.py` `report_text`, scheduled in `IntelService.tick` |
 | WhatsApp → SMS fallback, honest accepted/sent/delivered/failed, cooldown, test message | COMPLETE (fake Twilio) / UNVERIFIED (real) | `notify.py`; `tests/test_notify.py` |
 | Snapshot attached to WhatsApp | MISSING | Twilio needs a public HTTPS media URL; the laptop has none |
 | Automatic retry of a failed send | PARTIAL | Falls back to SMS once; no timed retry |
 | Auto-relock, HOLD expiry, snapshot cleanup | COMPLETE | `main.py` `_housekeeping` |
-| Background health check | MISSING | |
+| Background health check | PARTIAL | `/api/system/health` on demand; no periodic alerting |
 | REST + WebSockets (`/ws/events`, `/ws/camera`) with origin check and token for remote clients | COMPLETE | `main.py` |
 | HTTPS, MJPEG viewer stream, LAN phone access | MISSING / UNVERIFIED | HTTP only; LAN works only after setting `SHS_ALLOWED_HOSTS/ORIGINS` (untested) |
 | Interface for the separate 3D door scene | MISSING | |

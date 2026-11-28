@@ -11,6 +11,8 @@ Status as of the final audit, before testing on the Windows laptop.
 | Real detection and recognition with the webcam | No camera; only Chromium's fake camera and a scripted test server | Steps 11–14 |
 | Thresholds 0.50 / 0.35 / margin 0.08, blur gate 40 | Never measured on a real camera | Step 13 numbers and step 15 |
 | Twilio WhatsApp/SMS delivery | No credentials; tested only against a fake Twilio | "Later: WhatsApp / SMS" in the guide |
+| A real language model (Ollama or cloud) | No internet or model in the sandbox; tested with a MOCK OpenAI-compatible server | "Later: AI explanations" in the guide |
+| Neural embeddings for the knowledge base | Same; tested with a mock embedder | Set `SHS_EMBED_MODEL`, then `GET /api/intel/kb/eval` |
 
 ## Known limits (by design, not fixed)
 
@@ -24,6 +26,9 @@ Status as of the final audit, before testing on the Windows laptop.
 | The standalone HTML file cannot connect to the backend when opened from disk | It is an offline preview only | Use http://127.0.0.1:8000 |
 | Sidebar user card is fixed text ("Amrutha S, Admin") | Cosmetic; there are no user accounts | Part of the approved design |
 | InsightFace models: non-commercial research licence | Not for commercial use | |
+| Knowledge-base retrieval is lexical by default (hashed TF-IDF) | Paraphrases with no shared words can be missed (local index: hit@1 73 %, hit@3 100 % on 15 labelled questions) | Set `SHS_EMBED_MODEL` for hybrid semantic search |
+| One admin token, no user accounts or roles | Everyone with the token is "admin"; the audit log records the device, not a person | Needs a decision (see report) |
+| No liveness check, no ML anomaly model, no HTTPS/MJPEG yet | See the audit plan | Next stages |
 
 ## Fixed in the final audit
 
