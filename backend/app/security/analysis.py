@@ -178,6 +178,7 @@ class SecurityAnalyzer:
         out += self._expired_holds(rows)
         out += self._manual_overrides(roots)
         out += self._notification_problems(since, until)
+        out += self._statistical(since, until)
         out.sort(key=lambda f: (-SEVERITY_RANK[f["severity"]], -f["last_at"]))
         return out
 
@@ -373,6 +374,38 @@ class SecurityAnalyzer:
                     "AccessEngine recorded it as a MANUAL ALLOW.",
                     "Make sure this was you. If not, change the admin token.",
                     [f"Manual unlock at {self._hm(r['created_at'])}", r["reason"]], [r]))
+        return out
+
+    def _statistical(self, since: float, until: float) -> list[dict]:
+        """Hours with far more unknown faces, HOLDs, denied members or overrides than this home's own last 21 days.
+
+        Statistical (z-score) baseline chosen in the Stage 7 evaluation (docs/ml-evaluation.md). Low severity: shown
+        in Security Events, never sent as an alert. Needs 14 days of history with at least 20 attempts.
+        """
+        from .anomaly import RateBaseline, window_features
+
+        hist_from = since - 21 * 86400
+        rows = self.db.query("SELECT id, created_at, outcome, kind, member_id FROM access_decisions "
+                             "WHERE parent_id IS NULL AND created_at >= ? AND created_at <= ? ORDER BY id", (hist_from, until))
+        past = [r for r in rows if r["created_at"] < since]
+        if len(past) < 20 or since - past[0]["created_at"] < 14 * 86400:
+            return []
+        hour = lambda t: self.local_time(t).hour  # noqa: E731
+        start = past[0]["created_at"] - past[0]["created_at"] % 3600
+        base = RateBaseline().fit(window_features(past, start, since - since % 3600, 3600.0, hour))
+        now_rows = [r for r in rows if r["created_at"] >= since]
+        out = []
+        for w in window_features(now_rows, since - since % 3600, until, 3600.0, hour):
+            why = base.explain(w)
+            if not why:
+                continue
+            inside = [r for r in now_rows if w["start"] <= r["created_at"] < w["start"] + 3600]
+            out.append(self._finding(
+                "unusual_rate", "low", "Unusual activity for this home (statistical)",
+                f"Between {self._hm(w['start'])} and {self._hm(w['start'] + 3600)} there was far more than this home's usual "
+                f"hourly level over the previous 21 days: {'; '.join(why)}. This is a statistical comparison, not a rule match.",
+                "Look at the attempts in this hour. Unusual is not the same as dangerous: a party or a delivery day also looks like this.",
+                why, inside, key=int(w["start"])))
         return out
 
     def _notification_problems(self, since: float, until: float) -> list[dict]:
