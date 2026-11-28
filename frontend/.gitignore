@@ -1,5 +1,5 @@
 node_modules/
-dist/
+# dist/ is committed: the backend serves it, so no Bun/Node is needed to run the app
 tools/tailwindcss
 .standalone/
 screenshots/
