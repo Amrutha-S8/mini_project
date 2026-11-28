@@ -144,10 +144,15 @@ def test_provider_text_never_stores_phone_numbers(settings, clock):
     assert "9800000000" not in stored and "15550001" not in stored and "[number]" in stored
 
 
-def test_full_queue_is_recorded_not_dropped_silently(settings, clock):
-    t = Transport()
+def test_full_queue_drops_nothing(settings, clock):
+    """More alerts than the in-memory queue holds: every one is saved first, so none is lost (was: 101st dropped)."""
+    t = Transport(*([201] * 101), polls=("delivered",))
     db, ev, n = make(settings, clock, t, **CREDS)
     for i in range(101):
         ev.emit("unknown_person", "critical", "Unknown person detected", camera_id="c", data={"track_id": i})
-    assert db.one("SELECT status, detail FROM notifications") == {"status": "failed", "detail": "not sent: more than 100 alerts were waiting"}
-    assert any(e["type"] == "notification_failed" for e in ev.list())
+    assert db.one("SELECT COUNT(*) AS n FROM notification_jobs WHERE state = 'pending'")["n"] == 101
+    n.drain()
+    while n.run_due_retries():
+        pass
+    assert len(t.calls) == 101 and db.one("SELECT COUNT(*) AS n FROM notification_jobs WHERE state = 'delivered'")["n"] == 101
+    assert not any(e["type"] == "notification_failed" for e in ev.list())

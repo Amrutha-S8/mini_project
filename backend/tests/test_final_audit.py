@@ -29,7 +29,7 @@ def test_v2_database_with_data_upgrades_to_v3(tmp_path):
     con.commit()
     con.close()
     db = Database(path)
-    assert db.one("PRAGMA user_version")["user_version"] == 3
+    assert db.one("PRAGMA user_version")["user_version"] == 4
     assert db.list_members()[0]["name"] == "Asha"
     assert db.one("SELECT COUNT(*) AS n FROM access_decisions")["n"] == 1 and db.one("SELECT message FROM events")["message"] == "kept"
     assert db.one("SELECT COUNT(*) AS n FROM ai_investigations")["n"] == 0

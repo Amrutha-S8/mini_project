@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS members (
@@ -163,6 +163,25 @@ CREATE TABLE IF NOT EXISTS ai_reports (
   error TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_reports_time ON ai_reports(period, created_at);
+-- v4: one row per alert being delivered, so queued sends, retries and delivery checks survive a restart
+CREATE TABLE IF NOT EXISTS notification_jobs (
+  id INTEGER PRIMARY KEY,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  event_id INTEGER REFERENCES events(id) ON DELETE SET NULL,
+  body TEXT NOT NULL,                 -- alert text (no phone numbers or credentials)
+  dedupe TEXT,                        -- '<event id>:<text hash>'; one job per alert ever. NULL for test messages
+  state TEXT NOT NULL CHECK (state IN ('pending','sending','awaiting','sent','delivered','failed','interrupted')),
+  attempt INTEGER NOT NULL DEFAULT 0, -- automatic retries already scheduled
+  next_at REAL,                       -- when a pending job is due
+  channel TEXT,                       -- channel of the message Twilio accepted
+  sid TEXT,                           -- Twilio message SID of that message
+  tried TEXT NOT NULL DEFAULT '',     -- channels Twilio accepted for this alert, e.g. 'whatsapp,sms'
+  last_error TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_jobs_dedupe ON notification_jobs(dedupe) WHERE dedupe IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_jobs_state ON notification_jobs(state, next_at);
+CREATE INDEX IF NOT EXISTS ix_jobs_sid ON notification_jobs(sid);
 """
 
 

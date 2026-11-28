@@ -138,8 +138,8 @@ def test_security_analysis_cannot_decide_or_unlock():
         mods = [n.module or "" for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)] + [a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names]
         assert not any(m.endswith(("engine", "door", "decision")) for m in mods), (name, mods)
         sql = " ".join(n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str))
-        writes = re.findall(r"\b(INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\s+(\w+)", sql, re.IGNORECASE)
-        allowed = {"notify.py": {"notifications"}}.get(name, set())
+        writes = re.findall(r"\b(INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+(\w+)", sql, re.IGNORECASE)  # group 2 = the table
+        allowed = {"notify.py": {"notifications", "notification_jobs"}}.get(name, set())
         assert {t for _, t in writes} <= allowed, (name, writes)
 
 

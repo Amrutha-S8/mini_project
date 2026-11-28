@@ -40,6 +40,7 @@ from .intel.routes import register as register_intel
 from .intel.service import IntelService
 from .events import EventLog
 from .notify import Notifier, Transport, twilio_transport
+from .notify import twilio_signature as notify_signature
 from .prefs import (ALERT_LEVELS, COOLDOWN_MAX_S, COOLDOWN_MIN_S, FRAME_RATE_MAX, FRAME_RATE_MIN, AlertPrefs, CameraPrefs,
                     PrefsStore, mask_phone)
 from .schemas import (AccessSettingsUpdate, AlertPrefsUpdate, CameraPrefsUpdate, HoldResolve, LockRequest, ManualUnlock, MemberCreate,
@@ -851,6 +852,24 @@ def create_app(
         return door.snapshot()
 
     # ------------------------------------------------------------ notifications
+    @app.post("/api/notifications/twilio-status")
+    async def twilio_status(request: Request):
+        """Twilio delivery-status callback. Accepted only with a valid X-Twilio-Signature for the exact public URL.
+
+        Needs SHS_PUBLIC_BASE_URL (https, reachable by Twilio) and the Twilio auth token. Never logs the form
+        (it holds phone numbers). Returns 403 for a bad signature, 404 when callbacks are not configured.
+        """
+        url = notifier.callback_url()
+        if not url or not settings.twilio_auth_token:
+            raise HTTPException(404, "not found")
+        form = {k: str(v) for k, v in (await request.form()).items()}
+        sig = request.headers.get("x-twilio-signature", "")
+        if not sig or not hmac.compare_digest(sig, notify_signature(settings.twilio_auth_token, url, form)):
+            log.warning("rejected a Twilio status callback with a missing or invalid signature from %s", _client(request))
+            raise HTTPException(403, "invalid signature")
+        result = await run_in_threadpool(notifier.handle_status_callback, form)
+        return {"ok": True, "result": result}
+
     @app.post("/api/notifications/test", dependencies=[Depends(require_admin)])
     def notification_test(body: Optional[TestNotification] = None):
         text = (body.message if body and body.message else None) or "Smart Home Security: test notification."
