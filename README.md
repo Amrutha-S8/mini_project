@@ -51,9 +51,16 @@ Unknown faces are **never enrolled automatically**. Members are enrolled only th
   using the same attempt rules as Page 4. No LLM, LangChain or LangGraph is involved in any number.
 * **Security analysis (Page 4)** is rule-based and deterministic (`backend/app/security/analysis.py`). It is the baseline
   and stays in place.
-* **Planned, optional:** after all six pages are done, LangChain may add AI explanations of security events and
-  LangGraph may coordinate the analysis workflow. That layer will be advisory only: it cannot approve access or unlock
-  the door, and the rule-based analysis keeps working without it.
+  Stage 7 added one statistical (z-score) finding, kept at low severity; Isolation Forest was evaluated and rejected
+  ([`docs/ml-evaluation.md`](docs/ml-evaluation.md)).
+* **AI Security Intelligence** (`backend/app/intel/`), inside Security Events: one restricted agent investigates each
+  finding with a local knowledge base (RAG) and an optional language model (Ollama on the laptop, or a cloud
+  provider), and writes daily/weekly reports. It is advisory only; without a model it writes rule-based summaries.
+* **Liveness** (optional, off by default): head-movement parallax check inside AccessEngine; unproven liveness turns
+  ALLOW into HOLD. Must be measured on your camera first (Windows guide).
+* **Networking:** HTTPS with `scripts/make_cert.py` + `scripts/serve.py`, phone access on the home network with the
+  token, a ticket-protected MJPEG camera view, and a read-only state interface for the 3D entrance scene
+  ([`docs/3d-integration.md`](docs/3d-integration.md)).
 
 ## Requirements and running it
 
@@ -126,20 +133,24 @@ ONNX Runtime or the models are missing.
 
 | Verified in the development sandbox (Linux, no camera, no PyPI) | Needs your Windows laptop |
 |---|---|
-| Backend: 133 passed, 1 skipped (the skip is the real-model vision test) | Installing numpy, OpenCV and ONNX Runtime; loading the real models (`test_vision_runtime.py`) |
-| Frontend: type check, 72 unit tests, production build | Real face detection, recognition, unknown and uncertain faces with your webcam |
-| Browser: Dashboard 22/22, Security Events 38/38, Analytics 77/77, Settings 51/51, Access Management 31/31, six-page structure 17/17, offline checks, navigation | Similarity thresholds for your camera and lighting |
-| Live Monitoring with Chromium's fake camera against the real backend (reports "Face recognition unavailable") and against a scripted test server (red "TEST DOUBLE" banner) | Twilio WhatsApp/SMS delivery (no credentials; the Twilio calls were tested against a fake Twilio only) |
+| Backend: 200 passed, 1 skipped (the skip is the real-model vision test) | Installing numpy, OpenCV and ONNX Runtime; loading the real models (`test_vision_runtime.py`) |
+| Frontend: type check, 79 unit tests, production build | Real face detection, recognition, unknown and uncertain faces with your webcam |
+| Browser: Dashboard 22/22, Security Events 38/38, AI 26/26, search 15/15, Analytics 77/77, Settings 51/51, Access Management 31/31, structure 17/17, offline, navigation (0 errors) | Similarity thresholds and the liveness threshold for your camera |
+| HTTPS with a generated certificate, 12/12 live checks; other-device token rules (simulated LAN client address) | A real phone on your Wi-Fi |
+| Live Monitoring with Chromium's fake camera (real backend and scripted test server) | Twilio WhatsApp/SMS delivery (tested against a fake Twilio only) |
+| AI with MOCK OpenAI-compatible servers (Ollama- and OpenAI-shaped) | A real language model and neural embeddings |
 
 ## Known limits
 
-* **No liveness detection.** A printed photo or a phone screen showing a member's face could be recognized.
-  Do not connect this to a real lock until anti-spoofing is added.
+* **Liveness is off by default and untested on a real camera.** Until it is measured and switched on, a printed photo
+  or a phone screen showing a member's face could be recognized. Even when on, it does not stop a video replay.
+  Do not connect this to a real lock.
 * The door is **virtual**. Nothing physical is controlled.
 * The InsightFace `buffalo_l` models are licensed for **non-commercial research use only**.
 * The thresholds (0.50 / 0.35) are starting values. Tune them with `SHS_MATCH_THRESHOLD` and `SHS_UNCERTAIN_THRESHOLD`.
 * The header status checks `GET /api/health` every 5 s: "System Online" only when the backend answers,
   otherwise "Backend Offline". It does not say whether face recognition itself is running; Settings → Camera shows that.
 * Programs running on the laptop itself can read the API and use the camera socket without the token (loopback).
-* The sidebar user card ("Amrutha S, Admin") is fixed text from the approved design; there are no user accounts.
+* The sidebar user card ("Amrutha S, Admin") is fixed text from the approved design; there are no user accounts
+  (one shared admin token; the audit log records the device, not a person).
 * Remaining issues and what still needs the laptop: [`docs/remaining-issues.md`](docs/remaining-issues.md).

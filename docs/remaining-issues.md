@@ -18,7 +18,6 @@ Status as of the final audit, before testing on the Windows laptop.
 
 | Issue | Impact | Note |
 |---|---|---|
-| No liveness / anti-spoofing | A photo or phone screen of a member could be recognized | Do not connect a real lock |
 | Programs on the laptop itself can read the API and stream to `/ws/camera` without the token (loopback rule) | A malicious local program could feed a member's photo | Requiring the token on Live Monitoring would change the approved page |
 | Face alignment uses OpenCV `estimateAffinePartial2D(LMEDS)`, InsightFace uses a least-squares similarity transform | Possibly slightly lower similarity | Check with step 15; change only if the numbers are poor |
 | One CPU model session shared by all camera tabs | Lower fps with several tabs or faces | One Live Monitoring tab is the intended use |
@@ -28,7 +27,9 @@ Status as of the final audit, before testing on the Windows laptop.
 | InsightFace models: non-commercial research licence | Not for commercial use | |
 | Knowledge-base retrieval is lexical by default (hashed TF-IDF) | Paraphrases with no shared words can be missed (local index: hit@1 73 %, hit@3 100 % on 15 labelled questions) | Set `SHS_EMBED_MODEL` for hybrid semantic search |
 | One admin token, no user accounts or roles | Everyone with the token is "admin"; the audit log records the device, not a person | Needs a decision (see report) |
-| No liveness check, no ML anomaly model, no HTTPS/MJPEG yet | See the audit plan | Next stages |
+| Liveness: implemented, off by default, simulation-tested only | A photo or screen can still pass until it is switched on; a video replay can pass even then | `scripts/liveness_probe.py` on the laptop |
+| ML: Isolation Forest rejected; z-score finding evaluated on scripted scenarios only | Real-home precision unknown | `scripts/evaluate_anomaly.py --db data/shs.db` after a few weeks |
+| WhatsApp snapshot needs a public https address | Without it, alerts are text only (by design) | `SHS_PUBLIC_BASE_URL` |
 
 ## Fixed in the final audit
 

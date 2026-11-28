@@ -1,4 +1,4 @@
-# Implementation audit (27 Nov 2026; statuses updated after stages 1–3)
+# Implementation audit (statuses updated after stages 1–10, 28 Nov 2026)
 
 Checked against the source, the API routes in `backend/app/main.py`, the SQLite schema in `backend/app/db.py`
 and the test suites. "Tested" means an automated test exercises it in the sandbox. The sandbox has **no PyPI,
@@ -17,7 +17,7 @@ Status: COMPLETE (implemented and tested) · PARTIAL · MISSING · UNVERIFIED (c
 | Live: browser webcam → `/ws/camera`, boxes, FPS, start/stop/refresh/full screen/capture | COMPLETE (fake camera) / UNVERIFIED (real webcam) | `pages/LiveMonitoring.tsx`, `live/*`, `backend/app/camera.py`; `live` suites |
 | Access Management: add/edit/delete, upload/capture photo, enrol, re-enrol, never enrol unknowns | COMPLETE (test double) / UNVERIFIED (real models) | `pages/AccessManagement.tsx`, `access/*`; `tests/test_access_management.py` |
 | Security Events: categories, range, member filter, detail, snapshots, reasons, findings, CSV | COMPLETE | `pages/SecurityEvents.tsx`, `security/feed.py`; `tests/test_security_events.py` |
-| Security Events: free-text search, custom date range | MISSING | Only fixed ranges (24 h / 7 d / 30 d / all) |
+| Security Events: free-text search, custom date range | COMPLETE | `security/feed.py`; `test_security_search.py`; browser `search` 15/15 |
 | Security Events: AI investigation results | COMPLETE (mock model) | `events/intel.tsx`; browser suite `intel` 23/23 |
 | Analytics: trends, distribution, members, time of day, comparisons, CSV | COMPLETE | `security/analytics.py`, `pages/Analytics.tsx`; `tests/test_analytics.py` |
 | Settings: face/override/relock/camera/WhatsApp/SMS/alerts/admin token, persisted | COMPLETE | `prefs.py`, `access/settings.py`; `tests/test_settings_page.py` |
@@ -45,8 +45,8 @@ Status: COMPLETE (implemented and tested) · PARTIAL · MISSING · UNVERIFIED (c
 | SCRFD detection, 5-point alignment, ArcFace 512-d embedding, cosine gallery | UNVERIFIED | `vision/runtime.py`, `vision/matcher.py`; `tests/test_vision_runtime.py` skips without models |
 | Tracking + uncertain/unknown handling | COMPLETE (test double) | `vision/tracker.py`, `access/engine.py` |
 | Threshold calibration | UNVERIFIED | Needs real camera (Windows guide step 15) |
-| Liveness / anti-spoofing | MISSING | |
-| ML anomaly detection | MISSING | Rule-based `_unusual_time` only |
+| Liveness / anti-spoofing | PARTIAL / UNVERIFIED | `access/liveness.py` (off by default); simulated tests only |
+| ML anomaly detection | COMPLETE (evaluated) | Isolation Forest rejected; z-score finding added; `docs/ml-evaluation.md` |
 
 ## Suspicious activity, AI, notifications, automation, networking
 
@@ -59,13 +59,13 @@ Status: COMPLETE (implemented and tested) · PARTIAL · MISSING · UNVERIFIED (c
 | Restricted security agent | COMPLETE | `intel/agent.py`, `intel/tools.py`; refusal, read-only DB and import tests |
 | Generated daily/weekly reports | COMPLETE (mock) | `intel/agent.py` `report_text`, scheduled in `IntelService.tick` |
 | WhatsApp → SMS fallback, honest accepted/sent/delivered/failed, cooldown, test message | COMPLETE (fake Twilio) / UNVERIFIED (real) | `notify.py`; `tests/test_notify.py` |
-| Snapshot attached to WhatsApp | MISSING | Twilio needs a public HTTPS media URL; the laptop has none |
-| Automatic retry of a failed send | PARTIAL | Falls back to SMS once; no timed retry |
+| Snapshot attached to WhatsApp | PARTIAL (opt-in) | signed 15-min link when `SHS_PUBLIC_BASE_URL` is set; `test_notify_reliability.py` |
+| Automatic retry of a failed send | COMPLETE | 30 s / 2 min / 5 min, only when it cannot duplicate |
 | Auto-relock, HOLD expiry, snapshot cleanup | COMPLETE | `main.py` `_housekeeping` |
 | Background health check | PARTIAL | `/api/system/health` on demand; no periodic alerting |
 | REST + WebSockets (`/ws/events`, `/ws/camera`) with origin check and token for remote clients | COMPLETE | `main.py` |
-| HTTPS, MJPEG viewer stream, LAN phone access | MISSING / UNVERIFIED | HTTP only; LAN works only after setting `SHS_ALLOWED_HOSTS/ORIGINS` (untested) |
-| Interface for the separate 3D door scene | MISSING | |
+| HTTPS, MJPEG viewer stream, LAN phone access | COMPLETE (sandbox) / UNVERIFIED (real phone) | `scripts/make_cert.py`, `scripts/serve.py`, `streaming.py`; `test_network.py`, live HTTPS 12/12 |
+| Interface for the separate 3D door scene | COMPLETE (no scene connected yet) | `frontend/src/scene3d/`; `tests/scene3d.test.ts` |
 
 ## Plan (stages, each tested and committed)
 
