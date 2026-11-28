@@ -20,6 +20,7 @@ def client(settings, clock):
     app = create_app(settings, analyzer_factory=lambda s: (FakeAnalyzer(), None), clock=clock, background=False)
     with TestClient(app) as c:
         c.clock = clock
+        c.notifier = app.state.notifier
         c.settings = settings
         yield c
 
@@ -193,6 +194,7 @@ def test_manual_unlock_is_recorded_then_relocks(client):
     rows = client.get("/api/access/decisions").json()["items"]
     assert rows[0]["id"] == d["id"]  # stored in the database
     assert r.json()["door"]["state"] == "UNLOCKED"
+    client.notifier.drain()  # the alert is sent by the notifier thread: wait for it instead of racing it
     assert client.get("/api/events?type=notification_not_configured").json()["items"]  # homeowner alert attempted
     client.clock.advance(9.5)
     assert client.get("/api/door").json()["state"] == "UNLOCKED"

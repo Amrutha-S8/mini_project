@@ -53,7 +53,9 @@ describe("3D door scene state", () => {
 });
 
 describe("3D scene boundary (static checks)", () => {
-  const read = (p: string) => require("node:fs").readFileSync(require("node:path").join(import.meta.dir, "..", p), "utf8") as string;
+  // source code without comments (the doc comments describe the rules in words such as "no admin token")
+  const read = (p: string) => (require("node:fs").readFileSync(require("node:path").join(import.meta.dir, "..", p), "utf8") as string)
+    .replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
   test("state logic has no API access at all", () => {
     const s = read("src/scene3d/state.ts");
     expect(s).not.toMatch(/from "\.\.\/api\/(client|admin)"/);
@@ -62,7 +64,7 @@ describe("3D scene boundary (static checks)", () => {
   test("the scene receives only the state object: no token, no client, no callbacks", () => {
     const s = read("src/scene3d/DoorScene.tsx");
     expect(s).not.toMatch(/admin|getAdminToken|lockDoor|manualOverride|resolveHold|unlock/i);
-    expect(s).toMatch(/render: \(state: DoorSceneState\) => VNode \| null/);
+    expect(s).toMatch(/render\?: \(state: DoorSceneState\) => VNode \| null/);
     expect(s).toMatch(/render\(state\)/);
   });
   test("every visual state is reachable and only OPEN/OPENING are open", () => {

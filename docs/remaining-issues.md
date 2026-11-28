@@ -18,7 +18,7 @@ Status as of the final audit, before testing on the Windows laptop.
 
 | Issue | Impact | Note |
 |---|---|---|
-| Programs on the laptop itself can read the API and stream to `/ws/camera` without the token (loopback rule) | A malicious local program could feed a member's photo | Requiring the token on Live Monitoring would change the approved page |
+| Programs on the laptop itself can read the API and stream to `/ws/camera` without the token (loopback rule) | A malicious local program could feed a member's photo | Set `SHS_LOOPBACK_TRUSTED=0`: every request then needs the token (the page asks once per tab; no design change) |
 | Face alignment uses OpenCV `estimateAffinePartial2D(LMEDS)`, InsightFace uses a least-squares similarity transform | Possibly slightly lower similarity | Check with step 15; change only if the numbers are poor |
 | One CPU model session shared by all camera tabs | Lower fps with several tabs or faces | One Live Monitoring tab is the intended use |
 | Photos and snapshots rely on Windows user-folder permissions (`chmod 600` has no effect on Windows) | Other Windows users with access to D: could open `backend\\data` | Keep `D:\\smart-home-security\\backend\\data` private |
@@ -39,3 +39,13 @@ throttling, `?token=` redacted from logs, `/docs` disabled, photo validation on 
 honest Twilio statuses with SMS fallback after a WhatsApp failure, phone numbers redacted, queue overflow recorded,
 Dashboard connected to real data, Access Management no longer fails on data it does not show, pinned vision
 packages, safer model download, database indexes, stale files and docs removed or updated.
+
+## Updated in the final remaining-work round
+
+| Item | Status |
+|---|---|
+| Notification retries lost on restart | Fixed: `notification_jobs` table (schema v4); queued sends, retries and delivery checks survive restarts |
+| Twilio delivery-status callbacks | Implemented (signed, verified against Twilio's documented example); need `SHS_PUBLIC_BASE_URL`; REAL TEST PENDING |
+| Real WhatsApp/SMS delivery | REAL TEST PENDING (Windows guide L, M) |
+| Spline scene | PENDING (not supplied) — `docs/3d-integration.md` |
+| Admin accounts / roles | NOT IMPLEMENTED (single shared token; review in `docs/architecture.md`) |

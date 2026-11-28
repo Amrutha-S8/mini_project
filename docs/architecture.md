@@ -181,3 +181,25 @@ a backend-offline state without the backend; no page shows invented numbers.
 - The door is virtual. The models are licensed for non-commercial research only.
 - Thresholds are starting values until calibrated on the real camera.
 - Any program running on the laptop itself can use the API reads and the camera socket without a token (loopback).
+
+## Administrator security (single homeowner)
+
+There are **no user accounts or roles**: one shared admin token (`SHS_ADMIN_TOKEN`) authorises every change.
+Reviewed for a single-homeowner home system:
+
+| Check | Result |
+|---|---|
+| Generation | Guide uses `secrets.token_urlsafe(32)` (43 characters, 256 bits); `check_config.py` warns below 24 characters or for common words |
+| Storage | Only in `backend/.env` (git-ignored, not in the ZIP). Never returned by an API (test crawls every GET route), never logged |
+| Browser | Kept in `sessionStorage` (cleared when the tab closes); sent as `Authorization: Bearer`; WebSockets carry it as `?token=` because browsers cannot set headers there; `token=`, `ticket=`, `sig=` are removed from the server log |
+| Validation | Constant-time compare; missing token → 401, no token configured → 503 for every change |
+| Rate limit | 10 wrong tokens per device in 5 minutes → that device is refused for 5 minutes, one warning event |
+| Every change | All POST/PUT/PATCH/DELETE routes need the token (test enumerates them); the Twilio callback uses Twilio's signature instead |
+| CSRF / other sites | No cookies, so other web pages cannot use the token; CORS and Host allow-lists; WebSocket Origin check |
+| Reads | From this laptop without the token by default; from anything else, including requests arriving through a tunnel or proxy, only with it. `SHS_LOOPBACK_TRUSTED=0` requires it everywhere |
+
+Limitations: anyone with the token is "the admin"; the audit log records the device, not a person; there is no
+token expiry (change it in `.env` and restart to revoke); a malicious program running on the laptop can read data
+in the default mode. Recommended configuration: a generated token, `SHS_LOOPBACK_TRUSTED=0` if other people use the
+laptop, HTTPS for any phone access, and do not share the token. Accounts and roles would only be needed for several
+people with different rights; not implemented.

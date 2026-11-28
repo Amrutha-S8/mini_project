@@ -21,7 +21,6 @@ export function App() {
     <div class="app-shell">
       <div class="app-frame">
         <Sidebar active={route} />
-        <AdminTokenDialog />
 
         <main class="main-panel panel" aria-label={title}>
           {/* Kept mounted (and paused) on placeholder routes so returning to the dashboard is instant. */}
@@ -63,6 +62,8 @@ export function App() {
           )}
         </main>
       </div>
+      {/* last in the page, so it stays above any open dialog that asked for the token */}
+      <AdminTokenDialog />
     </div>
   );
 }

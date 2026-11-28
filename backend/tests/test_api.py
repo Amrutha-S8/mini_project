@@ -19,6 +19,7 @@ def client(settings, clock):
     app = create_app(settings, analyzer_factory=lambda s: (FakeAnalyzer(), None), clock=clock, background=False)
     with TestClient(app) as c:
         c.clock = clock
+        c.notifier = app.state.notifier
         yield c
 
 
@@ -143,6 +144,7 @@ def test_unknown_person_denied_alerted_and_not_enrolled(client):
     assert len(ev) == 1 and ev[0]["has_snapshot"]
     snap = client.get(f"/api/events/{ev[0]['id']}/snapshot")
     assert snap.status_code == 200 and snap.headers["content-type"] == "image/jpeg"
+    client.notifier.drain()  # the alert is sent by the notifier thread: wait for it instead of racing it
     assert client.get("/api/events?type=notification_not_configured").json()["items"]  # homeowner alert attempted
     assert client.get("/api/door").json()["state"] == "LOCKED"
     members = client.get("/api/members", headers=ADMIN).json()["items"]
