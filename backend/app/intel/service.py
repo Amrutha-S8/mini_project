@@ -69,6 +69,9 @@ class IntelService:
     def stop(self) -> None:
         self._stop.set()
         self._q.put(None)
+        if self._thread is not None:
+            self._thread.join(timeout=5)  # let a running job finish before its read-only connection goes away
+        self.ro.close()  # Windows keeps a file lock while a connection is open
 
     def _run(self) -> None:
         while not self._stop.is_set():

@@ -240,7 +240,12 @@ class Notifier:
         for n, (channel, from_, to) in enumerate(attempts):
             form = {"From": from_, "To": to, "Body": text}
             media = self.media_url(event_id) if channel == "whatsapp" else None
-            if media:
+            if channel == "whatsapp" and self.s.twilio_whatsapp_content_sid:
+                # approved template: allowed outside the 24 h window (free text there fails with Twilio error 63016).
+                # The template's {{1}} receives the alert text; template media is set in the template itself.
+                form = {"From": from_, "To": to, "ContentSid": self.s.twilio_whatsapp_content_sid,
+                        "ContentVariables": json.dumps({"1": text[:900]})}
+            elif media:
                 form["MediaUrl"] = media
             try:
                 status, body = self.transport(f"{self._base()}/Messages.json", form, self._auth())

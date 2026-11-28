@@ -255,7 +255,7 @@ def test_injection_flags_detect_instruction_text():
 def test_names_are_pseudonymised_for_remote_provider_only(settings, clock):
     for base, expect_name in (("https://api.example.com/v1", False), ("http://127.0.0.1:11434/v1", True)):
         fake = FakeLLM()
-        app = build(settings, clock, fake, base=base)
+        app = build(settings, clock, fake, base=base, db_path=settings.data_dir / f"names-{expect_name}.db")  # own DB per case
         with TestClient(app) as c:
             mid = c.post("/api/members", json={"name": "Lakshmi Iyer", "relation": "family"}, headers=ADMIN).json()["id"]
             fake.replies.append({"risk": "medium", "summary": "Member-1 was put on hold three times.", "explanation": "e",
@@ -270,10 +270,6 @@ def test_names_are_pseudonymised_for_remote_provider_only(settings, clock):
             assert ("Lakshmi Iyer" in p) is expect_name
             if not expect_name:
                 assert "Member-1" in p and items[0]["recommendation"] == "Re-enrol Lakshmi Iyer."
-        app.state.db.close()
-        Path(settings.db_path).unlink()
-        for suffix in ("-wal", "-shm"):
-            Path(str(settings.db_path) + suffix).unlink(missing_ok=True)
 
 
 def test_model_failure_falls_back_and_rules_keep_working(settings, clock):

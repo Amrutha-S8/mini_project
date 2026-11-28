@@ -883,12 +883,13 @@ def create_app(
                 _bad_token(host)
             raise HTTPException(401, "valid stream ticket required (POST /api/camera/stream-ticket with the admin token)")
         if camera.latest_frame(camera_id) is None:
-            raise HTTPException(409, "camera is not streaming: start it in Live Monitoring on the laptop")
-        if not viewers.acquire():
+            raise HTTPException(409, "camera is not streaming: start it in Live Monitoring on the laptop (this ticket is now used)")
+        lease = viewers.acquire()
+        if lease is None:
             raise HTTPException(429, "too many viewers")
         audit(db, f"viewer@{host}", "camera_stream", target=camera_id, clock=clock)
         fps = float(camera_prefs.get().frame_rate)
-        return StreamingResponse(mjpeg(lambda: camera.latest_frame(camera_id), fps, viewers, limit=frames),
+        return StreamingResponse(mjpeg(lambda: camera.latest_frame(camera_id), fps, viewers, limit=frames, lease=lease),
                                  media_type=f"multipart/x-mixed-replace; boundary={BOUNDARY}",
                                  headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 

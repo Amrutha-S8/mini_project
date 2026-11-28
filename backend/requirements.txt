@@ -9,6 +9,7 @@ pydantic==1.10.21          # code also supports pydantic 2.x, but 1.10.21 is the
 uvicorn==0.34.2
 websockets==15.0.1         # WebSocket support for uvicorn (/ws/camera, /ws/events)
 python-multipart==0.0.20
+httpx==0.28.1              # language-model client (app/intel/llm.py) and the test client
 
 # Face detection / recognition (InsightFace buffalo_l models run with ONNX Runtime).
 # Not installable in the development sandbox, so this part is tested on the target machine:
@@ -21,4 +22,3 @@ onnxruntime==1.20.1
 
 # Tests
 pytest>=8
-httpx==0.28.1

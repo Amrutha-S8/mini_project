@@ -81,6 +81,13 @@ def parallax(a: tuple[Pt, ...], b: tuple[Pt, ...]) -> float | None:
     return math.dist(pred, b[2]) / eye
 
 
+def liveness_pending(history, now: float, policy) -> bool:
+    """True while the track is younger than the liveness window: an ALLOW waits instead of becoming HOLD at once
+    (the engine otherwise decides after 3 frames, before 6 frames of movement can exist)."""
+    seen = [o.ts for o in history if o.quality_ok]
+    return bool(seen) and now - min(seen) < policy.liveness_window_s
+
+
 def check_liveness(history, now: float, policy) -> tuple[bool, str]:
     frames = [o.landmarks for o in history if o.quality_ok and o.landmarks and now - o.ts <= policy.liveness_window_s
               and math.dist(o.landmarks[0], o.landmarks[1]) >= MIN_EYE_PX]  # small faces: landmark noise would dominate

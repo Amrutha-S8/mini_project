@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum
 from typing import Callable, Iterable
@@ -23,7 +23,7 @@ from ..config import AccessPolicy
 from ..db import Database
 from .decision import Decision, Kind, Outcome, _issue
 from .door import VirtualDoor
-from .liveness import check_liveness
+from .liveness import check_liveness, liveness_pending
 from .settings import AccessSettings
 
 
@@ -217,8 +217,15 @@ class AccessEngine:
         now = self.clock()
         assessment = assess(history, now, self.policy)
         member = self.db.get_member(assessment.member_id) if assessment.member_id is not None else None
-        live = check_liveness(list(history), now, self.policy) if self.policy.liveness == "hold" else None
-        proposal = evaluate(assessment, member, self.local_time(now), self.settings().face_access_enabled, live)
+        history = list(history)
+        when, face_on = self.local_time(now), self.settings().face_access_enabled
+        live = check_liveness(history, now, self.policy) if self.policy.liveness == "hold" else None
+        if live is not None and not live[0] and liveness_pending(history, now, self.policy):
+            ungated = evaluate(assessment, member, when, face_on)
+            if ungated is not None and ungated.outcome is Outcome.ALLOW:
+                # would be ALLOW but liveness is not proven YET: keep collecting frames (HOLD once the window has passed)
+                return replace(assessment, reason=f"{assessment.reason}; liveness check: turn your head slightly"), None
+        proposal = evaluate(assessment, member, when, face_on, live)
         if proposal is None:
             return assessment, None
         key = (camera_id, track_id)

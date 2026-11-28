@@ -38,6 +38,7 @@ def test_stream_needs_a_ticket_even_on_this_computer(app):
         t = ticket(c)
         assert c.get(f"/api/camera/back-door/stream.mjpg?ticket={t}").status_code == 401  # ticket is for one camera
         assert c.get(f"/api/camera/front-door/stream.mjpg?ticket={t}").status_code == 409  # valid, but nobody is streaming
+        assert c.get(f"/api/camera/front-door/stream.mjpg?ticket={t}").status_code == 401  # single use: refused the second time
 
 
 def test_ticket_expires(app, clock):
@@ -60,6 +61,8 @@ def test_stream_serves_live_frames_and_is_audited(app, clock):
             assert r.status_code == 200 and r.headers["content-type"].startswith("multipart/x-mixed-replace; boundary=shsframe")
             assert r.headers["cache-control"] == "no-store"
             assert b"--shsframe\r\nContent-Type: image/jpeg" in r.content and jpeg in r.content
+            assert c.get(f"/api/camera/front-door/stream.mjpg?ticket={t}&frames=1").status_code == 401  # replayed ticket
+            assert app.state.camera is not None
         # camera stopped: no stale frame is served
         assert c.get(f"/api/camera/front-door/stream.mjpg?ticket={ticket(c)}").status_code == 409
         audit = c.get("/api/system/logs", headers=ADMIN).json()["audit"]
@@ -149,3 +152,27 @@ def test_other_device_camera_stream_flow(lan_app):
         t = c.post("/api/camera/stream-ticket", headers=ADMIN).json()
         assert c.get("/api/camera/front-door/stream.mjpg").status_code == 401
         assert c.get(t["url"]).status_code == 409  # ticket accepted; laptop camera not running
+
+
+def test_viewer_slots_cannot_leak():
+    from app.streaming import STREAM_MAX_S, Viewers
+
+    t = [0.0]
+    v = Viewers(limit=3, clock=lambda: t[0])
+    leases = [v.acquire() for _ in range(3)]
+    assert all(leases) and v.acquire() is None
+    v.release(leases[0])
+    assert v.acquire() is not None and v.acquire() is None  # released slot is reusable, limit holds
+    t[0] += STREAM_MAX_S + 31  # clients vanished before their streams ever started: leases expire
+    assert v.n == 0 and v.acquire() is not None
+
+
+def test_ticket_single_use_and_signature():
+    from app.streaming import StreamTickets
+
+    st = StreamTickets(clock=lambda: 1000.0)
+    t, _ = st.issue("front-door")
+    assert st.check(t, "front-door") and not st.check(t, "front-door")
+    other = StreamTickets(clock=lambda: 1000.0)
+    t2, _ = other.issue("front-door")
+    assert not st.check(t2, "front-door")  # signed by another backend process

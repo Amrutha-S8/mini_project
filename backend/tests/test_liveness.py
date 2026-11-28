@@ -125,7 +125,7 @@ def test_engine_applies_liveness_only_when_enabled(settings, clock):
         with TestClient(app) as c:
             mid = c.post("/api/members", json={"name": "Asha", "relation": "family"}, headers={"Authorization": "Bearer test-admin-token"}).json()["id"]
             history, decision = [], None
-            for _ in range(6):
+            for _ in range(12):  # 3.6 s: longer than the liveness window, so the engine must have decided
                 clock.advance(0.3)
                 history.append(Observation(clock(), mid, 0.8, -1.0, True, landmarks=obs(0, 10.0, flat=True).landmarks))  # a photo
                 _, d = app.state.engine.decide("front-door", 1, list(history))
@@ -141,3 +141,42 @@ def test_liveness_setting_is_validated(monkeypatch):
     monkeypatch.setenv("SHS_LIVENESS", "maybe")
     with pytest.raises(ValueError):
         load_settings()
+
+
+def test_engine_waits_for_the_liveness_window_then_decides(settings, clock):
+    """Regression: the engine decides after 3 frames; with liveness on it must wait for the 6-frame window."""
+    from app.main import create_app
+    from conftest import FakeAnalyzer
+    from fastapi.testclient import TestClient
+
+    s = replace(settings, policy=replace(settings.policy, liveness="hold"))
+    app = create_app(s, analyzer_factory=lambda s: (FakeAnalyzer(), None), clock=clock, background=False)
+    with TestClient(app) as c:
+        mid = c.post("/api/members", json={"name": "Asha", "relation": "family"}, headers={"Authorization": "Bearer test-admin-token"}).json()["id"]
+
+        def run(track, lm_for):
+            history = []
+            for i in range(14):
+                clock.advance(0.3)
+                history.append(Observation(clock(), mid, 0.8, -1.0, True, landmarks=lm_for(i)))
+                _, d = app.state.engine.decide("front-door", track, list(history))
+                if d:
+                    return i + 1, d
+            return None, None
+
+        n, d = run(1, lambda i: obs(0, 12 * math.sin(i / 1.3)).landmarks)  # turning head
+        assert d.outcome is Outcome.ALLOW and n >= 6, (n, d.reason)
+        clock.advance(60)
+        n, d = run(2, lambda i: obs(0, 10.0, flat=True).landmarks)  # photo
+        assert d.outcome is Outcome.HOLD and "liveness not confirmed" in d.reason and n * 0.3 >= s.policy.liveness_window_s
+        assert c.get("/api/door").json()["state"] == "LOCKED"
+        clock.advance(60)
+        # unknown faces are never delayed by liveness: DENY as before
+        history, d = [], None
+        for i in range(4):
+            clock.advance(0.3)
+            history.append(Observation(clock(), None, 0.1, -1.0, True, landmarks=obs(0, 12 * math.sin(i)).landmarks))
+            _, d = app.state.engine.decide("front-door", 3, list(history))
+            if d:
+                break
+        assert d.outcome is Outcome.DENY

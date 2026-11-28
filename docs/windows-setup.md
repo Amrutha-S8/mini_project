@@ -184,8 +184,8 @@ In Notepad, paste the printed value after `SHS_ADMIN_TOKEN=` (no spaces, no quot
 python -m pytest -q tests
 ```
 
-**Expected:** the last line is about `135 passed, 1 skipped` with no `failed`. Compared with the sandbox
-(133 passed, 1 skipped), two more tests run here: `tests\test_vision_runtime.py` loads the real models and
+**Expected:** the last line is `207 passed, 1 skipped` with no `failed`. Compared with the development
+sandbox (205 passed, 1 skipped, where the whole vision file is skipped), two more tests run here: `tests\test_vision_runtime.py` loads the real models and
 checks a blank frame and a broken image. The one skipped test needs your own photos (step 15).
 
 Also run the vision tests on their own, so you can see they really ran:
@@ -215,11 +215,16 @@ INFO:     [shs] admin token: set
 INFO:     [shs] allowed hosts: 127.0.0.1, localhost, ::1
 INFO:     [shs] notifications: not configured
 INFO:     [shs] loading face recognition models...
+INFO:     [shs.intel] knowledge base: 6 documents, 42 chunks (hashed-tfidf-2048)
+INFO:     [shs.intel] AI investigations: rule-based summaries only (not configured (...))
 INFO:     Application startup complete.
 INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
 INFO:     [shs.vision] face models loaded from D:\smart-home-security\backend\models\buffalo_l
 INFO:     [shs] face recognition ready (models: D:\smart-home-security\backend\models\buffalo_l), 0 enrolled face(s)
 ```
+
+(`python scripts\serve.py` starts the same backend with the host, port and HTTPS settings from `.env`; use it
+once you set up HTTPS, see "Later: phone or tablet".)
 
 The **database is created automatically** on this first start (`backend\data\shs.db`); there is no separate
 initialisation step. The last two lines appear a few seconds later, when the models have loaded. If you see
@@ -299,6 +304,19 @@ When you have a Twilio account, fill `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, 
 **Settings → WhatsApp / SMS → Send test**. The app reports what Twilio confirms: *Queued at Twilio* first, then
 *Delivered* (confirmed), *Sent, delivery not confirmed*, or *Failed* with Twilio's error code. If WhatsApp fails,
 SMS is tried. A Twilio WhatsApp sandbox only delivers to numbers that joined it.
+
+WhatsApp rule that matters for alerts: Twilio delivers free text only within 24 hours after the homeowner's phone last
+messaged your WhatsApp sender. Outside that window it reports **undelivered (error 63016)** and the app falls back to
+SMS. For reliable WhatsApp alerts, create a template in Twilio's Content Template Builder with `{{1}}` in its body,
+get it approved, and set `TWILIO_WHATSAPP_CONTENT_SID=HX...` in `.env`. With the sandbox, send the join code again
+from the phone before testing.
+
+Test checklist (send me the results; nothing here can be checked without your account and phone):
+1. Settings → **Send test**: the phone receives the WhatsApp message; Settings shows *Delivered*.
+2. Remove `TWILIO_WHATSAPP_FROM` (or use a number that has not joined the sandbox), restart, Send test: SMS arrives,
+   Security Events shows the WhatsApp failure and the SMS delivery.
+3. Look at the camera with nobody enrolled: one "unknown person" alert arrives, not two (repeat limit).
+4. Turn Wi-Fi off, Send test, turn it on within 30 s: one message arrives after the automatic retry.
 
 ## Later: liveness check (photo / screen spoofing)
 

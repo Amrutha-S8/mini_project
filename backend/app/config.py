@@ -83,6 +83,8 @@ class Settings:
     twilio_whatsapp_from: str | None = None
     twilio_sms_from: str | None = None
     homeowner_phone: str | None = None
+    # approved WhatsApp template (Content SID, "HX..."); needed outside the 24-hour customer-service window
+    twilio_whatsapp_content_sid: str | None = None
 
     max_photo_bytes: int = 5_000_000  # member profile / enrolment photos
 
@@ -157,6 +159,7 @@ def load_settings() -> Settings:
         twilio_whatsapp_from=os.environ.get("TWILIO_WHATSAPP_FROM") or None,
         twilio_sms_from=os.environ.get("TWILIO_SMS_FROM") or None,
         homeowner_phone=os.environ.get("HOMEOWNER_PHONE") or None,
+        twilio_whatsapp_content_sid=(os.environ.get("TWILIO_WHATSAPP_CONTENT_SID") or "").strip() or None,
         llm_base_url=(os.environ.get("SHS_LLM_BASE_URL") or "").strip().rstrip("/") or None,
         llm_model=(os.environ.get("SHS_LLM_MODEL") or "").strip() or None,
         llm_api_key=os.environ.get("SHS_LLM_API_KEY") or None,

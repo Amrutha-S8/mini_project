@@ -197,3 +197,24 @@ def test_signed_snapshot_link(settings, clock):
         app2.state.notifier.drain()
         wait_calls(t2, 2)
     assert "MediaUrl" in t2.calls[0][1] and "MediaUrl" not in t2.calls[1][1]
+
+
+def test_whatsapp_template_is_used_when_configured(settings, clock):
+    t = Transport(201, polls=("delivered",))
+    db, ev, n = make(settings, clock, t, twilio_whatsapp_content_sid="HX" + "1" * 32, **CREDS)
+    assert n.send_now(eid(ev), "Unknown person at front-door")["status"] == "delivered"
+    form = t.calls[0][1]
+    assert form["ContentSid"] == "HX" + "1" * 32 and json.loads(form["ContentVariables"]) == {"1": "Unknown person at front-door"}
+    assert "Body" not in form and "MediaUrl" not in form
+
+
+def test_whatsapp_outside_window_falls_back_to_sms(settings, clock):
+    # Twilio accepts free-form WhatsApp, then reports undelivered with 63016 (outside the 24 h window): SMS is sent
+    t = Transport(201, 201, polls=("undelivered", "delivered"))
+    db, ev, n = make(settings, clock, t, **CREDS)
+    r = n.send_now(eid(ev), "alert")
+    assert r == {"status": "delivered", "channel": "sms"} and "63016" in statuses_detail(db, "whatsapp")
+
+
+def statuses_detail(db, channel):
+    return " ".join(r["detail"] for r in db.query("SELECT detail FROM notifications WHERE channel = ?", (channel,)))
