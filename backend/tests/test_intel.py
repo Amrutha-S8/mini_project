@@ -409,3 +409,64 @@ def test_system_health_reports_components_without_secrets(settings, clock):
         assert h["database"] is True and h["face_recognition"] is True and h["network"]["scheme"] == "http"
         assert h["network"]["lan_ready"] is ("testserver" in h["network"]["allowed_hosts"]) and h["network"]["client_is_local"] is True
         assert "test-admin-token" not in json.dumps(h)
+
+
+# ------------------------------------------------------------------ Stage 9: provider readiness (MOCK transports)
+OLLAMA_CHAT = {"id": "chatcmpl-123", "object": "chat.completion", "created": 1, "model": "llama3.1:8b", "system_fingerprint": "fp_ollama",
+               "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+               "usage": {"prompt_tokens": 20, "completion_tokens": 1, "total_tokens": 21}}
+OLLAMA_EMBED = {"object": "list", "data": [{"object": "embedding", "embedding": [0.1] * 768, "index": 0}], "model": "nomic-embed-text"}
+
+
+def test_ollama_shaped_responses_and_errors():
+    calls = []
+
+    def ollama(url, body, headers, timeout):
+        calls.append((url, body, headers))
+        if url.endswith("/embeddings"):
+            return 200, OLLAMA_EMBED
+        if body["model"] == "missing":
+            return 404, {"error": {"message": 'model "missing" not found, try pulling it first', "type": "api_error"}}
+        return 200, OLLAMA_CHAT
+
+    c = ChatLLM("http://127.0.0.1:11434/v1", "llama3.1:8b", None, embed_model="nomic-embed-text", transport=ollama)
+    r = c.test()
+    assert c.kind == "Ollama (this computer)" and r["chat"] == {"ok": True, "ms": r["chat"]["ms"], "reply": "OK"}
+    assert r["embeddings"]["ok"] and r["embeddings"]["dim"] == 768
+    assert calls[0][0] == "http://127.0.0.1:11434/v1/chat/completions" and "Authorization" not in calls[0][2]  # no key for Ollama
+    bad = ChatLLM("http://127.0.0.1:11434/v1", "missing", transport=ollama).test()
+    assert bad["chat"]["ok"] is False and "not found, try pulling it first" in bad["chat"]["error"]
+
+
+def test_cloud_shaped_responses_and_errors():
+    def openai(url, body, headers, timeout):
+        if headers.get("Authorization") != "Bearer sk-good":
+            return 401, {"error": {"message": "Incorrect API key provided: sk-bad***", "type": "invalid_request_error"}}
+        if url.endswith("/embeddings"):
+            return 200, {"object": "list", "data": [{"object": "embedding", "index": 0, "embedding": [0.0] * 1536}], "model": "text-embedding-3-small"}
+        return 200, {"id": "x", "object": "chat.completion", "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}]}
+
+    good = ChatLLM("https://api.openai.com/v1", "gpt-4o-mini", "sk-good", embed_model="text-embedding-3-small", transport=openai)
+    assert good.kind == "OpenAI" and good.test()["embeddings"]["dim"] == 1536
+    r = ChatLLM("https://api.openai.com/v1", "gpt-4o-mini", "sk-bad", transport=openai).test()
+    assert r["chat"]["ok"] is False and "HTTP 401" in r["chat"]["error"] and "sk-bad" not in json.dumps({k: v for k, v in r.items() if k != "chat"})
+    assert ChatLLM("https://api.groq.com/openai/v1", "m", "k").kind == "Groq"
+
+
+def test_connection_test_endpoint_needs_admin_and_configuration(settings, clock):
+    app = build(settings, clock)  # no model configured
+    with TestClient(app) as c:
+        assert c.post("/api/intel/test").status_code == 401
+        r = c.post("/api/intel/test", headers=ADMIN)
+        assert r.status_code == 409 and "not configured" in r.json()["detail"]  # no provider call without configuration
+    fake = FakeLLM((200, {"choices": [{"message": {"content": "OK"}}]}))
+    app = build(settings, clock, fake, base="http://127.0.0.1:11434/v1")
+    with TestClient(app) as c:
+        n = len(fake.requests)
+        r = c.post("/api/intel/test", headers=ADMIN).json()
+        assert r["chat"]["ok"] and len(fake.requests) == n + 1
+        sent = fake.requests[-1]["body"]["messages"]
+        assert "Connection test" in sent[1]["content"] and len(json.dumps(sent)) < 200  # fixed text, no recorded data
+        st = c.get("/api/intel/status").json()["llm"]
+        assert st["kind"] == "Ollama (this computer)" and st["sends_names"] is True and st["last_ok"]
+        assert any(a["action"] == "llm_connection_test" for a in c.get("/api/system/logs", headers=ADMIN).json()["audit"])

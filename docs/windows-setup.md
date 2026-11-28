@@ -350,6 +350,14 @@ Without this, Security Events still shows every finding and a rule-based summary
 
 A cloud provider works the same way with its https URL, model name and `SHS_LLM_API_KEY`. Only event text is sent.
 
+6. Optional neural search for the knowledge base: `ollama pull nomic-embed-text`, set `SHS_EMBED_MODEL=nomic-embed-text`,
+   restart. Settings → Knowledge base should show `hashed-tfidf-2048 + nomic-embed-text`. Then open
+   `http://127.0.0.1:8000/api/intel/kb/eval` and send me the `hit_at_1`, `hit_at_3` and `mrr` numbers.
+7. Settings → AI model → **Test** sends one fixed sentence (no recorded data) and shows the answer time, or the
+   provider's error (for Ollama, "model not found, try pulling it first" means step 1 was skipped).
+
+Tested here only against MOCK servers shaped like Ollama and OpenAI responses. No real provider has been called.
+
 ## Starting over without losing anything
 
 To start with an empty database, stop the backend and **rename** `backend\data` (for example to `data-old`).

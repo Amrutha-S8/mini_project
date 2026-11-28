@@ -124,6 +124,26 @@ await snap("event-detail-mobile");
 const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
 check("No horizontal overflow on a phone", !overflow);
 
+// Settings: AI availability and the admin connection test
+await page.setViewportSize({ width: 1920, height: 1080 });
+await page.goto(base + "/#/settings", { waitUntil: "load" });
+await settle(2500);
+const aiRow = page.locator('[data-testid="st-ai-model"]');
+await aiRow.scrollIntoViewIfNeeded();
+const aiText = await aiRow.innerText();
+check("Settings shows model and provider kind", aiText.includes("mock-model") && aiText.includes("local server (this computer)"), aiText);
+await aiRow.getByRole("button", { name: "Test" }).click();
+if ((await page.locator("#am-token").count()) > 0) {
+  await page.locator("#am-token").fill(TOKEN);
+  await page.locator('[role="dialog"]').last().getByRole("button", { name: "Continue" }).click();
+}
+const tested = await waitFor(async () => (await page.locator('[data-testid="st-ai-test"]').count()) === 1, 10000);
+check("Connection test runs and reports", tested && (await page.locator('[data-testid="st-ai-test"]').innerText()).includes("answered in"),
+  tested ? await page.locator('[data-testid="st-ai-test"]').innerText() : "no result");
+const kbText = await page.locator('[data-testid="st-kb"]').innerText();
+check("Knowledge base row shows the index", /\d+ documents · \d+ chunks · hashed-tfidf-2048/.test(kbText), kbText);
+await snap("settings-ai");
+
 // secrets never reach the browser
 const status = JSON.stringify(await apiGet("/api/intel/status"));
 const html = await page.content();

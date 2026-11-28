@@ -186,6 +186,7 @@ export const api = {
   systemLogs: () => admin<SystemLogsDto>("GET", "/api/system/logs?limit=100"),
 
   // AI Security Intelligence (advisory: explains findings, never decides access)
+  intelTest: () => admin<{ provider: string; model: string; chat: { ok: boolean; ms: number; reply?: string; error?: string }; embeddings?: { ok: boolean; dim?: number; error?: string } }>("POST", "/api/intel/test"),
   intelStatus: (signal?: AbortSignal) => get<IntelStatusDto>("/api/intel/status", signal),
   investigations: (q: { eventId?: number; limit?: number } = {}, signal?: AbortSignal) =>
     get<{ items: AiInvestigation[] }>(`/api/intel/investigations?limit=${q.limit ?? 50}${q.eventId ? `&event_id=${q.eventId}` : ""}`, signal).then((r) => r.items),

@@ -74,6 +74,41 @@ class ChatLLM:
     def name(self) -> str:
         return f"{self.model} via {self.provider}"
 
+    @property
+    def kind(self) -> str:
+        """Which known provider this URL points at (for Settings; behaviour is the same for all)."""
+        u = urlparse(self.base_url)
+        host = u.hostname or ""
+        if self.local and u.port == 11434:
+            return "Ollama (this computer)"
+        if self.local:
+            return "local server (this computer)"
+        for key, label in (("openai.com", "OpenAI"), ("groq.com", "Groq"), ("openrouter.ai", "OpenRouter"), ("mistral.ai", "Mistral"),
+                           ("together", "Together AI"), ("azure", "Azure OpenAI")):
+            if key in host:
+                return label
+        return "OpenAI-compatible provider"
+
+    def test(self) -> dict:
+        """One tiny call with a fixed prompt (no recorded data) and, if configured, one embedding call."""
+        import time as _t
+
+        out: dict = {"provider": self.kind, "model": self.model}
+        t0 = _t.monotonic()
+        try:
+            text = self.complete("Reply with the single word OK.", "Connection test from Smart Home Security.", max_tokens=5)
+            out["chat"] = {"ok": True, "ms": round((_t.monotonic() - t0) * 1000), "reply": _clean(text)[:40]}
+        except LLMError as e:
+            out["chat"] = {"ok": False, "ms": round((_t.monotonic() - t0) * 1000), "error": str(e)}
+        if self.embed_model:
+            t0 = _t.monotonic()
+            try:
+                v = self.embed(["connection test"])[0]
+                out["embeddings"] = {"ok": True, "ms": round((_t.monotonic() - t0) * 1000), "model": self.embed_model, "dim": len(v)}
+            except LLMError as e:
+                out["embeddings"] = {"ok": False, "model": self.embed_model, "error": str(e)}
+        return out
+
     def _headers(self) -> dict:
         h = {"Content-Type": "application/json"}
         if self._key:
@@ -122,7 +157,8 @@ class ChatLLM:
         return [[float(x) for x in v] for v in vecs]
 
     def status(self) -> dict:
-        return {"configured": True, "model": self.model, "provider": self.provider, "local": self.local,
+        return {"configured": True, "model": self.model, "provider": self.provider, "kind": self.kind, "local": self.local,
+                "sends_names": None,
                 "embedding_model": self.embed_model, "last_ok": self.last_ok, "last_error": self.last_error}
 
 

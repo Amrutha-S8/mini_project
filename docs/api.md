@@ -109,6 +109,7 @@ HTTPS: `python scripts/serve.py` with `SHS_SSL_CERTFILE`/`SHS_SSL_KEYFILE` (see 
 | GET / POST | `/api/intel/reports` `{period: daily\|weekly}` | reader / admin | generated report text with sources |
 | GET | `/api/intel/kb` · `/api/intel/kb/search?q=` · `/api/intel/kb/eval` | reader | documents, retrieval, hit@1 / hit@3 / MRR |
 | POST | `/api/intel/kb/reindex` | admin | re-reads `backend/knowledge` |
+| POST | `/api/intel/test` | admin | one fixed test sentence (+ one embedding if configured); 409 when no provider is configured; audited |
 | GET | `/api/system/health` | reader | database, face recognition, notification channels, network facts |
 | GET | `/api/system/logs` | admin | `audit_log` (admin changes, agent tool calls incl. refused ones) and system warnings |
 

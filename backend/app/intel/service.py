@@ -304,7 +304,8 @@ class IntelService:
                              "SUM(status = 'failed') AS failed, MAX(created_at) AS last FROM ai_investigations")
         return {
             "advisory_only": True,
-            "llm": self.llm.status() if self.llm else {"configured": False, "reason": self.llm_reason},
+            "llm": ({**self.llm.status(), "sends_names": self.s.llm_share_names == "yes" or (self.s.llm_share_names == "auto" and self.llm.local)}
+                    if self.llm else {"configured": False, "reason": self.llm_reason}),
             "knowledge_base": {k: kb[k] for k in ("documents", "chunks", "indexed_at", "embedder", "embed_error", "by_kind")},
             "retrieval_eval": {k: self.last_eval[k] for k in ("cases", "hit_at_1", "hit_at_3", "mrr")} if self.last_eval else None,
             "auto_investigate": self.s.ai_auto_investigate,

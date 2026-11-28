@@ -464,6 +464,21 @@ function SystemCard({ ctx, theme, onThemeChange }: { ctx: Ctx; theme: Theme; onT
 /* ------------------------------------------------------------------ AI, knowledge base, network, health, logs (read-only) */
 
 function StatusRows({ ctx }: { ctx: Ctx }) {
+  const [testing, setTesting] = useState(false);
+  const [testMsg, setTestMsg] = useState<string | null>(null);
+  const runTest = async () => {
+    setTesting(true);
+    try {
+      const r = await api.intelTest();
+      const parts = [r.chat.ok ? `answered in ${r.chat.ms} ms` : `failed: ${r.chat.error}`];
+      if (r.embeddings) parts.push(r.embeddings.ok ? `embeddings OK (${r.embeddings.dim} dims)` : `embeddings failed: ${r.embeddings.error}`);
+      setTestMsg(`Test: ${parts.join(" · ")}`);
+      api.intelStatus().then(setAi, () => undefined);
+    } catch (e) {
+      setTestMsg(`Test not run: ${errText(e)}`);
+    }
+    setTesting(false);
+  };
   const [ai, setAi] = useState<IntelStatusDto | null>(null);
   const [health, setHealth] = useState<SystemHealthDto | null>(null);
   const [logs, setLogs] = useState<SystemLogsDto | null | "open">(null);
@@ -494,12 +509,19 @@ function StatusRows({ ctx }: { ctx: Ctx }) {
   return (
     <>
       <Row title="AI model" testid="st-ai-model"
-        sub={!ai ? "Loading…" : llm?.configured ? `${llm.model} via ${llm.provider}${llm.local ? " (this computer)" : ""}${llm.last_error ? ` · last error: ${llm.last_error}` : ""}`
+        sub={!ai ? "Loading…" : llm?.configured
+          ? <>{llm.model} · {llm.kind}{llm.sends_names ? "" : " · names replaced by labels"}
+            {llm.last_error ? <span class="am-warn-text"> · last call failed: {llm.last_error}. Rule-based summaries are used.</span>
+              : llm.last_ok ? " · last call OK" : " · not called yet"}
+            {testMsg && <span class="block" data-testid="st-ai-test">{testMsg}</span>}</>
           : "Off: rule-based summaries (set SHS_LLM_* in backend/.env)"}>
-        {ai && <State ok={llm?.configured ? !llm.last_error : null}>{llm?.configured ? (llm.last_error ? "Error" : "Ready") : "Off"}</State>}
+        {ai && llm?.configured && <button type="button" class="am-btn am-btn-sm shrink-0" disabled={testing || ctx.locked} onClick={runTest}
+          title="Sends one fixed test sentence (no recorded data) to the provider">{testing ? "Testing…" : "Test"}</button>}
+        {ai && !llm?.configured && <State ok={null}>Off</State>}
       </Row>
       <Row title="Knowledge base (RAG)" testid="st-kb"
-        sub={!kb ? "Loading…" : `${kb.documents} documents · ${kb.chunks} chunks · ${kb.embedder ?? "not indexed"}${ai?.retrieval_eval ? ` · retrieval hit@3 ${Math.round(ai.retrieval_eval.hit_at_3 * 100)}%` : ""}`}>
+        sub={!kb ? "Loading…" : <>{`${kb.documents} documents · ${kb.chunks} chunks · ${kb.embedder ?? "not indexed"}${ai?.retrieval_eval ? ` · retrieval hit@3 ${Math.round(ai.retrieval_eval.hit_at_3 * 100)}%` : ""}`}
+          {kb.embed_error && <span class="am-warn-text"> · neural embeddings failed ({kb.embed_error}); local index in use</span>}</>}>
         {kb && <State ok={kb.chunks > 0}>{kb.chunks > 0 ? "Indexed" : "Empty"}</State>}
       </Row>
       <Row title="Network" testid="st-network"

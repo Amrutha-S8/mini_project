@@ -423,7 +423,7 @@ export interface AiReport {
 
 export interface IntelStatusDto {
   advisory_only: true;
-  llm: { configured: boolean; reason?: string; model?: string; provider?: string; local?: boolean; embedding_model?: string | null; last_ok?: number | null; last_error?: string | null };
+  llm: { configured: boolean; reason?: string; model?: string; provider?: string; kind?: string; local?: boolean; sends_names?: boolean; embedding_model?: string | null; last_ok?: number | null; last_error?: string | null };
   knowledge_base: { documents: number; chunks: number; indexed_at: number | null; embedder: string | null; embed_error: string | null; by_kind: Record<string, number> };
   retrieval_eval: { cases: number; hit_at_1: number; hit_at_3: number; mrr: number } | null;
   auto_investigate: boolean;

@@ -29,6 +29,17 @@ def register(app: FastAPI, svc, require_admin, require_reader, actor) -> None:
     def intel_status():
         return svc.status()
 
+    @app.post("/api/intel/test", dependencies=[Depends(require_admin)])
+    async def intel_test(request: Request):
+        """Admin-requested connection test: the only way a provider call is made on demand. No recorded data is sent."""
+        if svc.llm is None:
+            raise HTTPException(409, f"language model {svc.llm_reason}")
+        r = await run_in_threadpool(svc.llm.test)
+        ok = r["chat"]["ok"] and r.get("embeddings", {"ok": True})["ok"]
+        audit(svc.db, actor(request), "llm_connection_test", "ok" if ok else "error", r["model"],
+              r["chat"].get("error") or r.get("embeddings", {}).get("error"))
+        return r
+
     @app.get("/api/intel/investigations", dependencies=[Depends(require_reader)])
     def investigations(limit: int = Query(20, ge=1, le=100), fingerprint: Optional[str] = Query(None, max_length=120),
                        event_id: Optional[int] = Query(None, ge=1)):
