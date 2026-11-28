@@ -16,7 +16,7 @@ from datetime import datetime, timedelta
 from typing import Callable, Optional
 
 from ..db import Database
-from .analysis import attempt_counts, attempts, classify
+from .analysis import attempt_counts, attempts, classify, superseded, unknown_face
 from .feed import _safe_cell
 
 RANGES = {"24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400}
@@ -70,6 +70,10 @@ def report(db: Database, rng: str, now: float, local: Callable[[float], datetime
     names = {m["id"]: m["name"] for m in db.query("SELECT id, name FROM members")}
 
     for r in rows:
+        if superseded(r):  # replaced by newer evidence for the same face, which is counted as its own attempt
+            holds["raised"] += 1
+            holds["superseded"] += 1
+            continue
         cat = classify(r)
         i = max(0, bisect.bisect_right(starts, r["created_at"]) - 1)
         for target in (totals, trend[i], by_hour[local(r["created_at"]).hour]):
@@ -92,8 +96,11 @@ def report(db: Database, rng: str, now: float, local: Callable[[float], datetime
         uncertain = r["outcome"] == "HOLD" and str(extra.get("reason", "")).startswith("recognition uncertain")
         if r["kind"] == "MANUAL":
             key, kind, mid, name = "manual", "manual", None, "Manual override"
-        elif r["member_id"] is None:
+        elif unknown_face(r):
             key, kind, mid, name = "unknown", "unknown", None, "Unknown visitors"
+        elif r["member_id"] is None:  # member deleted later: keep their own row
+            mid = None
+            key, kind, name = f"removed:{r['member_name']}", "member", f"{r['member_name']} (removed)"
         elif uncertain:
             key, kind, mid, name = "uncertain", "uncertain", None, "Unconfirmed (uncertain match)"
         else:

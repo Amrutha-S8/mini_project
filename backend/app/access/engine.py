@@ -128,15 +128,18 @@ def within_schedule(schedule: dict | None, when: datetime) -> bool:
     if not schedule:
         return True
     days = schedule.get("days")
-    if days is not None and when.weekday() not in days:
-        return False
     start, end = schedule.get("start"), schedule.get("end")
     if not start or not end:
-        return True
+        return days is None or when.weekday() in days
     minutes = when.hour * 60 + when.minute
     s = int(start[:2]) * 60 + int(start[3:5])
     e = int(end[:2]) * 60 + int(end[3:5])
-    return s <= minutes < e if s <= e else (minutes >= s or minutes < e)
+    if s <= e:
+        return s <= minutes < e and (days is None or when.weekday() in days)
+    # overnight window (e.g. Friday 22:00-02:00): the early-morning part belongs to the day the window started
+    if minutes >= s:
+        return days is None or when.weekday() in days
+    return minutes < e and (days is None or (when.weekday() - 1) % 7 in days)
 
 
 def evaluate(assessment: Assessment, member: dict | None, when: datetime, face_access_enabled: bool = True,

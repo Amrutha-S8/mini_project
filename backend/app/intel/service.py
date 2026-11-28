@@ -64,7 +64,8 @@ class IntelService:
             # the finding as recorded in its security_alert event: later attempts can merge it into a larger
             # pattern with another fingerprint, so it may no longer be found by fingerprint alone
             finding = _finding_from(r["data_json"], r["fingerprint"])
-            self._submit(lambda i=r["id"], fp=r["fingerprint"], f=finding: self._investigate(i, fp, f))
+            if not self._submit(lambda i=r["id"], fp=r["fingerprint"], f=finding: self._investigate(i, fp, f)):
+                self._finish(r["id"], {"status": "failed", "error": "interrupted by a backend restart; use Re-run"})
 
     def stop(self) -> None:
         self._stop.set()
@@ -108,7 +109,9 @@ class IntelService:
         if not fp or self.db.one("SELECT 1 AS x FROM ai_investigations WHERE fingerprint = ? AND status != 'failed'", (fp,)):
             return
         inv_id = self._create("auto", fp, event["id"], event.get("data") or {})
-        self._submit(lambda: self._investigate(inv_id, fp, event.get("data")))
+        if not self._submit(lambda: self._investigate(inv_id, fp, event.get("data"))):
+            # never leave it "running": that would block every later investigation of this finding
+            self._finish(inv_id, {"status": "failed", "error": "too many investigations waiting; use Re-run later"})
 
     def request(self, fingerprint: str | None, event_id: int | None) -> dict:
         """Admin request. Returns the new (running) investigation row."""
@@ -154,7 +157,9 @@ class IntelService:
         for period, days in (("daily", 1), ("weekly", 7)):
             if period == "weekly" and lt.weekday() != 6:
                 continue
-            if not self.db.one("SELECT 1 AS x FROM ai_reports WHERE period = ? AND created_at >= ?", (period, day_start)):
+            # only an automatic report that did not fail counts: a manual or failed one must not block today's report
+            if not self.db.one("SELECT 1 AS x FROM ai_reports WHERE period = ? AND created_at >= ? AND trigger = 'auto' AND status != 'failed'",
+                               (period, day_start)):
                 self.request_report(period, trigger="auto")
 
     # ------------------------------------------------------------ investigations
@@ -186,7 +191,7 @@ class IntelService:
     def _investigate(self, inv_id: int, fp: str, finding: dict | None) -> None:
         holder: dict = {}
         tb = self._toolbox(inv_id, holder)
-        agent = SecurityAgent(tb, self.llm, self.s.llm_share_names, self.clock)
+        agent = SecurityAgent(tb, self.llm, self.s.llm_share_names, self.clock, known_names=self._member_names())
         try:
             res = agent.investigate(fp, finding)
         except Exception as e:
@@ -223,6 +228,11 @@ class IntelService:
                  json.dumps({**(r.get("evidence") or {}), "cited_events": r.get("cited_events") or []}),
                  json.dumps({"items": r.get("sources") or [], "cited": r.get("cited_sources") or []}),
                  json.dumps(r.get("tools") or []), json.dumps(r.get("flags") or {}), r.get("model"), r.get("error"), inv_id))
+
+    def _member_names(self) -> list[str]:
+        """Every registered member and every name in recorded decisions, for pseudonymisation."""
+        return [r["n"] for r in self.ro.query("SELECT name AS n FROM members UNION SELECT DISTINCT member_name AS n FROM access_decisions "
+                                              "WHERE member_name IS NOT NULL") if r["n"]]
 
     def _notify(self, inv_id: int, text: str) -> dict:
         prefs = self.notifier.prefs()
@@ -281,7 +291,8 @@ class IntelService:
             findings = self.analyzer.findings(since, until)
             invs = self.list(limit=20, since=since)
             sources = [h.to_dict() for h in self.kb.search("daily security review attempts denied hold unknown visitors recommendations", k=3)]
-            text, status, err = report_text(period, stats, prev, findings, invs, sources, self.llm, self.s.llm_share_names)
+            text, status, err = report_text(period, stats, prev, findings, invs, sources, self.llm, self.s.llm_share_names,
+                                            known_names=self._member_names())
             with self.db.tx() as c:
                 c.execute("UPDATE ai_reports SET status = ?, text = ?, stats_json = ?, sources_json = ?, model = ?, error = ? WHERE id = ?",
                           (status, text, json.dumps({"this": stats, "previous": prev, "findings": len(findings)}),

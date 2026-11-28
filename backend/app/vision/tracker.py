@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import itertools
+import threading
+
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
@@ -28,12 +31,22 @@ class Track:
     state: dict[str, Any] = field(default_factory=dict)  # per-track flags (events already emitted, ...)
 
 
+_track_ids = itertools.count(1)
+_track_lock = threading.Lock()
+
+
+def _next_track_id() -> int:
+    """Track ids are unique for the whole backend process, not per camera session: AccessEngine keys pending HOLDs,
+    decision cooldowns and evidence links by (camera_id, track_id), so a reused id would mix up different people."""
+    with _track_lock:
+        return next(_track_ids)
+
+
 class IouTracker:
     def __init__(self, iou_threshold: float = 0.3, max_age_s: float = 1.5):
         self.iou_threshold = iou_threshold
         self.max_age_s = max_age_s
         self.tracks: dict[int, Track] = {}
-        self._next = 1
 
     def update(self, boxes: list[Box], now: float) -> tuple[list[Track], list[Track]]:
         """Assign boxes to tracks. Returns (tracks in the same order as boxes, expired tracks)."""
@@ -54,8 +67,7 @@ class IouTracker:
             used.add(tid)
         for bi, b in enumerate(boxes):
             if bi not in assigned:
-                t = Track(self._next, b, now, now)
-                self._next += 1
+                t = Track(_next_track_id(), b, now, now)
                 self.tracks[t.id] = t
                 assigned[bi] = t
         expired = [t for t in self.tracks.values() if now - t.last_seen > self.max_age_s]

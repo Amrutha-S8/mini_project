@@ -90,6 +90,7 @@ class Notifier:
         self.clock = clock
         self._q: queue.Queue = queue.Queue(maxsize=100)
         self._busy = 0  # items the worker thread is processing right now
+        self._enqueue_lock = threading.Lock()
         self._last_sent: dict[str, float] = {}
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -204,13 +205,17 @@ class Notifier:
 
     def _enqueue(self, key: str, event_id: int | None, text: str) -> bool:
         now = self.clock()
-        last = self._last_sent.get(key)
-        if last is not None and now - last < self.prefs().cooldown_seconds:
-            return False
-        job = self._new_job(event_id, text, state="pending", next_at=now)  # persisted first: a crash cannot lose it
-        if job is None:
-            return False  # this exact alert already has a job
-        self._last_sent[key] = now
+        cooldown = self.prefs().cooldown_seconds
+        with self._enqueue_lock:  # check-then-set must be atomic: two threads must not both pass the repeat limit
+            if len(self._last_sent) > 1000:  # forget keys older than the repeat limit (one per camera track otherwise)
+                self._last_sent = {k: t for k, t in self._last_sent.items() if now - t < cooldown}
+            last = self._last_sent.get(key)
+            if last is not None and now - last < cooldown:
+                return False
+            job = self._new_job(event_id, text, state="pending", next_at=now)  # persisted first: a crash cannot lose it
+            if job is None:
+                return False  # this exact alert already has a job
+            self._last_sent[key] = now
         try:
             self._q.put_nowait(job)
         except queue.Full:
@@ -318,6 +323,10 @@ class Notifier:
                 form["MediaUrl"] = media
             if self.callback_url():
                 form["StatusCallback"] = self.callback_url()
+            job = self.job(job_id) or {}
+            tried = ",".join(dict.fromkeys(x for x in ((job.get("tried") or "").split(",") + [channel]) if x))
+            with self.db.tx() as c:  # recorded before the request: Twilio may act on it even if the reply is an error
+                c.execute("UPDATE notification_jobs SET tried = ? WHERE id = ?", (tried, job_id))
             try:
                 status, body = self.transport(f"{self._base()}/Messages.json", form, self._auth())
             except Exception as e:  # network error
@@ -335,9 +344,7 @@ class Notifier:
                     retry_safe = False  # Twilio received it and reported failure: never resend automatically
                 continue
             sid = info.get("sid") if isinstance(info.get("sid"), str) and re.fullmatch(r"[A-Z]{2}[0-9a-f]{32}", info.get("sid")) else None
-            job = self.job(job_id) or {}
-            tried = ",".join(x for x in ((job.get("tried") or "").split(",") + [channel]) if x)
-            self._transition(job_id, ("sending",), "awaiting", channel=channel, sid=sid, tried=tried)
+            self._transition(job_id, ("sending",), "awaiting", channel=channel, sid=sid)
             self._record(event_id, channel, "accepted", f"accepted by Twilio ({tw or 'queued'})" + (f", message {sid}" if sid else ", no message id returned"))
             if self.events:
                 self.events.emit("notification_accepted", "info", f"Alert accepted by Twilio for {channel.upper()}; waiting for delivery confirmation",
@@ -464,7 +471,13 @@ class Notifier:
         j = self.job(job_id)
         if j is None or not self._transition(job_id, ("pending",), "sending"):
             return None  # another pass already took it
-        return self.send_now(j["event_id"], j["body"], attempt=j["attempt"], job_id=job_id)
+        try:
+            return self.send_now(j["event_id"], j["body"], attempt=j["attempt"], job_id=job_id)
+        except Exception as e:
+            log.exception("sending notification job %s failed", job_id)
+            # not resent automatically: the request may already have reached Twilio
+            self._transition(job_id, ("sending",), "failed", last_error=f"internal error: {type(e).__name__}")
+            return {"status": "failed", "channel": None, "errors": [type(e).__name__]}
 
     def run_due_retries(self) -> int:
         """Send every pending job that is due: first sends that were queued (also before a restart) and timed retries."""

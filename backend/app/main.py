@@ -148,6 +148,8 @@ def _schedule(s: Optional[Schedule]) -> Optional[dict]:
             raise HTTPException(422, f"schedule.{k} must be HH:MM")
     if d.get("days") is not None and any(x not in range(7) for x in d["days"]):
         raise HTTPException(422, "schedule.days must be 0..6 (Monday=0)")
+    if d.get("start") and d.get("start") == d.get("end"):
+        raise HTTPException(422, "schedule.start and schedule.end must differ (the window would be empty)")
     return d or None
 
 
@@ -285,6 +287,11 @@ def create_app(
     app.add_middleware(BodyLimit, limit=lambda path: one_photo * 10 if path.endswith("/faces") else one_photo)
     # Only answer to the expected Host names (DNS rebinding protection). Added last, so it runs first.
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(settings.allowed_hosts))
+    @app.exception_handler(OverflowError)
+    async def _too_large(request: Request, exc: OverflowError):
+        # SQLite integers are 64 bit: an id beyond that is bad input, not a server error
+        return JSONResponse({"detail": "number out of range"}, status_code=422)
+
     throttle = TokenThrottle(clock)
     app.state.throttle = throttle
 
@@ -528,7 +535,8 @@ def create_app(
 
     @app.post("/api/members", status_code=201, dependencies=[Depends(require_admin)])
     def create_member(body: MemberCreate):
-        m = db.create_member(body.name.strip(), body.relation.strip() or "family", _schedule(body.schedule))
+        m = db.create_member(_clean_text(body.name, "Full name", 80, True), _clean_text(body.relation, "Relationship", 40, False) or "family",
+                             _schedule(body.schedule))
         events.emit("enrollment", "info", f"Member registered: {m['name']}", member_id=m["id"])
         return m
 
@@ -544,6 +552,10 @@ def create_app(
         if not db.get_member(member_id):
             raise HTTPException(404, "member not found")
         fields = _dump(body)
+        if fields.get("name") is not None:
+            fields["name"] = _clean_text(fields["name"], "Full name", 80, True)
+        if fields.get("relation") is not None:
+            fields["relation"] = _clean_text(fields["relation"], "Relationship", 40, False) or "family"
         if "schedule" in fields:
             fields["schedule"] = _schedule(body.schedule)
         return db.update_member(member_id, **fields)
@@ -762,6 +774,7 @@ def create_app(
 
     # ------------------------------------------------------------ security events (read-only + advisory analysis)
     RANGE_PATTERN = "^(24h|7d|30d|all|custom)$"
+    ANALYTICS_RANGE = "^(24h|7d|30d|all)$"  # Analytics has no custom window
     CATEGORY_PATTERN = "^(" + "|".join(feed.CATEGORIES) + ")$"
 
     def _since(rng: str) -> Optional[float]:
@@ -778,6 +791,8 @@ def create_app(
         until = to_ts if to_ts is not None else clock()
         if not 0 <= from_ts <= until or until - from_ts > 400 * 86400:
             raise HTTPException(422, "from_ts must be before to_ts, at most 400 days apart")
+        if from_ts > clock() + 86400:
+            raise HTTPException(422, "the window must start before now")
         return from_ts, until
 
     @app.get("/api/security/summary", dependencies=[Depends(require_reader)])
@@ -854,11 +869,11 @@ def create_app(
 
     # ------------------------------------------------------------ analytics (read-only)
     @app.get("/api/analytics", dependencies=[Depends(require_reader)])
-    def analytics_report(range: str = Query("7d", pattern=RANGE_PATTERN)):  # noqa: A002
+    def analytics_report(range: str = Query("7d", pattern=ANALYTICS_RANGE)):  # noqa: A002
         return analytics.report(db, range, clock())
 
     @app.get("/api/analytics/export.csv", dependencies=[Depends(require_reader)])
-    def analytics_export(range: str = Query("7d", pattern=RANGE_PATTERN)):  # noqa: A002
+    def analytics_export(range: str = Query("7d", pattern=ANALYTICS_RANGE)):  # noqa: A002
         body = analytics.report_csv(analytics.report(db, range, clock()))
         name = f"analytics-{range}-{datetime.fromtimestamp(clock()).strftime('%Y%m%d-%H%M')}.csv"
         return Response(body, media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{name}"'})
@@ -886,7 +901,7 @@ def create_app(
             raise HTTPException(404, "not found")
         form = {k: str(v) for k, v in (await request.form()).items()}
         sig = request.headers.get("x-twilio-signature", "")
-        if not sig or not hmac.compare_digest(sig, notify_signature(settings.twilio_auth_token, url, form)):
+        if not sig or not hmac.compare_digest(sig.encode(), notify_signature(settings.twilio_auth_token, url, form).encode()):  # bytes: non-ASCII input is a mismatch, not a 500
             log.warning("rejected a Twilio status callback with a missing or invalid signature from %s", _client(request))
             raise HTTPException(403, "invalid signature")
         result = await run_in_threadpool(notifier.handle_status_callback, form)
@@ -1025,13 +1040,19 @@ def create_app(
         await ws.accept()
         session = None
         try:
-            hello = await asyncio.wait_for(ws.receive_json(), timeout=10)
-            if not isinstance(hello, dict) or hello.get("type") != "hello":
-                await ws.send_json({"type": "error", "error": "first message must be hello"})
+            try:
+                hello = await asyncio.wait_for(ws.receive_json(), timeout=10)
+            except (KeyError, ValueError):  # binary or non-JSON first message
+                hello = None
+            camera_id = str(hello.get("camera_id") or "front-door") if isinstance(hello, dict) else ""
+            if not isinstance(hello, dict) or hello.get("type") != "hello" or not _CAM_ID.match(camera_id):
+                await ws.send_json({"type": "error", "error": "first message must be a JSON hello; camera_id: letters, digits, - or _"})
                 await ws.close(code=1002)
                 return
-            info = {k: hello.get(k) for k in ("label", "width", "height", "fps")}
-            camera_id = str(hello.get("camera_id") or "front-door")[:40]
+            # browser-supplied description: plain text and plain numbers only (it goes into events and logs)
+            info = {"label": re.sub(r"[\x00-\x1f\x7f]", " ", str(hello.get("label") or ""))[:80] or None,
+                    **{k: int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 10000 else None
+                       for k, v in ((k, hello.get(k)) for k in ("width", "height", "fps"))}}
             session = await run_in_threadpool(camera.open, camera_id, info)
             analyzer, reason = vision()
             await ws.send_json({"type": "ready", "session": session.session_id, "camera_id": camera_id,

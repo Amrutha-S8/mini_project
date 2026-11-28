@@ -77,21 +77,52 @@ class Pseudonyms:
 
     def __init__(self, names: list[str], active: bool):
         self.active = active
-        uniq = sorted({n for n in names if n and len(n) >= 2}, key=len, reverse=True)
-        self.to_label = {n: f"Member-{i + 1}" for i, n in enumerate(uniq)}
-        self.to_name = {v: k for k, v in self.to_label.items()}
+        self.to_label: dict[str, str] = {}
+        self.to_name: dict[str, str] = {}
+        self._rx: re.Pattern | None = None
+        self.add(names)
+
+    def add(self, names) -> None:
+        """Give new names the next labels (labels already handed out never change)."""
+        for n in sorted({str(n).strip() for n in names if n and len(str(n).strip()) >= 2} - set(self.to_label), key=str.lower):
+            lab = f"Member-{len(self.to_label) + 1}"
+            self.to_label[n] = lab
+            self.to_name[lab] = n
+        keys = sorted(self.to_label, key=len, reverse=True)
+        # whole words only, one pass: "Al" must not change "ALLOW", and an inserted label is never matched again
+        self._rx = re.compile(r"(?<![\w-])(" + "|".join(re.escape(k) for k in keys) + r")(?![\w-])", re.I) if keys else None
+        self._lower = {k.lower(): v for k, v in self.to_label.items()}
 
     def hide(self, text: str) -> str:
-        if not self.active:
+        if not self.active or self._rx is None:
             return text
-        for n, lab in self.to_label.items():
-            text = re.sub(re.escape(n), lab, text, flags=re.I)
-        return text
+        return self._rx.sub(lambda m: self._lower.get(m.group(0).lower(), m.group(0)), text)
 
     def show(self, text: str) -> str:
         if not self.active:
             return text
-        return re.sub(r"Member-(\d+)", lambda m: self.to_name.get(m.group(0), m.group(0)), text)
+        return re.sub(r"(?<![\w-])Member-(\d+)(?![\w-])", lambda m: self.to_name.get(m.group(0), m.group(0)), text)
+
+
+def data_block(tag: str, obj: Any, pseudo: "Pseudonyms") -> str:
+    """Untrusted data for the model. "<" is escaped (valid JSON), so text inside can never close the block."""
+    body = pseudo.hide(json.dumps(obj, ensure_ascii=False, default=str)).replace("<", "\\u003c")
+    return f'<data name="{tag}">\n{body}\n</data>'
+
+
+def _names_in(obj: Any) -> list[str]:
+    """member_name values anywhere in a tool result."""
+    out: list[str] = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == "member_name" and isinstance(v, str):
+                out.append(v)
+            else:
+                out += _names_in(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            out += _names_in(v)
+    return out
 
 
 def scan_injection(texts: list[str]) -> list[str]:
@@ -104,8 +135,9 @@ def scan_injection(texts: list[str]) -> list[str]:
 
 
 class SecurityAgent:
-    def __init__(self, toolbox: ToolBox, llm=None, share_names: str = "auto", clock=time.time):
+    def __init__(self, toolbox: ToolBox, llm=None, share_names: str = "auto", clock=time.time, known_names: list[str] | None = None):
         self.tb, self.llm, self.share_names, self.clock = toolbox, llm, share_names, clock
+        self.known_names = list(known_names or [])  # every registered member, so tool results cannot leak other names
 
     def investigate(self, fingerprint: str, finding: dict | None = None) -> dict:
         start = time.monotonic()
@@ -133,7 +165,7 @@ class SecurityAgent:
         answer, error = None, None
         if self.llm is not None:
             local = getattr(self.llm, "local", False)
-            pseudo = Pseudonyms([n for n in names if n], active=self.share_names == "no" or (self.share_names == "auto" and not local))
+            pseudo = Pseudonyms([n for n in names if n] + self.known_names, active=self.share_names == "no" or (self.share_names == "auto" and not local))
             extra: list[dict] = []
             try:
                 for rnd in range(MAX_ROUNDS + 1):
@@ -147,6 +179,7 @@ class SecurityAgent:
                             name = req.get("tool") if isinstance(req, dict) else None
                             try:
                                 out = self.tb.call(name, req.get("args") if isinstance(req, dict) else None, by="model")
+                                pseudo.add(_names_in(out))  # e.g. a deleted member's name in older records
                                 extra.append({"tool": name, "result": out})
                                 if name == "read_events":
                                     allowed_ids |= {e["id"] for e in out["events"]} | {d["id"] for d in out["decisions"]}
@@ -174,8 +207,7 @@ class SecurityAgent:
     # ------------------------------------------------------------ model input / output
     def _prompt(self, f, evidence, history, baseline, config, sources, extra, pseudo: Pseudonyms, final: bool) -> str:
         def data(tag: str, obj: Any) -> str:
-            body = pseudo.hide(json.dumps(obj, ensure_ascii=False, default=str))
-            return f'<data name="{tag}">\n{body}\n</data>'
+            return data_block(tag, obj, pseudo)
         finding = {k: f.get(k) for k in ("kind", "severity", "title", "explanation", "recommendation", "points", "count", "member_name")}
         finding["first_at"], finding["last_at"] = _iso(f["first_at"]), _iso(f["last_at"])
         parts = [
@@ -246,19 +278,19 @@ recommendations, citing knowledge sources as [S<n>] where relevant."""
 
 
 def report_text(period: str, stats: dict, prev: dict, findings: list[dict], investigations: list[dict], sources: list[dict],
-                llm=None, share_names: str = "auto") -> tuple[str, str, str | None]:
+                llm=None, share_names: str = "auto", known_names: list[str] | None = None) -> tuple[str, str, str | None]:
     """(text, status, error). Status 'completed' (model) or 'fallback' (rule-based)."""
     label = "Daily" if period == "daily" else "Weekly"
     error = None
     if llm is not None:
-        names = [f.get("member_name") for f in findings]
+        names = [f.get("member_name") for f in findings] + list(known_names or [])
         pseudo = Pseudonyms([n for n in names if n], active=share_names == "no" or (share_names == "auto" and not getattr(llm, "local", False)))
         payload = {"period": period, "this_period": stats, "previous_period": prev,
                    "findings": [{k: x.get(k) for k in ("severity", "title", "count", "member_name")} for x in findings[:10]],
                    "ai_investigations": [{k: x.get(k) for k in ("title", "risk", "status")} for x in investigations[:10]]}
-        user = (f'<data name="report_input">\n{pseudo.hide(json.dumps(payload, default=str))}\n</data>\n\n<data name="knowledge_sources">\n'
-                + json.dumps([{"n": i + 1, "title": s["title"], "section": s["heading"], "text": _short(s["text"], 600)}
-                              for i, s in enumerate(sources)]) + "\n</data>")
+        user = data_block("report_input", payload, pseudo) + "\n\n" + data_block(
+            "knowledge_sources", [{"n": i + 1, "title": s["title"], "section": s["heading"], "text": _short(s["text"], 600)}
+                                  for i, s in enumerate(sources)], pseudo)
         try:
             text = llm.complete(REPORT_SYSTEM, user, max_tokens=450).strip()
             text = re.sub(r"\[S(\d+)\]", lambda m: m.group(0) if 1 <= int(m.group(1)) <= len(sources) else "", pseudo.show(_short(text, 2500)))

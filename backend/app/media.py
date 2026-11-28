@@ -32,4 +32,4 @@ def signed_snapshot_url(base: str, admin_token: str, event_id: int, now: float) 
 def check(admin_token: str | None, event_id: int, exp: int, sig: str, now: float) -> bool:
     if not admin_token or now > exp or exp - now > MEDIA_TTL_S + 5:
         return False
-    return hmac.compare_digest(sig, sign(admin_token, event_id, exp))
+    return hmac.compare_digest(sig.encode(), sign(admin_token, event_id, exp).encode())  # bytes: non-ASCII is a mismatch, not an error

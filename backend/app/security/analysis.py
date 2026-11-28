@@ -53,11 +53,12 @@ def attempt_counts(db: Database, since: float, until: float | None = None) -> di
     """
     counts = {"authorized": 0, "denied": 0, "suspicious": 0, "hold": 0}
     for r in attempts(db, since, until):
-        counts[classify(r)] += 1
+        if not superseded(r):
+            counts[classify(r)] += 1
     return {"total": sum(counts.values()), **counts}
 
 
-ATTEMPT_SQL = """SELECT a.id, a.created_at, a.outcome, a.kind, a.member_id, a.member_name,
+ATTEMPT_SQL = """SELECT a.id, a.created_at, a.outcome, a.kind, a.member_id, a.member_name, a.hold_state,
                         (SELECT c.outcome FROM access_decisions c WHERE c.parent_id = a.id ORDER BY c.id DESC LIMIT 1) AS final,
                         (SELECT c.kind FROM access_decisions c WHERE c.parent_id = a.id ORDER BY c.id DESC LIMIT 1) AS final_kind
                  FROM access_decisions a WHERE a.parent_id IS NULL AND a.created_at >= ?"""
@@ -72,6 +73,17 @@ def attempts(db: Database, since: float, until: float | None = None) -> list[dic
     return db.query(sql + " ORDER BY a.created_at, a.id", tuple(params))
 
 
+def superseded(r: dict) -> bool:
+    """A HOLD closed by newer camera evidence for the same face (no resolution row). That newer decision is its own
+    attempt, so counting the HOLD as well would count one person twice."""
+    return r["outcome"] == "HOLD" and not r["final"] and r.get("hold_state") == "resolved"
+
+
+def unknown_face(r: dict) -> bool:
+    """An unrecognised face. A member who was deleted later also has member_id NULL, but keeps member_name."""
+    return r["member_id"] is None and not r.get("member_name")
+
+
 def classify(r: dict) -> str:
     """authorized | denied | suspicious | hold, by the attempt's final outcome."""
     final = r["final"] or r["outcome"]
@@ -79,7 +91,7 @@ def classify(r: dict) -> str:
         return "authorized"
     if final == "HOLD":
         return "hold"
-    if r["outcome"] == "DENY" and r["member_id"] is None:
+    if r["outcome"] == "DENY" and unknown_face(r):
         return "suspicious"
     return "denied"
 
@@ -244,7 +256,7 @@ class SecurityAnalyzer:
         }
 
     def _repeated_denied(self, roots: list[dict]) -> list[dict]:
-        unknown = [r for r in roots if r["outcome"] == "DENY" and r["member_id"] is None and r["kind"] == "AUTO"]
+        unknown = [r for r in roots if r["outcome"] == "DENY" and unknown_face(r) and r["kind"] == "AUTO"]
         out = []
         for group in _clusters(unknown, self.p.burst_window_s):
             times = [r["created_at"] for r in group]
@@ -269,7 +281,7 @@ class SecurityAnalyzer:
     def _night_unknown(self, roots: list[dict]) -> list[dict]:
         out = []
         for r in roots:
-            if r["outcome"] == "DENY" and r["member_id"] is None and r["kind"] == "AUTO" and self._is_night(r["created_at"]):
+            if r["outcome"] == "DENY" and unknown_face(r) and r["kind"] == "AUTO" and self._is_night(r["created_at"]):
                 out.append(self._finding(
                     "night_unknown", "medium", "Unknown visitor at night",
                     f"An unrecognised face was at {r['camera_id'] or 'the camera'} at {self._hm(r['created_at'])}, between "
