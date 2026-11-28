@@ -61,6 +61,13 @@ Six pages, their design and every feature are unchanged. No new libraries were a
 | F6 | The dialog's focus code ran again on every re-render, which pulled the cursor back to the first field while typing. Focus was also restored to elements that had already been removed. | `access/ui.tsx` | The enrollment and token dialogs were awkward to use. | Focus is set once when the dialog opens. Current values are read from a ref, and focus is restored only if the element still exists. | Access Management (p3) and Settings (p6) suites PASS |
 | F7 | Sockets were closed while their handlers were still attached, so a closing socket could set "disconnected" or start a reconnect. | `live/useRecognition.ts`, `api/client.ts` | The status flickered and extra reconnects happened after leaving a page. | Handlers are removed before `close()`. | live and nav suites PASS, 0 page errors |
 
+### Security fixes added after review (commit after `d1dc0b9`)
+
+| # | Problem in simple words | File | Impact | Fix | Test (before, then after) |
+|---|---|---|---|---|---|
+| S1 | Uploaded images were limited only by file size. A small, highly compressed file can declare a huge image (a decompression bomb), and OpenCV would allocate memory for all of its pixels. | `photos.py`, `vision/runtime.py` | One upload or camera frame could use gigabytes of memory and stop the backend. | The width and height are read from the JPEG, PNG or WebP header before any decoding. The limits are 8192 px per side and 40 MP in total. A missing or broken header is refused. Profile photos and photo replacement return 422, enrolment uploads report the reason per file, and camera frames are refused in `FaceAnalyzer.decode` before OpenCV runs. | 22 of 24 tests in `tests/test_security_fixes.py` FAIL on `d1dc0b9`, then 24 PASS |
+| S2 | Approving a HOLD did not check the member again. A member who was deactivated or deleted while their HOLD was waiting could still be let in. | `access/engine.py` | The door unlocked for someone the homeowner had removed. | For ALLOW, the member is re-read inside the same database transaction that records the ALLOW. A missing or inactive member raises a 409 error and rolls the transaction back, so no ALLOW is recorded, the HOLD stays pending (it can still be denied) and the door stays locked. | `test_approving_a_hold_is_refused_after_the_member_is_deactivated`, `..._deleted`, `test_deactivation_racing_the_approval_cannot_unlock` FAIL, then PASS |
+
 ## 3. Files changed
 
 23 files, +621 / −94 lines, compared with `main`:
@@ -73,10 +80,14 @@ Six pages, their design and every feature are unchanged. No new libraries were a
   - `app/main.py`
   - `app/media.py`
   - `app/notify.py`
+  - `app/photos.py` (S1)
   - `app/security/analysis.py`
   - `app/security/analytics.py`
+  - `app/vision/runtime.py` (S1)
   - `app/vision/tracker.py`
   - new `tests/test_code_audit.py`
+  - new `tests/test_security_fixes.py` (S1, S2)
+  - `tests/conftest.py` (test photos now carry a real JPEG frame header)
 - **Frontend:**
   - `src/access/ui.tsx`
   - `src/api/admin.ts`
@@ -104,7 +115,7 @@ Six pages, their design and every feature are unchanged. No new libraries were a
 
 | Suite | Result |
 |---|---|
-| Backend pytest (whole suite) | **249 passed, 1 skipped**. Run 4 times with the same result each time. The skip is `test_vision_runtime.py`, which needs numpy. |
+| Backend pytest (whole suite) | **273 passed, 1 skipped** after S1 and S2 (249 before them). Run 3 times with the same result each time. The skip is `test_vision_runtime.py`, which needs numpy. |
 | New backend regression tests on `main` (old code) | **17 failed** (`.vt/audit-before.txt`) |
 | New backend regression tests on this branch | **17 passed** (`.vt/audit-after.txt`) |
 | TypeScript (`tsc --noEmit --noUnusedLocals`) | clean |
@@ -137,9 +148,7 @@ Six pages, their design and every feature are unchanged. No new libraries were a
 - The callback signature check does not handle repeated form keys. Twilio does not send them.
 - `stop()` closes the read-only database after waiting 5 seconds for the worker.
 - If deleting photos fails while a member is being removed, the member may remain. Testing this needs OpenCV.
-- Uploaded images have no pixel limit (decompression bomb). Only the byte size is limited.
 - `CameraService.active` is iterated without a lock, which is a rare race.
-- `resolve_hold` does not re-check whether the member is still active when the owner approves.
 - The memory of failed token attempts (`TokenThrottle._fails`) is not bounded.
 - Member photos do not reload by themselves after a token is entered in strict mode. Reloading the page shows them.
 - `useBackendFeed` may briefly show an older door state, and Dashboard loads can overlap.
@@ -158,5 +167,4 @@ Six pages, their design and every feature are unchanged. No new libraries were a
 - **Ready for:** a home demo and further testing on the real laptop.
 - **Not proven ready for real-world security use:** that needs the tests in section 7 on real hardware, especially recognition with real faces, real WhatsApp/SMS delivery and a test on Windows. "Production-ready" cannot be claimed from sandbox results alone.
 - **Next steps:**
-  - Run section 7 on the Windows laptop.
-  - Fix the section 6 items for uploads (pixel limit) and `resolve_hold` (re-check the active flag) before real use.
+  - Run section 7 on the Windows laptop. The upload pixel limit (S1) and the HOLD re-check (S2) are now fixed.

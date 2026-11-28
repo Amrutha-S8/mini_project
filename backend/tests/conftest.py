@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import struct
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -60,8 +61,8 @@ class Clock:
 
 class FakeAnalyzer:
     def analyze(self, data: bytes) -> FrameAnalysis:
-        if data[:3] == JPEG_MAGIC:  # photo uploads must look like real JPEGs to pass validation
-            data = data[3:]
+        if data[:3] == JPEG_MAGIC:  # photo uploads must look like real JPEGs (signature + frame header) to pass validation
+            data = data[len(JPEG_HEAD):]
         try:
             spec = json.loads(data.decode())
         except Exception:
@@ -79,9 +80,18 @@ class FakeAnalyzer:
 JPEG_MAGIC = b"\xff\xd8\xff"
 
 
+def jpeg_header(width: int, height: int) -> bytes:
+    """JPEG start-of-image + a baseline frame header (SOF0) declaring width x height, 3 components."""
+    sof = b"\xff\xc0" + struct.pack(">HBHHB", 17, 8, height, width, 3) + b"\x01\x22\x00\x02\x11\x01\x03\x11\x01"
+    return b"\xff\xd8" + sof
+
+
+JPEG_HEAD = jpeg_header(640, 360)
+
+
 def photo(*who: str, ok: bool = True) -> bytes:
-    """A 'photo' for the FakeAnalyzer: JPEG signature + the JSON face description."""
-    return JPEG_MAGIC + frame(*who, ok=ok)
+    """A 'photo' for the FakeAnalyzer: a JPEG header (640x360) + the JSON face description."""
+    return JPEG_HEAD + frame(*who, ok=ok)
 
 
 def frame(*who: str, ok: bool = True, boxes=None) -> bytes:
@@ -119,7 +129,7 @@ def _fake_photos_skip_reencoding(monkeypatch):
     real = photos.clean
 
     def clean(data: bytes, kind: str):
-        if data[len(JPEG_MAGIC):len(JPEG_MAGIC) + 9] == b'{"faces":':
+        if data[len(JPEG_HEAD):len(JPEG_HEAD) + 9] == b'{"faces":':
             return data, photos.ALLOWED[kind]
         return real(data, kind)
 

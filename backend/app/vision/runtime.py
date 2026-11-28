@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..photos import PhotoError, check_dimensions, sniff
+
 log = logging.getLogger("shs.vision")
 
 ARCFACE_DST = [
@@ -96,6 +98,15 @@ class FaceAnalyzer:
 
     # ---------------------------------------------------------------- public
     def decode(self, jpeg: bytes):
+        # every image (camera frame, profile photo, enrolment photo) passes here: check the declared size
+        # in the header before OpenCV allocates memory for it
+        kind = sniff(jpeg)
+        if kind is None:
+            raise InvalidImage("could not decode image (expected JPEG, PNG or WebP)")
+        try:
+            check_dimensions(jpeg, kind)
+        except PhotoError as e:
+            raise InvalidImage(str(e)) from None
         arr = self.np.frombuffer(jpeg, dtype=self.np.uint8)
         img = self.cv2.imdecode(arr, self.cv2.IMREAD_COLOR)
         if img is None:

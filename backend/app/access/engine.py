@@ -265,9 +265,13 @@ class AccessEngine:
                 self._expire(hold)
                 raise HoldError("HOLD expired before it was resolved")
             member = self.db.get_member(hold["member_id"]) if hold["member_id"] else None
+            if action is Outcome.ALLOW and hold["member_id"] is None and hold["member_name"]:
+                # the member was deleted after the HOLD (the database cleared member_id but kept the name)
+                raise HoldError(f"{hold['member_name']} was removed after this HOLD; it can only be denied")
             reason = f"homeowner resolved HOLD #{hold_id} as {action.value}" + (f": {note}" if note else "")
             proposal = Proposal(action, reason, hold["member_id"], hold["similarity"])
-            return self._record(proposal, Kind.MANUAL, hold["camera_id"], hold["track_id"], hold_id, actor, member, close_hold="resolved")
+            return self._record(proposal, Kind.MANUAL, hold["camera_id"], hold["track_id"], hold_id, actor, member, close_hold="resolved",
+                                recheck_member=hold["member_id"] if action is Outcome.ALLOW else None)
 
     # --- manual override (homeowner, admin token checked by the API layer)
     def manual_unlock(self, actor: str, note: str) -> Decision:
@@ -295,10 +299,20 @@ class AccessEngine:
         return self._record(proposal, Kind.TIMEOUT, hold["camera_id"], hold["track_id"], hold["id"], "access-engine", member, close_hold="expired")
 
     # --- persistence + door (the only unlock path)
-    def _record(self, p: Proposal, kind: Kind, camera_id, track_id, parent_id, actor, member, close_hold: str | None = None) -> Decision:
+    def _record(self, p: Proposal, kind: Kind, camera_id, track_id, parent_id, actor, member, close_hold: str | None = None,
+                recheck_member: int | None = None) -> Decision:
         now = self.clock()
         name = member["name"] if member else None
         with self.db.tx() as c:
+            if recheck_member is not None:
+                # HOLD approval: read the member inside the same write transaction that records the ALLOW, so a
+                # deactivation or deletion that lands after resolve_hold looked at the member still refuses it.
+                # Raising here rolls the transaction back: no ALLOW row, the HOLD stays pending, the door stays locked.
+                row = c.execute("SELECT name, active FROM members WHERE id = ?", (recheck_member,)).fetchone()
+                if row is None:
+                    raise HoldError(f"{name or 'the member'} was removed after this HOLD; it can only be denied")
+                if not row["active"]:
+                    raise HoldError(f"{row['name']} is deactivated; this HOLD can only be denied")
             if close_hold and parent_id:
                 c.execute("UPDATE access_decisions SET hold_state = ? WHERE id = ? AND hold_state = 'pending'", (close_hold, parent_id))
             if kind is Kind.AUTO and p.outcome in (Outcome.ALLOW, Outcome.DENY) and track_id is not None:
