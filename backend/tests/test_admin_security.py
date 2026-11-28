@@ -90,3 +90,12 @@ def test_requests_through_the_public_address_are_never_local(make_settings, cloc
         with pytest.raises(Exception):
             with c.websocket_connect("/ws/events", headers={"host": "door.example.net", **ORIGIN}) as ws:
                 ws.receive_json()
+
+
+@pytest.mark.parametrize("header", ["X-Forwarded-For", "Forwarded", "Cf-Connecting-Ip", "X-Real-Ip"])
+def test_proxied_requests_from_this_computer_need_the_token(make_settings, clock, header):
+    """A tunnel that rewrites Host to 127.0.0.1 still adds forwarding headers: such requests are remote."""
+    app = make(make_settings, clock)
+    with TestClient(app) as c:
+        assert c.get("/api/members", headers={header: "203.0.113.9"}).status_code == 401
+        assert c.get("/api/members", headers={header: "203.0.113.9", **ADMIN}).status_code == 200

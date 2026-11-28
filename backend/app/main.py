@@ -331,7 +331,10 @@ def create_app(
     def _via_public_address(conn) -> bool:
         """A request that arrived through the public https address (e.g. a tunnel running on this laptop) comes from
         the internet even though the tunnel connects from 127.0.0.1: never treat it as this computer."""
-        return bool(public_host) and (conn.headers.get("host") or "").split(":")[0].lower() == public_host.lower()
+        if public_host and (conn.headers.get("host") or "").split(":")[0].lower() == public_host.lower():
+            return True
+        # a tunnel or reverse proxy on this laptop may rewrite Host; it still adds forwarding headers, a browser never does
+        return any(conn.headers.get(h) for h in ("x-forwarded-for", "forwarded", "cf-connecting-ip", "x-real-ip", "true-client-ip"))
 
     def require_reader(request: Request):
         """Read access: same-machine clients, or anyone presenting the admin token."""
