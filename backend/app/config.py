@@ -81,6 +81,18 @@ class Settings:
 
     max_photo_bytes: int = 5_000_000  # member profile / enrolment photos
 
+    # AI Security Intelligence (advisory only). Any OpenAI-compatible chat API: OpenAI, Groq, OpenRouter,
+    # or a local Ollama (http://127.0.0.1:11434/v1, works without internet). Unset = rule-based summaries only.
+    llm_base_url: str | None = None
+    llm_model: str | None = None
+    llm_api_key: str | None = None
+    llm_timeout_s: float = 25.0
+    llm_share_names: str = "auto"  # auto: real names only to a provider on this computer; yes / no
+    embed_model: str | None = None  # optional provider embedding model for the knowledge base (same base URL)
+    ai_auto_investigate: bool = True
+    ai_daily_report_hour: int = 21  # local hour after which the day's report is generated (-1 = off)
+    knowledge_dir: Path = BACKEND_ROOT / "knowledge"
+
     @property
     def snapshots_dir(self) -> Path:
         return self.data_dir / "snapshots"
@@ -131,4 +143,13 @@ def load_settings() -> Settings:
         twilio_whatsapp_from=os.environ.get("TWILIO_WHATSAPP_FROM") or None,
         twilio_sms_from=os.environ.get("TWILIO_SMS_FROM") or None,
         homeowner_phone=os.environ.get("HOMEOWNER_PHONE") or None,
+        llm_base_url=(os.environ.get("SHS_LLM_BASE_URL") or "").strip().rstrip("/") or None,
+        llm_model=(os.environ.get("SHS_LLM_MODEL") or "").strip() or None,
+        llm_api_key=os.environ.get("SHS_LLM_API_KEY") or None,
+        llm_timeout_s=_f("SHS_LLM_TIMEOUT_S", 25.0),
+        llm_share_names=(os.environ.get("SHS_LLM_SHARE_NAMES") or "auto").strip().lower(),
+        embed_model=(os.environ.get("SHS_EMBED_MODEL") or "").strip() or None,
+        ai_auto_investigate=(os.environ.get("SHS_AI_AUTO_INVESTIGATE", "1").strip().lower() not in ("0", "false", "no", "off")),
+        ai_daily_report_hour=_i("SHS_AI_DAILY_REPORT_HOUR", 21),
+        knowledge_dir=_path("SHS_KNOWLEDGE_DIR", BACKEND_ROOT / "knowledge"),
     )

@@ -1,0 +1,17 @@
+[
+  {"question": "Why did the door stay closed for my daughter after I switched face recognition off?", "expect": "access-control-policy.md"},
+  {"question": "Could an attacker reuse an old approval to open the door again?", "expect": "access-control-policy.md"},
+  {"question": "Who is allowed to unlock the door, can the AI do it?", "expect": "access-control-policy.md"},
+  {"question": "Several strangers tried the entrance within a few minutes", "expect": "suspicious-activity-rules.md"},
+  {"question": "An unrecognised person came to the door at 2 am", "expect": "suspicious-activity-rules.md"},
+  {"question": "Somebody guessed the admin token many times from another device", "expect": "suspicious-activity-rules.md"},
+  {"question": "What should I do if someone holds up a printed picture of my son to the camera?", "expect": "incident-response-procedure.md"},
+  {"question": "The door was unlocked by override and it was not me", "expect": "incident-response-procedure.md"},
+  {"question": "The browser blocked the webcam", "expect": "camera-troubleshooting.md"},
+  {"question": "cv2 module missing, recognition will not start", "expect": "camera-troubleshooting.md"},
+  {"question": "My grandmother's face is too blurry and too small to be recognised", "expect": "camera-troubleshooting.md"},
+  {"question": "Twilio says queued but my phone got nothing", "expect": "notification-troubleshooting.md"},
+  {"question": "WhatsApp alerts fail when using the Twilio sandbox", "expect": "notification-troubleshooting.md"},
+  {"question": "How do I open the app from my phone on the home wifi?", "expect": "system-guide.md"},
+  {"question": "Are face photos or embeddings sent to the language model?", "expect": "system-guide.md"}
+]

@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS members (
@@ -88,6 +88,81 @@ CREATE TABLE IF NOT EXISTS door_state_log (
   decision_id INTEGER REFERENCES access_decisions(id),
   reason TEXT NOT NULL
 );
+-- v3: AI Security Intelligence (advisory only; nothing here is read by AccessEngine or the door)
+CREATE TABLE IF NOT EXISTS audit_log (
+  id INTEGER PRIMARY KEY,
+  created_at REAL NOT NULL,
+  actor TEXT NOT NULL,                -- 'admin@<client>', 'security-agent', ...
+  action TEXT NOT NULL,
+  target TEXT,
+  outcome TEXT NOT NULL CHECK (outcome IN ('ok','refused','error')),
+  detail TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_audit_time ON audit_log(created_at);
+CREATE TABLE IF NOT EXISTS kb_documents (
+  id INTEGER PRIMARY KEY,
+  source TEXT NOT NULL UNIQUE,        -- file name in backend/knowledge, or 'incident:<investigation id>'
+  title TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('policy','procedure','troubleshooting','guide','incident')),
+  sha256 TEXT NOT NULL,
+  chunks INTEGER NOT NULL,
+  indexed_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS kb_chunks (
+  id INTEGER PRIMARY KEY,
+  doc_id INTEGER NOT NULL REFERENCES kb_documents(id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL,
+  heading TEXT NOT NULL,
+  text TEXT NOT NULL,
+  vector BLOB NOT NULL,               -- local hashed TF-IDF vector (float32)
+  pvector BLOB,                       -- optional provider embedding (float32)
+  UNIQUE (doc_id, seq)
+);
+CREATE INDEX IF NOT EXISTS ix_chunks_doc ON kb_chunks(doc_id);
+CREATE TABLE IF NOT EXISTS kb_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ai_investigations (
+  id INTEGER PRIMARY KEY,
+  created_at REAL NOT NULL,
+  finished_at REAL,
+  trigger TEXT NOT NULL CHECK (trigger IN ('auto','manual')),
+  fingerprint TEXT,                   -- the rule finding that was investigated
+  event_id INTEGER REFERENCES events(id) ON DELETE SET NULL,
+  finding_kind TEXT,
+  title TEXT NOT NULL,
+  rule_severity TEXT,
+  risk TEXT CHECK (risk IN ('low','medium','high')),
+  status TEXT NOT NULL CHECK (status IN ('running','completed','fallback','failed')),
+  summary TEXT,
+  explanation TEXT,
+  recommendation TEXT,
+  evidence_json TEXT,
+  sources_json TEXT,
+  tools_json TEXT,
+  flags_json TEXT,
+  model TEXT,
+  error TEXT,
+  review_state TEXT NOT NULL DEFAULT 'open' CHECK (review_state IN ('open','reviewed','dismissed'))
+);
+CREATE INDEX IF NOT EXISTS ix_inv_time ON ai_investigations(created_at);
+CREATE INDEX IF NOT EXISTS ix_inv_fp ON ai_investigations(fingerprint);
+CREATE TABLE IF NOT EXISTS ai_reports (
+  id INTEGER PRIMARY KEY,
+  created_at REAL NOT NULL,
+  period TEXT NOT NULL CHECK (period IN ('daily','weekly')),
+  since REAL NOT NULL,
+  until REAL NOT NULL,
+  trigger TEXT NOT NULL CHECK (trigger IN ('auto','manual')),
+  status TEXT NOT NULL CHECK (status IN ('running','completed','fallback','failed')),
+  text TEXT,
+  stats_json TEXT,
+  sources_json TEXT,
+  model TEXT,
+  error TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_reports_time ON ai_reports(period, created_at);
 """
 
 
@@ -256,6 +331,39 @@ def _member(row: dict) -> dict:
     out["has_photo"] = bool(out.pop("photo", None))  # the file name itself stays internal
     out["enrolled"] = out.get("face_count", 0) > 0  # recognisable = at least one stored face embedding
     return out
+
+
+class ReadOnlyDatabase:
+    """A second SQLite connection opened read-only (`mode=ro` + `PRAGMA query_only`).
+
+    Given to the AI security agent's tools: any INSERT/UPDATE/DELETE fails inside SQLite itself, so a tool bug or
+    a manipulated tool call cannot change decisions, members or settings.
+    """
+
+    def __init__(self, path: Path | str):
+        p = Path(path).resolve()
+        self._conn = sqlite3.connect(f"{p.as_uri()}?mode=ro", uri=True, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA query_only = ON")
+        self._lock = threading.Lock()
+
+    def query(self, sql: str, params: tuple | dict = ()) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
+
+    def one(self, sql: str, params: tuple | dict = ()) -> dict[str, Any] | None:
+        rows = self.query(sql, params)
+        return rows[0] if rows else None
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+def audit(db: "Database", actor: str, action: str, outcome: str = "ok", target: str | None = None, detail: str | None = None,
+          clock=time.time) -> None:
+    with db.tx() as c:
+        c.execute("INSERT INTO audit_log (created_at, actor, action, target, outcome, detail) VALUES (?,?,?,?,?,?)",
+                  (clock(), actor, action, target, outcome, (detail or "")[:500] or None))
 
 
 def member_photo_file(db: "Database", member_id: int) -> str | None:

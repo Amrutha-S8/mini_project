@@ -33,7 +33,10 @@ from .camera import CameraService
 from .security import analytics, feed
 from .security.analysis import SecurityAnalyzer, attempt_counts
 from .config import Settings, load_settings
-from .db import Database, member_photo_file
+from .db import Database, audit, member_photo_file
+from .intel import llm as intel_llm
+from .intel.routes import register as register_intel
+from .intel.service import IntelService
 from .events import EventLog
 from .notify import Notifier, Transport, twilio_transport
 from .prefs import (ALERT_LEVELS, COOLDOWN_MAX_S, COOLDOWN_MIN_S, FRAME_RATE_MAX, FRAME_RATE_MIN, AlertPrefs, CameraPrefs,
@@ -163,6 +166,7 @@ def create_app(
     notifier_transport: Transport = twilio_transport,
     clock: Callable[[], float] = time.time,
     background: bool = True,
+    llm_factory: Optional[Callable[[Settings], tuple]] = None,
 ) -> FastAPI:
     settings = settings or load_settings()
     db = Database(settings.db_path)
@@ -183,6 +187,11 @@ def create_app(
     # advisory only: reads recorded decisions/events and logs security_alert events; it has no access to the door
     analyzer = SecurityAnalyzer(db, events, settings.policy, clock=clock)
     events.add_listener(analyzer.on_event)
+    # AI Security Intelligence: explains findings with retrieved knowledge and an optional language model. Advisory only:
+    # its tools read through a read-only SQLite connection and it has no reference to AccessEngine or the door.
+    llm, llm_reason = (llm_factory or intel_llm.from_settings)(settings)
+    intel = IntelService(settings, db, events, notifier, llm=llm, llm_reason=llm_reason, clock=clock)
+    events.add_listener(intel.on_event)
     camera = CameraService(vision, gallery, engine, events, db, settings.snapshots_dir, clock=clock)
 
     def load_vision():
@@ -223,6 +232,7 @@ def create_app(
         log.info("loading face recognition models...")
         cleanup_snapshots()
         notifier.start()
+        intel.start()
         if background:
             threading.Thread(target=load_vision, name="vision-loader", daemon=True).start()
         else:
@@ -232,6 +242,7 @@ def create_app(
         if task:
             task.cancel()
         notifier.stop()
+        intel.stop()
 
     async def _housekeeping():
         last_cleanup = time.time()
@@ -240,6 +251,7 @@ def create_app(
             try:
                 door.tick()
                 await run_in_threadpool(engine.expire_holds)
+                await run_in_threadpool(intel.tick)
                 if time.time() - last_cleanup > 3600:  # snapshot retention also applies to a long-running backend
                     last_cleanup = time.time()
                     await run_in_threadpool(cleanup_snapshots)
@@ -252,6 +264,7 @@ def create_app(
     app.state.engine, app.state.gallery, app.state.vision, app.state.notifier, app.state.camera = engine, gallery, vision, notifier, camera
     app.state.load_vision = load_vision
     app.state.analyzer = analyzer
+    app.state.intel = intel
     app.state.alert_prefs, app.state.camera_prefs = alert_prefs, camera_prefs
     app.add_middleware(
         CORSMiddleware, allow_origins=list(settings.allowed_origins), allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
@@ -297,6 +310,8 @@ def create_app(
             if header:  # a token was presented and it was wrong (a missing token is the normal "ask for it" case)
                 _bad_token(host)
             raise HTTPException(401, "admin token required", headers={"WWW-Authenticate": "Bearer"})
+        if request.method != "GET":  # audit trail of every authorised admin change (no bodies, no tokens)
+            audit(db, f"admin@{host}", f"{request.method} {request.url.path}", clock=clock)
 
     def require_reader(request: Request):
         """Read access: same-machine clients, or anyone presenting the admin token."""
@@ -820,6 +835,18 @@ def create_app(
         return {**notifier.send_now(None, text), "channels": notifier.channels()}
 
     # ------------------------------------------------------------ websockets
+    register_intel(app, intel, require_admin, require_reader, lambda r: f"admin@{_client(r)}")
+
+    @app.get("/api/system/logs", dependencies=[Depends(require_admin)])
+    def system_logs(limit: int = Query(100, ge=1, le=500)):
+        """Audit trail (admin changes, AI agent tool calls) and recent system warnings, newest first."""
+        return {
+            "audit": db.query("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)),
+            "system": [dict(e, data_json=None) for e in db.query(
+                "SELECT id, created_at, type, severity, message FROM events WHERE type IN ('system','notification_failed') "
+                "OR severity IN ('warning','critical') ORDER BY id DESC LIMIT ?", (limit,))],
+        }
+
     @app.websocket("/ws/events")
     async def ws_events(ws: WebSocket):
         if not ws_allowed(ws):

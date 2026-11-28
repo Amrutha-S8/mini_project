@@ -162,6 +162,20 @@ class Notifier:
             return
         self._last_sent[key] = now  # only after it is really queued, so a dropped alert can be retried
 
+    def request(self, key: str, event_id: int | None, text: str) -> bool:
+        """Queue one message for a caller outside the event stream (the AI agent). The repeat limit applies.
+        False when it was not queued."""
+        now = self.clock()
+        last = self._last_sent.get(key)
+        if last is not None and now - last < self.prefs().cooldown_seconds:
+            return False
+        try:
+            self._q.put_nowait((event_id, text[:600]))
+        except queue.Full:
+            return False
+        self._last_sent[key] = now
+        return True
+
     def send_now(self, event_id: int | None, text: str) -> dict:
         """Send now (used by the worker and by POST /api/notifications/test).
 
