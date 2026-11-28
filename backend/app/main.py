@@ -229,6 +229,13 @@ def create_app(
         if settings.admin_token and len(settings.admin_token) < 24:
             log.warning("admin token is short (%d characters). Use: python -c \"import secrets; print(secrets.token_urlsafe(32))\"", len(settings.admin_token))
         log.info("allowed hosts: %s", ", ".join(settings.allowed_hosts))
+        from .config_check import check as check_config, summary as config_summary
+
+        items = check_config(settings)
+        log.info("configuration: %s (details: python scripts/check_config.py)", config_summary(items))
+        for i in items:
+            if i.level in ("ERROR", "WARN"):
+                (log.warning if i.level == "ERROR" else log.info)("config %s %s: %s", i.level, i.name, i.message)
         ch = notifier.channels()
         log.info("notifications: %s", ", ".join(k for k, v in ch.items() if v) or "not configured")
         log.info("loading face recognition models...")
