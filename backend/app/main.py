@@ -287,6 +287,9 @@ def create_app(
         return hmac.compare_digest(header[7:].encode(), settings.admin_token.encode())
 
     def _loopback(host: Optional[str]) -> bool:
+        """A client on this computer that may read without the token (SHS_LOOPBACK_TRUSTED, default on)."""
+        if not settings.loopback_trusted:
+            return False
         if host in ("testclient", "localhost"):
             return True
         try:
@@ -339,7 +342,7 @@ def create_app(
     # ------------------------------------------------------------ system
     @app.get("/api/health")
     def health():
-        return {"ok": True, "version": API_VERSION, "time": clock()}
+        return {"ok": True, "version": API_VERSION, "time": clock(), "token_for_reading": not settings.loopback_trusted}
 
     @app.get("/api/system/status", dependencies=[Depends(require_reader)])
     def system_status():

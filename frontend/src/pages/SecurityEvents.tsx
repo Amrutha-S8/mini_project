@@ -6,6 +6,7 @@
  * and flags patterns; it cannot change a decision or unlock the door. HOLD resolution goes to AccessEngine
  * through the admin-only /api/access/holds/{id}/resolve endpoint.
  */
+import { AuthedImg } from "../components/AuthedImg";
 import type { ComponentChildren } from "preact";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { Icon, type IconName } from "../components/Icon";
@@ -25,7 +26,7 @@ import type {
 } from "../api/types";
 import { clearRouteQuery, useClock, useRouteQuery } from "../lib/hooks";
 import { Card, CardTitle, errText } from "../access/shared";
-import { AdminTokenDialog, Modal, Toasts, useToasts } from "../access/ui";
+import { Modal, Toasts, useToasts } from "../access/ui";
 import { AiLine, InvestigationPanel, ReportsPanel, useInvestigations } from "../events/intel";
 import type { AiInvestigation } from "../api/types";
 import { BADGE_COLOR, eventRow, fmtEventTime, fmtFull, pageWindow, pct, SEVERITY_COLOR, TABS, type StatusBadge } from "../events/logic";
@@ -187,7 +188,6 @@ export function SecurityEvents() {
       )}
       {pickWindow && <WindowDialog initial={win} onClose={() => setPickWindow(false)}
         onApply={(w) => { setWin(w); setPage(1); setPickWindow(false); }} />}
-      <AdminTokenDialog />
       <Toasts items={toasts.items} dismiss={toasts.dismiss} />
     </>
   );
@@ -650,7 +650,7 @@ function EventDetailDialog({ id, tick, settings, onClose, onOpen, onResolved, la
             </div>
             {snapshotId !== null && imgOk && (
               <figure class="m-0 w-120 shrink-0">
-                <img src={api.snapshotUrl(snapshotId)} alt="Camera snapshot recorded with this event" class="w-120 rounded-8 border border-(color:--card-border) object-cover" onError={() => setImgOk(false)} />
+                <AuthedImg src={api.snapshotUrl(snapshotId)} alt="Camera snapshot recorded with this event" class="w-120 rounded-8 border border-(color:--card-border) object-cover" onError={() => setImgOk(false)} />
                 <figcaption class="mt-2 text-9 text-(color:--text-muted)">Snapshot from the camera</figcaption>
               </figure>
             )}

@@ -5,6 +5,7 @@
  * editing and removal. Everything is read from and written to the backend database. Access records, access
  * control settings and statistics live on Security Events, Settings and Analytics.
  */
+import { AuthedImg } from "../components/AuthedImg";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { Icon } from "../components/Icon";
 import { MemberAvatar } from "../components/Avatar";
@@ -13,7 +14,7 @@ import type { MemberDto, SystemStatusDto } from "../api/types";
 import { navigate, useDismiss } from "../lib/hooks";
 import { enrollBadge } from "../access/logic";
 import { MemberDialog } from "../access/MemberDialog";
-import { AdminTokenDialog, ConfirmDialog, Toasts, useToasts } from "../access/ui";
+import { ConfirmDialog, Toasts, useToasts } from "../access/ui";
 import { Card, CardTitle, useAccessData } from "../access/shared";
 
 /* ------------------------------------------------------------------ page */
@@ -57,7 +58,6 @@ export function AccessManagement() {
           }}
         />
       )}
-      <AdminTokenDialog />
       <Toasts items={toasts.items} dismiss={toasts.dismiss} />
     </>
   );
@@ -134,7 +134,7 @@ function MemberPhoto({ member, class: cls }: { member: MemberDto; class: string 
   const [failed, setFailed] = useState(false);
   useEffect(() => setFailed(false), [member.photo_updated_at]);
   if (member.has_photo && !failed)
-    return <img src={api.memberPhotoUrl(member.id, member.photo_updated_at)} alt={`Photo of ${member.name}`} class={`${cls} object-cover`} onError={() => setFailed(true)} />;
+    return <AuthedImg src={api.memberPhotoUrl(member.id, member.photo_updated_at)} alt={`Photo of ${member.name}`} class={`${cls} object-cover`} onError={() => setFailed(true)} />;
   return <MemberAvatar seed={member.id} class={cls} />;
 }
 

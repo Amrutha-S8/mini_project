@@ -1,4 +1,5 @@
 /** Add Member / Edit Member form: details, photo upload or webcam capture, preview, register. */
+import { AuthedImg } from "../components/AuthedImg";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { Icon } from "../components/Icon";
 import { MemberAvatar } from "../components/Avatar";
@@ -117,7 +118,7 @@ export function MemberDialog({ member, onClose, onSaved }: { member: MemberDto |
               {photo ? (
                 <img src={photo.url} alt="Selected photo preview" class="h-full w-full object-cover" />
               ) : showExisting ? (
-                <img src={api.memberPhotoUrl(member.id, member.photo_updated_at)} alt={`Current photo of ${member.name}`} class="h-full w-full object-cover" />
+                <AuthedImg src={api.memberPhotoUrl(member.id, member.photo_updated_at)} alt={`Current photo of ${member.name}`} class="h-full w-full object-cover" />
               ) : (
                 <MemberAvatar seed={member?.id ?? 0} class="h-full w-full" />
               )}

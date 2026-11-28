@@ -43,8 +43,43 @@ export function apiBase(): string {
   return "http://127.0.0.1:8000";
 }
 
+/** WebSocket URL. Browsers cannot set headers on WebSockets, so a stored admin token goes in the query
+ * (other devices need it; the backend removes `token=` from its log). */
 export function wsUrl(path: string): string {
-  return apiBase().replace(/^http/, "ws") + path;
+  const t = getAdminToken();
+  return apiBase().replace(/^http/, "ws") + path + (t ? `${path.includes("?") ? "&" : "?"}token=${encodeURIComponent(t)}` : "");
+}
+
+/** Headers for reads: the stored admin token, when there is one (needed on other devices). */
+function readHeaders(accept = "application/json"): Record<string, string> {
+  const t = getAdminToken();
+  return t ? { Accept: accept, Authorization: `Bearer ${t}` } : { Accept: accept };
+}
+
+/** Fetch a read endpoint; on 401 (another device, or SHS_LOOPBACK_TRUSTED=0) ask for the token once and retry. */
+async function readFetch(path: string, accept: string, signal?: AbortSignal): Promise<Response> {
+  let res = await fetch(apiBase() + path, { signal, headers: readHeaders(accept) });
+  if (res.status === 401 && !signal?.aborted) {
+    setAdminToken(null);
+    const t = await requestReadToken();
+    if (t) res = await fetch(apiBase() + path, { signal, headers: readHeaders(accept) });
+  }
+  return res;
+}
+
+let readTokenAsk: Promise<string | null> | null = null;
+function requestReadToken(): Promise<string | null> {
+  // many reads fail at once on a phone: ask once, share the answer
+  readTokenAsk ??= requestAdminToken("missing").finally(() => window.setTimeout(() => (readTokenAsk = null), 1000));
+  return readTokenAsk;
+}
+
+/** Image endpoints (snapshots, member photos) as a URL an <img> can show: a blob URL when a token must be sent. */
+export async function authedImageUrl(url: string, signal?: AbortSignal): Promise<string> {
+  if (!getAdminToken()) return url; // this computer: plain URL (browser cache works)
+  const res = await readFetch(url.startsWith(apiBase()) ? url.slice(apiBase().length) : url, "image/*", signal);
+  if (!res.ok) throw new ApiError(res.status, "image unavailable");
+  return URL.createObjectURL(await res.blob());
 }
 
 export class ApiError extends Error {
@@ -59,7 +94,7 @@ export class ApiError extends Error {
 async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
   let res: Response;
   try {
-    res = await fetch(apiBase() + path, { signal, headers: { Accept: "application/json" } });
+    res = await readFetch(path, "application/json", signal);
   } catch (e) {
     if ((e as Error).name === "AbortError") throw e;
     throw new ApiError(0, "backend unreachable");
@@ -277,7 +312,7 @@ function securityParams(q: SecurityQuery, extra: Record<string, string> = {}): s
 async function download(path: string, fallback: string): Promise<{ blob: Blob; filename: string }> {
   let res: Response;
   try {
-    res = await fetch(apiBase() + path, { headers: { Accept: "text/csv" } });
+    res = await readFetch(path, "text/csv");
   } catch {
     throw new ApiError(0, "Backend offline");
   }

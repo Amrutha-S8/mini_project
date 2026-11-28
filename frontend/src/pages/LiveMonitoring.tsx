@@ -1,3 +1,4 @@
+import { AuthedImg } from "../components/AuthedImg";
 import type { ComponentChildren } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { Icon, type IconName } from "../components/Icon";
@@ -419,7 +420,7 @@ function AlertCard({ event, reachable }: { event: EventDto | null; reachable: bo
         <div class="mt-6 flex min-h-0 flex-1 items-center gap-12">
           <div class="h-52 w-52 shrink-0 overflow-hidden rounded-8 border border-[rgba(255,61,94,0.6)] bg-[#01040f]">
             {event.has_snapshot && imgOk ? (
-              <img src={api.snapshotUrl(event.id)} alt="Snapshot of the unknown person" class="h-full w-full object-cover" onError={() => setImgOk(false)} />
+              <AuthedImg src={api.snapshotUrl(event.id)} alt="Snapshot of the unknown person" class="h-full w-full object-cover" onError={() => setImgOk(false)} />
             ) : (
               <div class="grid h-full place-items-center text-9 text-(color:--text-muted)">No snapshot</div>
             )}
@@ -458,7 +459,7 @@ function AlertDetails({ event, onClose }: { event: EventDto; onClose: () => void
             <Icon name="x" size="1.125rem" />
           </button>
         </div>
-        {event.has_snapshot && <img src={api.snapshotUrl(event.id)} alt="Snapshot" class="mt-10 max-h-240 w-full rounded-8 object-contain" />}
+        {event.has_snapshot && <AuthedImg src={api.snapshotUrl(event.id)} alt="Snapshot" class="mt-10 max-h-240 w-full rounded-8 object-contain" />}
         <dl class="mt-10 grid grid-cols-[auto_1fr] gap-x-12 gap-y-4 text-12">
           <dt class="text-(color:--text-muted)">Time</dt>
           <dd class="m-0">{fmtStamp(event.created_at * 1000)}</dd>

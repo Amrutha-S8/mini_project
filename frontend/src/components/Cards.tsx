@@ -1,3 +1,4 @@
+import { AuthedImg } from "./AuthedImg";
 import type { ComponentChildren } from "preact";
 import { Icon, type IconName } from "./Icon";
 import { Portrait, SecureShield, StatsIcon } from "./Graphics";
@@ -73,7 +74,7 @@ export function RecentActivityCard({ data, error }: { data: DashboardData | null
       <div class="mt-9 flex items-center gap-18">
         <div class="relative h-57 w-66 shrink-0 overflow-hidden rounded-6 border border-[rgba(120,180,255,0.7)] shadow-[0_0_0.5rem_rgba(60,140,255,0.5)]">
           {e?.has_snapshot ? (
-            <img src={api.snapshotUrl(e.id)} alt="Camera snapshot of this event" class="h-full w-full object-cover" />
+            <AuthedImg src={api.snapshotUrl(e.id)} alt="Camera snapshot of this event" class="h-full w-full object-cover" />
           ) : (
             <>
               <Portrait variant="profile" class={`h-full w-full ${e ? "" : "opacity-40"}`} />

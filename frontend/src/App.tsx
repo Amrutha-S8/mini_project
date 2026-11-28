@@ -1,3 +1,4 @@
+import { AdminTokenDialog } from "./access/ui";
 import { Sidebar } from "./components/Sidebar";
 import { Header } from "./components/Header";
 import { AccessOverviewCard, QuickActionsCard, RecentActivityCard, SecurityStatusCard, TotalEventsCard } from "./components/Cards";
@@ -20,6 +21,7 @@ export function App() {
     <div class="app-shell">
       <div class="app-frame">
         <Sidebar active={route} />
+        <AdminTokenDialog />
 
         <main class="main-panel panel" aria-label={title}>
           {/* Kept mounted (and paused) on placeholder routes so returning to the dashboard is instant. */}

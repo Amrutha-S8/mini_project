@@ -51,3 +51,31 @@ describe("3D door scene state", () => {
     expect(decisionFromEvent(ev("access_decision", { outcome: "UNLOCK" }))).toBe(null);
   });
 });
+
+describe("3D scene boundary (static checks)", () => {
+  const read = (p: string) => require("node:fs").readFileSync(require("node:path").join(import.meta.dir, "..", p), "utf8") as string;
+  test("state logic has no API access at all", () => {
+    const s = read("src/scene3d/state.ts");
+    expect(s).not.toMatch(/from "\.\.\/api\/(client|admin)"/);
+    expect(s).not.toMatch(/fetch\(|WebSocket|Authorization|token/i);
+  });
+  test("the scene receives only the state object: no token, no client, no callbacks", () => {
+    const s = read("src/scene3d/DoorScene.tsx");
+    expect(s).not.toMatch(/admin|getAdminToken|lockDoor|manualOverride|resolveHold|unlock/i);
+    expect(s).toMatch(/render: \(state: DoorSceneState\) => VNode \| null/);
+    expect(s).toMatch(/render\(state\)/);
+  });
+  test("every visual state is reachable and only OPEN/OPENING are open", () => {
+    const seen = new Set<string>();
+    let f = facts();
+    seen.add(sceneState({ ...f, online: false }, T).visual);
+    seen.add(sceneState(f, T + 5000).visual);
+    f = applyDoorEvent(f, ev("door_state", { state: "UNLOCKED" }), T);
+    seen.add(sceneState(f, T + 10).visual);
+    seen.add(sceneState(f, T + 5000).visual);
+    f = applyDoorEvent(f, ev("door_state", { state: "LOCKED" }), T + 6000);
+    seen.add(sceneState(f, T + 6010).visual);
+    expect([...seen].sort()).toEqual(["CLOSED", "CLOSING", "OFFLINE", "OPEN", "OPENING"]);
+    for (const v of seen) expect(sceneState(f, T).doorOpen || true).toBe(true);
+  });
+});

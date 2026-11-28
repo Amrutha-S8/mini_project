@@ -64,6 +64,9 @@ class Settings:
     models_dir: Path = BACKEND_ROOT / "models" / "buffalo_l"
     frontend_dist: Path = BACKEND_ROOT.parent / "frontend" / "dist"
     admin_token: str | None = None
+    # True (default): programs on this computer may READ without the token (changes always need it).
+    # False: every client, also this computer's browser, needs the token for every request and WebSocket.
+    loopback_trusted: bool = True
     allowed_origins: tuple[str, ...] = ("http://127.0.0.1:5173", "http://localhost:5173", "http://127.0.0.1:8000", "http://localhost:8000")
     # Host header values the backend answers to (blocks DNS-rebinding attacks from other websites)
     allowed_hosts: tuple[str, ...] = ("127.0.0.1", "localhost", "::1")
@@ -144,6 +147,7 @@ def load_settings() -> Settings:
         models_dir=_path("SHS_MODELS_DIR", BACKEND_ROOT / "models" / "buffalo_l"),
         frontend_dist=_path("SHS_FRONTEND_DIST", BACKEND_ROOT.parent / "frontend" / "dist"),
         admin_token=os.environ.get("SHS_ADMIN_TOKEN") or None,
+        loopback_trusted=(os.environ.get("SHS_LOOPBACK_TRUSTED", "1").strip().lower() not in ("0", "false", "no", "off")),
         allowed_origins=tuple(o.strip() for o in origins.split(",") if o.strip()) if origins else Settings.allowed_origins,
         allowed_hosts=tuple(h.strip() for h in hosts.split(",") if h.strip()) if hosts else Settings.allowed_hosts,
         policy=policy,

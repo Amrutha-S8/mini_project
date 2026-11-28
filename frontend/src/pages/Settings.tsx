@@ -16,7 +16,7 @@ import { api, subscribeEvents } from "../api/client";
 import { getAdminToken, setAdminToken } from "../api/admin";
 import type { AlertLevel, AlertPrefsDto, IntelStatusDto, SettingsDto, SystemHealthDto, SystemLogsDto } from "../api/types";
 import { Card, CardTitle, errText } from "../access/shared";
-import { AdminTokenDialog, Modal, Toasts, Toggle, useToasts } from "../access/ui";
+import { Modal, Toasts, Toggle, useToasts } from "../access/ui";
 import { OverrideDialog } from "../access/sections";
 import { fmtEventTime, fmtFull } from "../events/logic";
 import { formatClock, useClock, type Theme } from "../lib/hooks";
@@ -143,7 +143,6 @@ export function Settings({ theme, onThemeChange }: { theme: Theme; onThemeChange
           toasts.push("warn", msg, 9000);
           d.load();
         }} />}
-      <AdminTokenDialog />
       <Toasts items={toasts.items} dismiss={toasts.dismiss} />
     </>
   );
