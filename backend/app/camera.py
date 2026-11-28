@@ -15,6 +15,7 @@ from .access.engine import AccessEngine, FaceStatus, Observation
 from .events import EventLog
 from .vision.matcher import Gallery
 from .vision.tracker import IouTracker
+from .access.liveness import landmarks
 
 log = logging.getLogger("shs.camera")
 
@@ -99,7 +100,7 @@ class CameraSession:
         for face, track in zip(analysis.faces, tracks):
             if face.embedding is not None:
                 m = svc.gallery.match(face.embedding)
-                obs = Observation(now, m.member_id, m.similarity, m.second_similarity, True)
+                obs = Observation(now, m.member_id, m.similarity, m.second_similarity, True, landmarks=landmarks(face.kps))
             else:
                 obs = Observation(now, None, -1.0, -1.0, False, face.quality_reason)
             track.history.append(obs)

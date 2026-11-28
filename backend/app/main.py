@@ -689,6 +689,7 @@ def create_app(
                 "decision_cooldown_s": p.decision_cooldown_s,
                 "snapshot_retention_days": settings.snapshot_retention_days,
                 "decision_authority": "AccessEngine",
+                "liveness": {"mode": settings.policy.liveness, "min_score": settings.policy.liveness_min_range, "tested_on_real_camera": False},
                 "security_analysis": "rule-based, advisory only",
             },
         }

@@ -35,6 +35,7 @@ class DetectedFace:
     quality_ok: bool
     quality_reason: str | None
     sharpness: float
+    kps: list[tuple[float, float]] | None = None  # SCRFD 5 points: right eye, left eye, nose, mouth corners (image coords)
 
 
 @dataclass
@@ -132,7 +133,8 @@ class FaceAnalyzer:
             if reason is None:
                 with self._lock:
                     emb = self._embed(img, kpss[i])
-            faces.append(DetectedFace((x1, y1, bw, bh), float(score), emb, reason is None, reason, sharp))
+            faces.append(DetectedFace((x1, y1, bw, bh), float(score), emb, reason is None, reason, sharp,
+                                      [(float(p[0]), float(p[1])) for p in kpss[i]]))
         return FrameAnalysis(w, h, faces, img)
 
     # ---------------------------------------------------------------- SCRFD

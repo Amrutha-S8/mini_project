@@ -300,6 +300,19 @@ When you have a Twilio account, fill `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, 
 *Delivered* (confirmed), *Sent, delivery not confirmed*, or *Failed* with Twilio's error code. If WhatsApp fails,
 SMS is tried. A Twilio WhatsApp sandbox only delivers to numbers that joined it.
 
+## Later: liveness check (photo / screen spoofing)
+
+Off by default. Turn it on only after this test shows it works on your camera.
+
+1. Print a clear photo of an enrolled member, and have the same face ready on a phone.
+2. `python scripts\liveness_probe.py` and follow the four prompts (turn head, keep still, photo, phone).
+3. It prints the scores and either "Separated. Suggested SHS_LIVENESS_MIN_RANGE=…" or "NOT separated".
+4. Only if separated: in `backend\.env` set `SHS_LIVENESS=hold` and the suggested `SHS_LIVENESS_MIN_RANGE`, restart.
+5. Check in Live Monitoring: the member turning their head gets ALLOW; standing still, the photo and the phone get
+   HOLD with "liveness not confirmed". Send me the probe output and these four results.
+
+It cannot stop a video of the member turning their head, a 3D mask, or a curved photo. Keep the door virtual.
+
 ## Later: phone or tablet on the home network (HTTPS)
 
 1. Find the laptop's address: `ipconfig` → "IPv4 Address", e.g. `192.168.1.20`.

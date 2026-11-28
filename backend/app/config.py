@@ -50,6 +50,11 @@ class AccessPolicy:
     decision_cooldown_s: float = 10.0
     min_decision_gap_s: float = 2.0
     hold_timeout_s: float = 60.0
+    # liveness (access/liveness.py): off | hold. "hold" = an automatic ALLOW needs proof of a 3D head; otherwise HOLD.
+    liveness: str = "off"
+    liveness_min_range: float = 0.08  # nose parallax / eye distance needed; measure with scripts/liveness_probe.py
+    liveness_frames: int = 6
+    liveness_window_s: float = 3.0
 
 
 @dataclass(frozen=True)
@@ -122,7 +127,13 @@ def load_settings() -> Settings:
         decision_cooldown_s=_f("SHS_DECISION_COOLDOWN_S", 10.0),
         min_decision_gap_s=_f("SHS_MIN_DECISION_GAP_S", 2.0),
         hold_timeout_s=_f("SHS_HOLD_TIMEOUT_S", 60.0),
+        liveness=(os.environ.get("SHS_LIVENESS") or "off").strip().lower(),
+        liveness_min_range=_f("SHS_LIVENESS_MIN_RANGE", 0.08),
+        liveness_frames=_i("SHS_LIVENESS_FRAMES", 6),
+        liveness_window_s=_f("SHS_LIVENESS_WINDOW_S", 3.0),
     )
+    if policy.liveness not in ("off", "hold"):
+        raise ValueError("SHS_LIVENESS must be off or hold")
     if not 0 < policy.uncertain_threshold < policy.match_threshold < 1:
         raise ValueError("Require 0 < SHS_UNCERTAIN_THRESHOLD < SHS_MATCH_THRESHOLD < 1")
     return Settings(

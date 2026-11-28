@@ -351,6 +351,7 @@ export interface SettingsDto {
     decision_cooldown_s: number;
     snapshot_retention_days: number;
     decision_authority: string;
+    liveness?: { mode: "off" | "hold"; min_score: number; tested_on_real_camera: boolean };
     security_analysis: string;
   };
 }

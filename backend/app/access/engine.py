@@ -23,6 +23,7 @@ from ..config import AccessPolicy
 from ..db import Database
 from .decision import Decision, Kind, Outcome, _issue
 from .door import VirtualDoor
+from .liveness import check_liveness
 from .settings import AccessSettings
 
 
@@ -50,6 +51,7 @@ class Observation:
     second_similarity: float  # best similarity among *other* members (-1 if none)
     quality_ok: bool
     quality_reason: str | None = None
+    landmarks: tuple | None = None  # SCRFD 5 points for the liveness check (see liveness.py)
 
 
 @dataclass(frozen=True)
@@ -137,12 +139,18 @@ def within_schedule(schedule: dict | None, when: datetime) -> bool:
     return s <= minutes < e if s <= e else (minutes >= s or minutes < e)
 
 
-def evaluate(assessment: Assessment, member: dict | None, when: datetime, face_access_enabled: bool = True) -> Proposal | None:
+def evaluate(assessment: Assessment, member: dict | None, when: datetime, face_access_enabled: bool = True,
+             live: tuple[bool, str] | None = None) -> Proposal | None:
     """Map a recognition assessment to an access outcome. Returns None while still analyzing.
 
     With face_access_enabled=False a recognised, permitted member gets HOLD (homeowner decides) instead of ALLOW.
+    With a liveness result (live=(passed, reason), only when liveness is enabled) a failed or unproven check turns
+    ALLOW into HOLD. Liveness can never turn anything into ALLOW.
     """
     proposal = _evaluate(assessment, member, when)
+    if proposal is not None and proposal.outcome is Outcome.ALLOW and live is not None and not live[0]:
+        return Proposal(Outcome.HOLD, f"{member['name'] if member else 'member'} recognized, but liveness not confirmed ({live[1]}); "
+                        "homeowner approval needed", proposal.member_id, proposal.similarity)
     if proposal is not None and proposal.outcome is Outcome.ALLOW and not face_access_enabled:
         return Proposal(
             Outcome.HOLD,
@@ -209,7 +217,8 @@ class AccessEngine:
         now = self.clock()
         assessment = assess(history, now, self.policy)
         member = self.db.get_member(assessment.member_id) if assessment.member_id is not None else None
-        proposal = evaluate(assessment, member, self.local_time(now), self.settings().face_access_enabled)
+        live = check_liveness(list(history), now, self.policy) if self.policy.liveness == "hold" else None
+        proposal = evaluate(assessment, member, self.local_time(now), self.settings().face_access_enabled, live)
         if proposal is None:
             return assessment, None
         key = (camera_id, track_id)

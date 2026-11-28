@@ -432,6 +432,7 @@ function SystemCard({ ctx, theme, onThemeChange }: { ctx: Ctx; theme: Theme; onT
     ["HOLD expires after", durationText(y.hold_timeout_s)],
     ["Decision cooldown", durationText(y.decision_cooldown_s)],
     ["Snapshots kept", `${y.snapshot_retention_days} days`],
+    ["Liveness check", y.liveness?.mode === "hold" ? `On (HOLD if not proven)` : "Off (not tested on this camera)"],
   ] : [];
   return (
     <SCard cls="st-system-card" icon="settings" title="System & Appearance" delay={220} ctx={ctx}>

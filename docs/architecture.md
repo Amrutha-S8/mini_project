@@ -67,6 +67,15 @@ Enforced by tests (`tests/test_door_and_architecture.py`, `tests/test_security_a
 writes `access_decisions` or calls `unlock(`; the seal cannot be passed or copied; analysis, analytics, feed,
 notifier and preferences import neither the engine nor the door and write no decisions; no AI/LLM library is used.
 
+## Liveness (Stage 8, off by default)
+
+`access/liveness.py`, applied inside AccessEngine. Planar parallax from SCRFD's 5 landmarks: a photo or screen is
+flat, so one homography fitted on the eyes and mouth corners predicts the nose; a real head that turns moves the
+nose off that prediction. Score = 75th percentile over frame pairs in 3 s, needs 6 frames with eyes ≥ 25 px apart.
+`SHS_LIVENESS=hold`: failed or unproven liveness turns an automatic ALLOW into HOLD; it can never create an ALLOW,
+and DENY/HOLD are unchanged. Tested on simulated landmark tracks only (`tests/test_liveness.py`); the threshold is
+measured on the real camera with `scripts/liveness_probe.py`. Does not stop video replays, masks or curved prints.
+
 ## Enrolment
 
 Members are enrolled **only** by an admin action with an explicit member: the Add/Edit Member photo (upload or
