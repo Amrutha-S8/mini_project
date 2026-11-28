@@ -361,3 +361,87 @@ export interface TestNotificationResult {
   errors?: string[];
   channels: { whatsapp: boolean; sms: boolean };
 }
+
+/* ---------- AI Security Intelligence (advisory only) ---------- */
+export type AiRisk = "low" | "medium" | "high";
+export type AiStatus = "running" | "completed" | "fallback" | "failed";
+
+export interface AiSource {
+  n: number;
+  source: string;
+  title: string;
+  heading: string;
+  kind: string;
+  score?: number;
+}
+
+export interface AiToolCall {
+  tool: string;
+  ok: boolean;
+  ms: number;
+  result: string;
+}
+
+export interface AiInvestigation {
+  id: number;
+  created_at: number;
+  finished_at: number | null;
+  trigger: "auto" | "manual";
+  fingerprint: string | null;
+  event_id: number | null;
+  finding_kind: string | null;
+  title: string;
+  rule_severity: FindingSeverity | null;
+  risk: AiRisk | null;
+  status: AiStatus;
+  summary: string | null;
+  explanation: string | null;
+  recommendation: string | null;
+  evidence: { event_ids?: number[]; decision_ids?: number[]; cited_events?: number[] };
+  sources: { items?: AiSource[]; cited?: number[] };
+  tools: AiToolCall[];
+  flags: { instruction_like_text?: string[]; instruction_like_text_in_sources?: string[] };
+  model: string | null;
+  error: string | null;
+  review_state: "open" | "reviewed" | "dismissed";
+}
+
+export interface AiReport {
+  id: number;
+  created_at: number;
+  period: "daily" | "weekly";
+  since: number;
+  until: number;
+  trigger: "auto" | "manual";
+  status: AiStatus;
+  text: string | null;
+  sources: AiSource[] | null;
+  model: string | null;
+  error: string | null;
+}
+
+export interface IntelStatusDto {
+  advisory_only: true;
+  llm: { configured: boolean; reason?: string; model?: string; provider?: string; local?: boolean; embedding_model?: string | null; last_ok?: number | null; last_error?: string | null };
+  knowledge_base: { documents: number; chunks: number; indexed_at: number | null; embedder: string | null; embed_error: string | null; by_kind: Record<string, number> };
+  retrieval_eval: { cases: number; hit_at_1: number; hit_at_3: number; mrr: number } | null;
+  auto_investigate: boolean;
+  daily_report_hour: number;
+  investigations: { total: number; model: number; fallback: number; failed: number; last_at: number | null };
+  queue: number;
+}
+
+export interface AuditRow {
+  id: number;
+  created_at: number;
+  actor: string;
+  action: string;
+  target: string | null;
+  outcome: "ok" | "refused" | "error";
+  detail: string | null;
+}
+
+export interface SystemLogsDto {
+  audit: AuditRow[];
+  system: { id: number; created_at: number; type: string; severity: string; message: string }[];
+}

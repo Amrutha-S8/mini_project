@@ -17,6 +17,10 @@ import type {
   CameraPrefsDto,
   TestNotificationResult,
   SystemStatusDto,
+  AiInvestigation,
+  AiReport,
+  IntelStatusDto,
+  SystemLogsDto,
 } from "./types";
 import { getAdminToken, requestAdminToken, setAdminToken } from "./admin";
 
@@ -174,6 +178,16 @@ export const api = {
   adminCheck: () => admin<{ ok: true }>("GET", "/api/settings/admin-check"),
   lockDoor: () => admin<DoorDto>("POST", "/api/door/lock", { reason: "from Settings" }),
   testNotification: () => admin<TestNotificationResult>("POST", "/api/notifications/test"),
+  systemLogs: () => admin<SystemLogsDto>("GET", "/api/system/logs?limit=100"),
+
+  // AI Security Intelligence (advisory: explains findings, never decides access)
+  intelStatus: (signal?: AbortSignal) => get<IntelStatusDto>("/api/intel/status", signal),
+  investigations: (q: { eventId?: number; limit?: number } = {}, signal?: AbortSignal) =>
+    get<{ items: AiInvestigation[] }>(`/api/intel/investigations?limit=${q.limit ?? 50}${q.eventId ? `&event_id=${q.eventId}` : ""}`, signal).then((r) => r.items),
+  investigate: (target: { fingerprint?: string; event_id?: number }) => admin<AiInvestigation>("POST", "/api/intel/investigations", target),
+  reviewInvestigation: (id: number, review_state: AiInvestigation["review_state"]) => admin<AiInvestigation>("PATCH", `/api/intel/investigations/${id}`, { review_state }),
+  reports: (signal?: AbortSignal) => get<{ items: AiReport[] }>("/api/intel/reports?limit=10", signal).then((r) => r.items),
+  makeReport: (period: AiReport["period"]) => admin<AiReport>("POST", "/api/intel/reports", { period }),
 };
 
 /**

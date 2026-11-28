@@ -26,6 +26,8 @@ import type {
 import { clearRouteQuery, useClock, useRouteQuery } from "../lib/hooks";
 import { Card, CardTitle, errText } from "../access/shared";
 import { AdminTokenDialog, Modal, Toasts, useToasts } from "../access/ui";
+import { AiLine, InvestigationPanel, ReportsPanel, useInvestigations } from "../events/intel";
+import type { AiInvestigation } from "../api/types";
 import { BADGE_COLOR, eventRow, fmtEventTime, fmtFull, pageWindow, pct, SEVERITY_COLOR, TABS, type StatusBadge } from "../events/logic";
 
 const PAGE_SIZE = 7;
@@ -130,6 +132,8 @@ export function SecurityEvents() {
   const [findingsOpen, setFindingsOpen] = useState(false);
   const toasts = useToasts();
   const d = useSecurityData(range, category, member, page);
+  const intel = useInvestigations(d.tick, !d.error);
+  const aiError = (msg: string) => toasts.push("bad", `AI investigation: ${msg}`, 8000);
 
   // links from the bell, Page 3 and elsewhere: ?event=<id>, ?tab=<category>, ?member=<id|unknown>
   useEffect(() => {
@@ -165,13 +169,14 @@ export function SecurityEvents() {
       <StatCards summary={d.summary} error={d.error} />
       <EventsTable list={d.list} error={d.error} page={page} onPage={setPage} onOpen={setDetail} category={category}
         member={member} members={d.members} onMember={(m) => { setMember(m); setPage(1); }} />
-      <AnalysisCard analysis={d.analysis} error={d.error} range={range} onDetails={() => setFindingsOpen(true)} onOpen={setDetail} />
+      <AnalysisCard analysis={d.analysis} error={d.error} range={range} onDetails={() => setFindingsOpen(true)} onOpen={setDetail} latest={intel.latest} />
 
       {findingsOpen && d.analysis && (
-        <FindingsDialog analysis={d.analysis} onClose={() => setFindingsOpen(false)} onOpen={(id) => { setFindingsOpen(false); setDetail(id); }} />
+        <FindingsDialog analysis={d.analysis} onClose={() => setFindingsOpen(false)} onOpen={(id) => { setFindingsOpen(false); setDetail(id); }}
+          latest={intel.latest} onChanged={intel.load} onError={aiError} />
       )}
       {detail !== null && (
-        <EventDetailDialog id={detail} tick={d.tick} settings={d.settings} onClose={() => { setDetail(null); clearRouteQuery(); }} onOpen={setDetail}
+        <EventDetailDialog id={detail} tick={d.tick} settings={d.settings} latest={intel.latest} onAiChanged={intel.load} onAiError={aiError} onClose={() => { setDetail(null); clearRouteQuery(); }} onOpen={setDetail}
           onResolved={(msg, tone) => { toasts.push(tone, msg, 8000); d.loadAll(); }} />
       )}
       <AdminTokenDialog />
@@ -363,7 +368,8 @@ function EventsTable({ list, error, page, onPage, onOpen, category, member, memb
 
 const LEVEL_LABEL = { high: "HIGH", medium: "MEDIUM", low: "LOW", none: "NONE" } as const;
 
-function AnalysisCard({ analysis, error, range, onDetails, onOpen }: {
+function AnalysisCard({ analysis, error, range, onDetails, onOpen, latest }: {
+  latest: (fingerprint: string) => AiInvestigation | null;
   analysis: SecurityAnalysisDto | null;
   error: string | null;
   range: SecurityRange;
@@ -378,7 +384,7 @@ function AnalysisCard({ analysis, error, range, onDetails, onOpen }: {
     <Card label="AI security analysis" class="se-ai-card flex min-h-0 flex-col px-14 pt-12 pb-12" delay={180}>
       <div class="flex items-center justify-between">
         <CardTitle icon="sparkles">AI Security Analysis</CardTitle>
-        <span class="se-ai-chip grid h-22 w-22 place-items-center rounded-full text-9 font-bold" title="Local pattern analysis of recorded events">AI</span>
+        <span class="se-ai-chip grid h-22 w-22 place-items-center rounded-full text-9 font-bold" title="Rule-based findings, explained by the AI investigation agent">AI</span>
       </div>
       <div class="mt-10 min-h-0 flex-1 overflow-y-auto pr-2">
         {!a ? (
@@ -393,6 +399,7 @@ function AnalysisCard({ analysis, error, range, onDetails, onOpen }: {
               <Icon name="triangleAlert" size="0.95rem" strokeWidth={2.4} /> {flagged.title}
             </div>
             <p class="m-0 mt-4 line-clamp-3 text-10 leading-snug">{flagged.explanation}</p>
+            <AiLine inv={latest(flagged.fingerprint)} />
           </button>
         ) : (
           <div class="se-ai-alert rounded-8 px-10 py-8" style={{ "--c": SEVERITY_COLOR.none }} data-testid="se-ai-top">
@@ -427,7 +434,7 @@ function AnalysisCard({ analysis, error, range, onDetails, onOpen }: {
           </div>
         )}
       </div>
-      <p class="m-0 mt-6 text-9 leading-snug text-(color:--text-muted)">Advisory only: it flags and explains recorded events. AccessEngine alone decides ALLOW, DENY and HOLD.</p>
+      <p class="m-0 mt-6 text-9 leading-snug text-(color:--text-muted)">Advisory only: rules flag, AI explains. AccessEngine alone decides ALLOW, DENY and HOLD.</p>
       <button type="button" class="am-btn am-btn-primary mt-8 w-full justify-center" disabled={!a} onClick={onDetails}>
         View Details <Icon name="arrowRight" size="0.85rem" strokeWidth={2.4} />
       </button>
@@ -439,13 +446,17 @@ function SeverityTag({ s }: { s: SecurityFinding["severity"] }) {
   return <span class="se-badge inline-flex h-16 items-center rounded-4 px-6 text-9 font-bold uppercase" style={{ "--c": SEVERITY_COLOR[s] }}>{s}</span>;
 }
 
-function FindingsDialog({ analysis, onClose, onOpen }: { analysis: SecurityAnalysisDto; onClose: () => void; onOpen: (eventId: number) => void }) {
+function FindingsDialog({ analysis, onClose, onOpen, latest, onChanged, onError }: {
+  analysis: SecurityAnalysisDto; onClose: () => void; onOpen: (eventId: number) => void;
+  latest: (fingerprint: string) => AiInvestigation | null; onChanged: () => void; onError: (msg: string) => void;
+}) {
   const now = useClock().getTime();
   return (
     <Modal title="AI Security Analysis" icon="sparkles" onClose={onClose} wide>
       <p class="mt-0 mb-10 text-11 leading-relaxed text-(color:--text-muted)">
-        {analysis.method} Threat level: <span class="font-bold" style={{ color: SEVERITY_COLOR[analysis.threat_level] }}>{LEVEL_LABEL[analysis.threat_level]}</span>.
+        <span class="font-semibold">Rules: </span>{analysis.method} Threat level: <span class="font-bold" style={{ color: SEVERITY_COLOR[analysis.threat_level] }}>{LEVEL_LABEL[analysis.threat_level]}</span>.
       </p>
+      <ReportsPanel onError={onError} />
       {analysis.findings.length === 0 ? (
         <p class="m-0 py-8 text-12" role="status">No suspicious patterns in this period. {analysis.summary.total} access attempt(s) were analysed.</p>
       ) : (
@@ -469,6 +480,7 @@ function FindingsDialog({ analysis, onClose, onOpen }: { analysis: SecurityAnaly
                   {f.evidence_events.length > 8 && <span class="text-(color:--text-muted)">+{f.evidence_events.length - 8} more</span>}
                 </div>
               )}
+              <InvestigationPanel inv={latest(f.fingerprint)} fingerprint={f.fingerprint} onOpen={onOpen} onChanged={onChanged} onError={onError} />
             </li>
           ))}
         </ul>
@@ -493,7 +505,10 @@ function decisionLine(d: AccessDecisionRow) {
   return `${d.outcome} · ${d.kind.toLowerCase()} · ${who}`;
 }
 
-function EventDetailDialog({ id, tick, settings, onClose, onOpen, onResolved }: {
+function EventDetailDialog({ id, tick, settings, onClose, onOpen, onResolved, latest, onAiChanged, onAiError }: {
+  latest: (fingerprint: string) => AiInvestigation | null;
+  onAiChanged: () => void;
+  onAiError: (msg: string) => void;
   id: number;
   tick: number;
   settings: AccessSettingsDto | null;
@@ -594,6 +609,7 @@ function EventDetailDialog({ id, tick, settings, onClose, onOpen, onResolved }: 
                         ))}
                       </div>
                     )}
+                    <InvestigationPanel inv={latest(f.fingerprint)} fingerprint={f.fingerprint} onOpen={onOpen} onChanged={onAiChanged} onError={onAiError} />
                   </li>
                 ))}
               </ul>
@@ -604,7 +620,7 @@ function EventDetailDialog({ id, tick, settings, onClose, onOpen, onResolved }: 
                   : "Not flagged by the analysis."}
               </p>
             )}
-            <p class="m-0 mt-4 text-9 text-(color:--text-muted)">The analysis is advisory. It cannot change this decision or unlock the door.</p>
+            <p class="m-0 mt-4 text-9 text-(color:--text-muted)">The rules and the AI investigation are advisory. They cannot change this decision or unlock the door.</p>
           </section>
 
           {det.chain.length > 1 && (

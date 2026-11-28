@@ -1249,6 +1249,11 @@ button.se-ai-alert:hover {
   border-radius: 50%;
   background: #4aa8ff;
 }
+/* AI investigation blocks: cyan-blue, distinct from the rule finding colour above them */
+.se-ai-inv {
+  border: 0.0625rem solid rgba(120, 180, 255, 0.45);
+  background: rgba(40, 110, 220, 0.1);
+}
 .se-hold {
   border: 0.0625rem solid rgba(255, 176, 32, 0.7);
   background: rgba(255, 176, 32, 0.08);

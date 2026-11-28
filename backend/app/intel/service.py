@@ -44,9 +44,13 @@ class IntelService:
 
     # ------------------------------------------------------------ lifecycle
     def start(self) -> None:
-        with self.db.tx() as c:  # jobs interrupted by a restart never finish: say so instead of "running" forever
-            c.execute("UPDATE ai_investigations SET status = 'failed', error = 'interrupted by a backend restart' WHERE status = 'running'")
+        # work interrupted by a restart: investigations are resumed (newest 20), reports are marked failed
+        interrupted = self.db.query("SELECT i.id, i.fingerprint, e.data_json FROM ai_investigations i LEFT JOIN events e ON e.id = i.event_id "
+                                    "WHERE i.status = 'running' ORDER BY i.id DESC")
+        with self.db.tx() as c:
             c.execute("UPDATE ai_reports SET status = 'failed', error = 'interrupted by a backend restart' WHERE status = 'running'")
+            for r in interrupted[20:]:
+                c.execute("UPDATE ai_investigations SET status = 'failed', error = 'interrupted by a backend restart' WHERE id = ?", (r["id"],))
         try:
             st = self.kb.reindex()
             log.info("knowledge base: %d documents, %d chunks (%s)", st["documents"], st["chunks"], st["embedder"])
@@ -56,6 +60,11 @@ class IntelService:
         if self._thread is None:
             self._thread = threading.Thread(target=self._run, name="intel", daemon=True)
             self._thread.start()
+        for r in reversed(interrupted[:20]):
+            # the finding as recorded in its security_alert event: later attempts can merge it into a larger
+            # pattern with another fingerprint, so it may no longer be found by fingerprint alone
+            finding = _finding_from(r["data_json"], r["fingerprint"])
+            self._submit(lambda i=r["id"], fp=r["fingerprint"], f=finding: self._investigate(i, fp, f))
 
     def stop(self) -> None:
         self._stop.set()
@@ -304,6 +313,14 @@ class IntelService:
                                "failed": counts["failed"] or 0, "last_at": counts["last"]},
             "queue": self._q.qsize(),
         }
+
+
+def _finding_from(data_json: str | None, fingerprint: str | None) -> dict | None:
+    try:
+        d = json.loads(data_json or "{}")
+    except ValueError:
+        return None
+    return d if d.get("fingerprint") == fingerprint and d.get("title") and d.get("last_at") else None
 
 
 def _inv(r: dict) -> dict:

@@ -130,6 +130,22 @@ def test_auto_investigation_without_model_is_grounded_fallback(settings, clock):
         assert len(c.get("/api/intel/investigations").json()["items"]) == 1
 
 
+def test_interrupted_investigations_resume_from_the_recorded_finding(settings, clock):
+    app = build(settings, clock)
+    with TestClient(app) as c:
+        burst(app, clock)
+        run(app)
+        inv = c.get("/api/intel/investigations").json()["items"][0]
+        # simulate a restart in the middle of the job, and the finding later growing under another fingerprint
+        app.state.db.query("UPDATE ai_investigations SET status = 'running', fingerprint = 'repeated_denied:999999' WHERE id = ?", (inv["id"],))
+        app.state.db.query("UPDATE events SET data_json = json_set(data_json, '$.fingerprint', 'repeated_denied:999999') WHERE id = ?", (inv["event_id"],))
+    app2 = build(settings, clock)
+    with TestClient(app2) as c:
+        run(app2)
+        again = c.get(f"/api/intel/investigations/{inv['id']}").json()
+        assert again["status"] == "fallback" and again["summary"]
+
+
 # ------------------------------------------------------------------ agent with a (mock) model
 def test_model_answer_is_validated_cited_and_cannot_lower_risk(settings, clock):
     fake = FakeLLM()
