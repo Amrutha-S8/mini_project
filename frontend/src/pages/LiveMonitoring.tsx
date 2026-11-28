@@ -163,7 +163,7 @@ function CameraCard({ cam, rec, videoRef, stageRef, now }: {
       <div class="mt-10 grid grid-cols-5 gap-10">
         <CtlButton icon="play" label="Start" onClick={cam.start} disabled={cam.state.status === "live" || cam.state.status === "starting"} />
         <CtlButton icon="square" label="Stop" onClick={cam.stop} disabled={!live} danger />
-        <CtlButton icon="refreshCw" label="Refresh" onClick={cam.start} />
+        <CtlButton icon="refreshCw" label="Refresh" onClick={cam.start} disabled={cam.state.status === "starting"} />
         <CtlButton icon="scan" label="Full Screen" onClick={fullscreen} disabled={!live} />
         <CtlButton icon="camera" label="Capture" onClick={capture} disabled={!live} title="Save the current frame to your computer" />
       </div>

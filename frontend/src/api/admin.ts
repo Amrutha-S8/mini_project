@@ -20,6 +20,7 @@ let memoryToken: string | null = null;
 
 export function setAdminToken(token: string | null) {
   memoryToken = token;
+  if (token) readsDeclined = false;
   try {
     if (token) sessionStorage.setItem(KEY, token);
     else sessionStorage.removeItem(KEY);
@@ -36,6 +37,14 @@ export interface TokenRequest {
 }
 
 let pending: TokenRequest | null = null;
+let pendingPromise: Promise<string | null> | null = null;
+/** The user cancelled the token prompt for background reads: do not ask again for reads in this tab
+ * (a change, or Settings → Enter token…, still asks). */
+let readsDeclined = false;
+export const readPromptDeclined = () => readsDeclined;
+export function declineReadPrompt() {
+  readsDeclined = true;
+}
 const listeners = new Set<(r: TokenRequest | null) => void>();
 
 export function onTokenRequest(fn: (r: TokenRequest | null) => void): () => void {
@@ -47,12 +56,15 @@ export function onTokenRequest(fn: (r: TokenRequest | null) => void): () => void
 /** Ask the user for the token. Resolves null if they cancel (or no dialog is mounted). */
 export function requestAdminToken(reason: TokenRequest["reason"]): Promise<string | null> {
   if (listeners.size === 0) return Promise.resolve(null);
-  return new Promise((resolve) => {
-    pending?.resolve(null);
+  // one dialog at a time: a second request (e.g. a background read during a change) shares the open dialog
+  // instead of cancelling it
+  if (pendingPromise) return pendingPromise;
+  pendingPromise = new Promise((resolve) => {
     pending = {
       reason,
       resolve: (t) => {
         pending = null;
+        pendingPromise = null;
         listeners.forEach((l) => l(null));
         if (t) setAdminToken(t);
         resolve(t);
@@ -60,4 +72,5 @@ export function requestAdminToken(reason: TokenRequest["reason"]): Promise<strin
     };
     listeners.forEach((l) => l(pending));
   });
+  return pendingPromise;
 }

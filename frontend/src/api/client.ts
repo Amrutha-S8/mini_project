@@ -23,7 +23,7 @@ import type {
   SystemLogsDto,
   SystemHealthDto,
 } from "./types";
-import { getAdminToken, requestAdminToken, setAdminToken } from "./admin";
+import { declineReadPrompt, getAdminToken, readPromptDeclined, requestAdminToken, setAdminToken } from "./admin";
 
 /**
  * Backend base URL.
@@ -67,11 +67,13 @@ async function readFetch(path: string, accept: string, signal?: AbortSignal): Pr
   return res;
 }
 
-let readTokenAsk: Promise<string | null> | null = null;
-function requestReadToken(): Promise<string | null> {
-  // many reads fail at once on a phone: ask once, share the answer
-  readTokenAsk ??= requestAdminToken("missing").finally(() => window.setTimeout(() => (readTokenAsk = null), 1000));
-  return readTokenAsk;
+async function requestReadToken(): Promise<string | null> {
+  // many reads fail at once on a phone: requestAdminToken shares one dialog. After Cancel, background polls
+  // must not open it again every few seconds.
+  if (readPromptDeclined()) return null;
+  const t = await requestAdminToken("missing");
+  if (!t) declineReadPrompt();
+  return t;
 }
 
 /** Image endpoints (snapshots, member photos) as a URL an <img> can show: a blob URL when a token must be sent. */
@@ -278,6 +280,7 @@ export function subscribeEvents(onEvent: (e: EventDto) => void, onState: (connec
   return () => {
     closed = true;
     window.clearTimeout(timer);
+    if (ws) ws.onclose = ws.onmessage = ws.onopen = null; // no state changes from a socket this subscriber has dropped
     ws?.close();
   };
 }

@@ -20,6 +20,7 @@ export function useCamera(videoRef: { current: HTMLVideoElement | null }) {
   const [state, setState] = useState<CameraState>(initial);
   const streamRef = useRef<MediaStream | null>(null);
   const frames = useRef(0);
+  const gen = useRef(0); // each start()/stop() call; a slower, older start() must not keep a stream
 
   const release = () => {
     streamRef.current?.getTracks().forEach((t) => t.stop());
@@ -28,6 +29,7 @@ export function useCamera(videoRef: { current: HTMLVideoElement | null }) {
   };
 
   const start = useCallback(async () => {
+    const my = ++gen.current;
     release();
     setState((s) => ({ ...s, status: "starting", error: null }));
     try {
@@ -38,6 +40,10 @@ export function useCamera(videoRef: { current: HTMLVideoElement | null }) {
         // camera chosen on the Settings page (falls back to the default camera if it is not connected)
         video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 }, ...(getCameraDevice() ? { deviceId: { ideal: getCameraDevice() } } : {}) },
       });
+      if (my !== gen.current) {
+        stream.getTracks().forEach((t) => t.stop()); // superseded by a newer Start/Refresh/Stop or unmount: turn the camera off
+        return;
+      }
       streamRef.current = stream;
       const track = stream.getVideoTracks()[0];
       track.addEventListener("ended", () =>
@@ -56,12 +62,14 @@ export function useCamera(videoRef: { current: HTMLVideoElement | null }) {
         label: track.label || "Camera",
       });
     } catch (e) {
+      if (my !== gen.current) return; // an older attempt failing must not stop the newer stream
       release();
       setState((s) => ({ ...s, status: "error", fps: 0, error: describeCameraError(e) }));
     }
   }, []);
 
   const stop = useCallback(() => {
+    gen.current++;
     release();
     setState((s) => ({ ...s, status: "stopped", fps: 0 }));
   }, []);
@@ -100,7 +108,10 @@ export function useCamera(videoRef: { current: HTMLVideoElement | null }) {
     };
   }, [state.status]);
 
-  useEffect(() => release, []);
+  useEffect(() => () => {
+    gen.current++;
+    release();
+  }, []);
 
   return { state, start, stop };
 }

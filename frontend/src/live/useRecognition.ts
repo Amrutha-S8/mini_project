@@ -129,6 +129,7 @@ export function useRecognition(videoRef: { current: HTMLVideoElement | null }, a
       window.clearInterval(sendTimer);
       window.clearInterval(fpsTimer);
       window.clearTimeout(reconnectTimer);
+      if (ws) ws.onclose = ws.onmessage = ws.onopen = null; // its late close event must not mark the next socket offline
       ws?.close();
     };
   }, [active]);

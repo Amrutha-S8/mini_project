@@ -13,12 +13,16 @@ export function Modal({ title, icon, onClose, children, wide = false, busy = fal
   busy?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const live = useRef({ busy, onClose });
+  live.current = { busy, onClose };
+  // once per dialog: focus the first field, and give focus back to the opener when it closes
+  // (was re-run whenever `busy` changed, which lost the opener and kept a stale onClose)
   useEffect(() => {
     const prev = document.activeElement as HTMLElement | null;
     const first = ref.current?.querySelector<HTMLElement>("input, select, textarea, button:not([data-close])");
     first?.focus();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !busy) onClose();
+      if (e.key === "Escape" && !live.current.busy) live.current.onClose();
       if (e.key === "Tab" && ref.current) {
         const items = [...ref.current.querySelectorAll<HTMLElement>("button, input, select, textarea, [tabindex='0']")].filter((x) => !x.hasAttribute("disabled"));
         if (!items.length) return;
@@ -35,9 +39,9 @@ export function Modal({ title, icon, onClose, children, wide = false, busy = fal
     document.addEventListener("keydown", onKey);
     return () => {
       document.removeEventListener("keydown", onKey);
-      prev?.focus?.();
+      if (prev?.isConnected) prev.focus?.();
     };
-  }, [busy]);
+  }, []);
   return (
     <div class="am-overlay fixed inset-0 z-50 grid place-items-center p-16" onMouseDown={(e) => e.target === e.currentTarget && !busy && onClose()}>
       <div ref={ref} role="dialog" aria-modal="true" aria-label={title} class={`am-dialog pop glass-card w-full rounded-14 p-18 ${wide ? "max-w-640" : "max-w-460"}`}>

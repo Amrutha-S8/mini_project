@@ -54,16 +54,22 @@ function useSecurityData(range: SecurityRange, category: SecurityCategory, membe
   const q = useRef({ range, category, member, page, search, win });
   q.current = { range, category, member, page, search, win };
 
+  // responses can arrive out of order: only the newest request for each part may update the page
+  const seq = useRef({ list: 0, totals: 0 });
   const loadList = useCallback(async () => {
     const c = q.current;
-    setList(await api.securityEvents({ range: c.range, category: c.category, member: c.member || undefined, q: c.search, window: c.win, page: c.page, pageSize: PAGE_SIZE }));
+    const my = ++seq.current.list;
+    const page = await api.securityEvents({ range: c.range, category: c.category, member: c.member || undefined, q: c.search, window: c.win, page: c.page, pageSize: PAGE_SIZE });
+    if (my === seq.current.list) setList(page);
   }, []);
   const loadAll = useCallback(async () => {
     const c = q.current;
+    const my = ++seq.current.totals;
+    const fresh = <T,>(set: (v: T) => void) => (v: T) => { if (my === seq.current.totals) set(v); };
     const results = await Promise.allSettled([
       loadList(),
-      api.securitySummary(c.range, undefined, c.win).then(setSummary),
-      api.securityAnalysis(c.range, undefined, c.win).then(setAnalysis),
+      api.securitySummary(c.range, undefined, c.win).then(fresh(setSummary)),
+      api.securityAnalysis(c.range, undefined, c.win).then(fresh(setAnalysis)),
       api.members().then(setMembers),
       api.accessSettings().then(setSettings),
       api.status().then(setStatus),
@@ -215,7 +221,8 @@ function WindowDialog({ initial, onClose, onApply }: { initial: TimeWindow | nul
   const [to, setTo] = useState(initial?.to ? toLocalInput(initial.to) : "");
   const f = from ? new Date(from).getTime() / 1000 : NaN;
   const t = to ? new Date(to).getTime() / 1000 : null;
-  const err = !Number.isFinite(f) ? "Choose a start date and time." : t !== null && t <= f ? "The end must be after the start."
+  const err = !Number.isFinite(f) ? "Choose a start date and time." : f > now ? "The start must be in the past."
+    : t !== null && t <= f ? "The end must be after the start."
     : (t ?? now) - f > 400 * 86400 ? "At most 400 days." : null;
   return (
     <Modal title="Custom date and time" icon="clock" onClose={onClose}>
@@ -599,7 +606,11 @@ function EventDetailDialog({ id, tick, settings, onClose, onOpen, onResolved, la
   const [busy, setBusy] = useState(false);
   const [imgOk, setImgOk] = useState(true);
 
-  const load = useCallback(() => api.securityEvent(id).then((r) => { setDet(r); setErr(null); }, (e) => setErr(errText(e))), [id]);
+  const current = useRef(id);
+  current.current = id;
+  const load = useCallback(() => api.securityEvent(id).then(
+    (r) => { if (current.current === id) { setDet(r); setErr(null); } },
+    (e) => { if (current.current === id) setErr(errText(e)); }), [id]);
   useEffect(() => { setDet(null); setImgOk(true); load(); }, [id]);
   useEffect(() => { if (tick) load(); }, [tick]);
 

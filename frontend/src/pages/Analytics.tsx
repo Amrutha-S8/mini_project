@@ -41,7 +41,9 @@ function useAnalytics(range: SecurityRange) {
           setError(null);
         }
       },
-      (e) => setError(errText(e)),
+      (e) => {
+        if (r.current === want) setError(errText(e)); // a failure for a range the user already left must not hide the new one
+      },
     );
   }, []);
   useEffect(() => {

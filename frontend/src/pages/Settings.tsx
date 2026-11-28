@@ -51,7 +51,7 @@ function useSettingsData() {
         window.clearTimeout(timer);
         timer = window.setTimeout(load, 300);
       },
-      (connected) => (connected ? load() : setError("Backend offline")),
+      (connected) => (connected ? load() : setError((x) => x ?? "Backend offline")),
     );
     const poll = window.setInterval(load, 5000); // camera frame counts and door countdown
     return () => {
@@ -410,7 +410,8 @@ function AdminCard({ ctx, onVerify, onForget }: { ctx: Ctx; onVerify: () => void
             }}>Forget</button>
           </span>
         ) : (
-          <button type="button" class="am-btn am-btn-sm shrink-0" disabled={!a || ctx.locked || ctx.busy === "verify"} onClick={onVerify}>Enter token…</button>
+          // enabled without loaded settings: after a cancelled prompt the reads fail (401) and this is the way back
+          <button type="button" class="am-btn am-btn-sm shrink-0" disabled={ctx.locked || ctx.busy === "verify"} onClick={onVerify}>Enter token…</button>
         )}
       </Row>
       <Row title="Other devices" testid="st-remote"
