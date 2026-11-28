@@ -30,6 +30,14 @@ class CameraService:
         self.snapshots_dir = snapshots_dir
         self.clock = clock
         self.active: dict[str, "CameraSession"] = {}
+        self.latest: dict[str, tuple[float, bytes]] = {}  # newest JPEG per camera, for the authenticated MJPEG view
+
+    def latest_frame(self, camera_id: str, max_age_s: float = 5.0) -> tuple[float, bytes] | None:
+        """The newest frame if the camera is still live; None for a stopped or stale camera."""
+        cur = self.latest.get(camera_id)
+        if cur is None or self.clock() - cur[0] > max_age_s or not any(s.camera_id == camera_id for s in self.active.values()):
+            return None
+        return cur
 
     def open(self, camera_id: str, info: dict) -> "CameraSession":
         s = CameraSession(self, camera_id, info)
@@ -77,6 +85,7 @@ class CameraSession:
         self.frames += 1
         now = svc.clock()
         self.last_frame_at = now
+        svc.latest[self.camera_id] = (now, jpeg)
         analyzer, reason = svc.analyzer_state()
         if analyzer is None:
             return {"type": "detections", "seq": seq, "vision": {"ready": False, "reason": reason}, "faces": [], "latency_ms": 0}

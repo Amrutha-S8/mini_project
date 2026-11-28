@@ -88,6 +88,15 @@ medium/high findings once as `security_alert` events; `high` ones are also sent 
 | Door unlocked by manual override | low | every manual override |
 | WhatsApp/SMS not set up | low | alerts recorded as not sent |
 
+## Camera view (MJPEG) and network
+
+| Method | Path | Auth | Notes |
+|---|---|---|---|
+| POST | `/api/camera/stream-ticket?camera_id=front-door` | admin | `{ticket, expires_at, url, live}`; ticket = HMAC, 60 s to start, one camera |
+| GET | `/api/camera/{id}/stream.mjpg?ticket=` | ticket (always, also on the laptop) | `multipart/x-mixed-replace`; newest frames from Live Monitoring at the configured fps; max 3 viewers, 10 min; 409 when the camera is not streaming; wrong tickets count toward the token throttle; `ticket=` is redacted from logs |
+
+HTTPS: `python scripts/serve.py` with `SHS_SSL_CERTFILE`/`SHS_SSL_KEYFILE` (see `scripts/make_cert.py`).
+
 ## AI Security Intelligence (advisory only)
 
 | Method | Path | Auth | Notes |

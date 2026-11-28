@@ -177,6 +177,9 @@ export const api = {
   updateAlertPrefs: (changes: Partial<Omit<AlertPrefsDto, "levels" | "cooldown_seconds_range">>) => admin<AlertPrefsDto>("PATCH", "/api/settings/alerts", changes),
   updateCameraPrefs: (changes: { frame_rate: number }) => admin<CameraPrefsDto>("PATCH", "/api/settings/camera", changes),
   adminCheck: () => admin<{ ok: true }>("GET", "/api/settings/admin-check"),
+  door: (signal?: AbortSignal) => get<DoorDto>("/api/door", signal),
+  /** Short-lived ticket for the read-only MJPEG camera view (admin token required, also on this computer). */
+  streamTicket: (cameraId = "front-door") => admin<{ ticket: string; expires_at: number; url: string; live: boolean }>("POST", `/api/camera/stream-ticket?camera_id=${encodeURIComponent(cameraId)}`),
   lockDoor: () => admin<DoorDto>("POST", "/api/door/lock", { reason: "from Settings" }),
   testNotification: () => admin<TestNotificationResult>("POST", "/api/notifications/test"),
   systemHealth: (signal?: AbortSignal) => get<SystemHealthDto>("/api/system/health", signal),

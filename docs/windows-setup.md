@@ -300,6 +300,30 @@ When you have a Twilio account, fill `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, 
 *Delivered* (confirmed), *Sent, delivery not confirmed*, or *Failed* with Twilio's error code. If WhatsApp fails,
 SMS is tried. A Twilio WhatsApp sandbox only delivers to numbers that joined it.
 
+## Later: phone or tablet on the home network (HTTPS)
+
+1. Find the laptop's address: `ipconfig` → "IPv4 Address", e.g. `192.168.1.20`.
+2. Make a certificate: `python scripts\make_cert.py 192.168.1.20` (writes `backend\certs\`; keep `shs-key.pem` private).
+3. In `backend\.env` add:
+   ```
+   SHS_BIND_HOST=0.0.0.0
+   SHS_SSL_CERTFILE=certs/shs-cert.pem
+   SHS_SSL_KEYFILE=certs/shs-key.pem
+   SHS_ALLOWED_HOSTS=127.0.0.1,localhost,192.168.1.20
+   SHS_ALLOWED_ORIGINS=https://127.0.0.1:8000,https://localhost:8000,https://192.168.1.20:8000
+   ```
+4. Start with `python scripts\serve.py` (instead of the uvicorn command). It prints `https://0.0.0.0:8000`.
+5. Allow it through Windows Firewall when asked (Private networks only).
+6. On the phone open `https://192.168.1.20:8000`. The browser warns about the self-signed certificate; accept it for
+   this site (or install `certs\shs-cert.pem` as a trusted certificate). For no warning, use mkcert instead:
+   `mkcert -install` then `mkcert 192.168.1.20 localhost 127.0.0.1` and point the two `.env` lines at its files.
+7. The phone asks for the admin token on the first page that needs it. Every request from the phone needs it.
+8. Check Settings → System & Appearance → Network: it should say **HTTPS** and "LAN access on: 192.168.1.20".
+
+The phone cannot use its own camera for recognition here: the laptop's Live Monitoring tab runs the webcam. To watch
+the entrance camera from the phone, an app or the 3D scene asks `POST /api/camera/stream-ticket` (admin token) and
+shows the returned MJPEG URL in an `<img>`. The ticket is valid for 60 seconds; a stream lasts at most 10 minutes.
+
 ## Later: AI explanations (optional)
 
 Without this, Security Events still shows every finding and a rule-based summary for each one.

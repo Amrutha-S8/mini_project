@@ -21,7 +21,7 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request,
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import photos
@@ -30,6 +30,7 @@ from .access.door import VirtualDoor
 from .access.engine import AccessEngine, HoldError, OverrideError
 from .access.settings import AccessSettings, AccessSettingsStore, SettingsError
 from .camera import CameraService
+from .streaming import BOUNDARY, StreamTickets, Viewers, mjpeg
 from .security import analytics, feed
 from .security.analysis import SecurityAnalyzer, attempt_counts
 from .config import Settings, load_settings
@@ -55,7 +56,7 @@ if not log.handlers:
     log.propagate = False
 API_VERSION = "1.0"
 
-_TOKEN_IN_TEXT = re.compile(r"(token=)[^&\s\"']+", re.IGNORECASE)
+_TOKEN_IN_TEXT = re.compile(r"((?:token|ticket)=)[^&\s\"']+", re.IGNORECASE)
 
 
 class _RedactTokens(logging.Filter):
@@ -66,7 +67,7 @@ class _RedactTokens(logging.Filter):
             msg = record.getMessage()
         except Exception:
             return True
-        if "token=" in msg.lower():
+        if "token=" in msg.lower() or "ticket=" in msg.lower():
             record.msg, record.args = _TOKEN_IN_TEXT.sub(r"\1[redacted]", msg), ()
         return True
 
@@ -838,6 +839,37 @@ def create_app(
     register_intel(app, intel, require_admin, require_reader, lambda r: f"admin@{_client(r)}")
 
     started_at = clock()
+    tickets, viewers = StreamTickets(clock), Viewers()
+    _CAM_ID = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+
+    @app.post("/api/camera/stream-ticket", dependencies=[Depends(require_admin)])
+    def stream_ticket(camera_id: str = Query("front-door", max_length=40)):
+        """Short-lived ticket for the MJPEG view (an <img> cannot send the Authorization header)."""
+        if not _CAM_ID.match(camera_id):
+            raise HTTPException(422, "invalid camera id")
+        t, exp = tickets.issue(camera_id)
+        return {"ticket": t, "expires_at": exp, "url": f"/api/camera/{camera_id}/stream.mjpg?ticket={t}",
+                "live": camera.latest_frame(camera_id) is not None}
+
+    @app.get("/api/camera/{camera_id}/stream.mjpg")
+    def camera_stream(camera_id: str, request: Request, ticket: str = Query("", max_length=300), frames: Optional[int] = Query(None, ge=1, le=100)):
+        """Read-only MJPEG of the frames Live Monitoring sends. Always needs a valid ticket, also from this computer."""
+        host = _client(request)
+        if throttle.blocked(host):
+            raise HTTPException(429, "too many wrong tokens; try again in a few minutes")
+        if not _CAM_ID.match(camera_id) or not tickets.check(ticket, camera_id):
+            if ticket:
+                _bad_token(host)
+            raise HTTPException(401, "valid stream ticket required (POST /api/camera/stream-ticket with the admin token)")
+        if camera.latest_frame(camera_id) is None:
+            raise HTTPException(409, "camera is not streaming: start it in Live Monitoring on the laptop")
+        if not viewers.acquire():
+            raise HTTPException(429, "too many viewers")
+        audit(db, f"viewer@{host}", "camera_stream", target=camera_id, clock=clock)
+        fps = float(camera_prefs.get().frame_rate)
+        return StreamingResponse(mjpeg(lambda: camera.latest_frame(camera_id), fps, viewers, limit=frames),
+                                 media_type=f"multipart/x-mixed-replace; boundary={BOUNDARY}",
+                                 headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
     @app.get("/api/system/health", dependencies=[Depends(require_reader)])
     def system_health(request: Request):
