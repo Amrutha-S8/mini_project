@@ -77,3 +77,16 @@ def test_no_admin_token_disables_changes(make_settings, clock):
     with TestClient(app) as c:
         r = c.patch("/api/settings/alerts", json={}, headers=ADMIN)
         assert r.status_code == 503 and "SHS_ADMIN_TOKEN" in r.json()["detail"]
+
+
+def test_requests_through_the_public_address_are_never_local(make_settings, clock):
+    """A tunnel on this laptop connects from 127.0.0.1; requests arriving with the public Host must still need the token."""
+    app = make(make_settings, clock, public_base_url="https://door.example.net",
+               allowed_hosts=("127.0.0.1", "localhost", "testserver", "door.example.net"))
+    with TestClient(app) as c:
+        assert c.get("/api/members").status_code == 200  # Host: testserver, from this computer
+        assert c.get("/api/members", headers={"host": "door.example.net"}).status_code == 401
+        assert c.get("/api/members", headers={"host": "door.example.net", **ADMIN}).status_code == 200
+        with pytest.raises(Exception):
+            with c.websocket_connect("/ws/events", headers={"host": "door.example.net", **ORIGIN}) as ws:
+                ws.receive_json()

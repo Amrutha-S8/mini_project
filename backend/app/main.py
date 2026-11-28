@@ -12,6 +12,7 @@ import re
 import struct
 import threading
 import time
+from urllib.parse import urlparse
 from contextlib import asynccontextmanager
 from typing import Callable, List, Optional
 
@@ -325,9 +326,17 @@ def create_app(
         if request.method != "GET":  # audit trail of every authorised admin change (no bodies, no tokens)
             audit(db, f"admin@{host}", f"{request.method} {request.url.path}", clock=clock)
 
+    public_host = urlparse(settings.public_base_url).hostname if settings.public_base_url else None
+
+    def _via_public_address(conn) -> bool:
+        """A request that arrived through the public https address (e.g. a tunnel running on this laptop) comes from
+        the internet even though the tunnel connects from 127.0.0.1: never treat it as this computer."""
+        return bool(public_host) and (conn.headers.get("host") or "").split(":")[0].lower() == public_host.lower()
+
     def require_reader(request: Request):
         """Read access: same-machine clients, or anyone presenting the admin token."""
-        if _loopback(request.client.host if request.client else None) or _token_ok(request.headers.get("authorization")):
+        local = _loopback(request.client.host if request.client else None) and not _via_public_address(request)
+        if local or _token_ok(request.headers.get("authorization")):
             return
         raise HTTPException(401, "token required for remote clients")
 
@@ -336,7 +345,7 @@ def create_app(
         if origin is not None and origin not in settings.allowed_origins:
             return False  # blocks cross-site WebSocket hijacking from other web pages
         host = ws.client.host if ws.client else None
-        if _loopback(host):
+        if _loopback(host) and not _via_public_address(ws):
             return True
         token = ws.query_params.get("token")
         if not token or throttle.blocked(_client(ws)):
