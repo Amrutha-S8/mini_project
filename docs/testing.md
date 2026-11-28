@@ -1,4 +1,4 @@
-# Testing report (28 Nov 2026, after Stage 10)
+# Testing report (28 Nov 2026, final verification)
 
 Environment: Linux sandbox, Python 3.11, headless Chromium with a fake camera. No PyPI (no numpy, OpenCV, ONNX
 Runtime), no internet, no webcam, no Twilio account, no language model. Everything marked MOCK below is a test
@@ -8,9 +8,9 @@ double that lives only under `backend/tests/` or `frontend/scripts/`.
 
 | Suite | Command | Result |
 |---|---|---|
-| Backend unit + API + database + security | `python -m pytest -q tests` | 200 passed, 1 skipped (`test_vision_runtime.py`: needs the real models) |
+| Backend unit + API + database + security | `python -m pytest -q tests` | 205 passed, 1 skipped (`test_vision_runtime.py`: module skipped, needs numpy/OpenCV/ONNX Runtime and the models). 15 consecutive full runs without a failure after the last fix |
 | of which AI Security Intelligence | `tests/test_intel.py` | 23 passed |
-| of which networking / search / notifications / anomaly / liveness / final audit | `test_network`, `test_security_search`, `test_notify_reliability`, `test_anomaly`, `test_liveness`, `test_final_audit` | 10 / 4 / 11 / 7 / 8 / 4 passed |
+| of which networking / search / notifications / anomaly / liveness / final audit | `test_network`, `test_security_search`, `test_notify_reliability`, `test_anomaly`, `test_liveness`, `test_final_audit` | 12 / 4 / 13 / 7 / 9 / 4 passed |
 | Frontend type check | `bunx tsc --noEmit --noUnusedLocals` | clean |
 | Frontend unit (incl. 3D scene state) | `bun test tests` | 79 passed |
 | Dashboard / Access Management / Security Events / Analytics / Settings (browser, real backend) | `.vt` suites | 22/22, 31/31, 38/38, 77/77, 51/51 |
@@ -49,3 +49,15 @@ Real webcam; model loading and real recognition; threshold calibration; liveness
 and phone screen (`scripts/liveness_probe.py`); a real language model (Ollama or cloud) and neural embeddings;
 WhatsApp/SMS delivery (and snapshot media through a public https address); a real phone on the home network;
 the full Windows install.
+
+## Final verification additions
+
+* ZIP rehearsal (`.vt/zip_rehearsal.sh`): the ZIP is extracted into an empty folder and only that copy is used.
+  Tests 205 passed / 1 skipped, first start creates `data/shs.db`, the admin token from the copied `.env` works,
+  `/` and all four referenced files are served (200), no members or fabricated events exist on first start.
+* Intermittent failure investigated: `test_search_text_is_data_not_sql_or_wildcards` failed about 1 in 8 runs
+  because the notifier thread recorded an "alert not sent" event between two counts. Fixed by waiting for the
+  notifier (`Notifier.wait_idle`), not by loosening the assertion.
+* Status sets used for Twilio messages: delivered/read = delivered, sent = sent (not confirmed),
+  failed/undelivered/canceled = failed; queued/accepted/sending = waiting. Polling `GET Messages/{sid}` is used;
+  no status-callback webhook is configured (it would need a public https address).
