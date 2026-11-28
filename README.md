@@ -116,7 +116,10 @@ The full API is in [`docs/api.md`](docs/api.md).
 Set the `TWILIO_*` variables and `HOMEOWNER_PHONE` in `backend/.env` and restart. WhatsApp is tried first, then SMS.
 Which events send a message is chosen on the Settings page; every event is recorded either way. Without Twilio values
 alerts are recorded as "not configured" and nothing is sent. The app never calls a message delivered unless Twilio
-confirms it: *queued*, then *delivered*, *sent (not confirmed)* or *failed*.
+confirms it: *queued*, then *delivered*, *sent (not confirmed)* or *failed*. Every alert is saved as a
+notification job first, so queued alerts, timed retries and delivery checks survive a backend restart, and one alert
+is never sent twice. With `SHS_PUBLIC_BASE_URL` set, Twilio also pushes signed delivery updates. Check your settings
+with `python scripts/check_config.py` (prints names and problems, never values).
 
 ## Tests
 
@@ -133,9 +136,9 @@ ONNX Runtime or the models are missing.
 
 | Verified in the development sandbox (Linux, no camera, no PyPI) | Needs your Windows laptop |
 |---|---|
-| Backend: 200 passed, 1 skipped (the skip is the real-model vision test) | Installing numpy, OpenCV and ONNX Runtime; loading the real models (`test_vision_runtime.py`) |
-| Frontend: type check, 79 unit tests, production build | Real face detection, recognition, unknown and uncertain faces with your webcam |
-| Browser: Dashboard 22/22, Security Events 38/38, AI 26/26, search 15/15, Analytics 77/77, Settings 51/51, Access Management 31/31, structure 17/17, offline, navigation (0 errors) | Similarity thresholds and the liveness threshold for your camera |
+| Backend: 232 passed, 1 skipped (the skip is the real-model vision test) | Installing numpy, OpenCV and ONNX Runtime; loading the real models (`test_vision_runtime.py`) |
+| Frontend: type check, 82 unit tests, production build | Real face detection, recognition, unknown and uncertain faces with your webcam |
+| Browser: Dashboard 22/22, Security Events 38/38, AI 26/26, search 15/15, strict token mode 8/8, Analytics 77/77, Settings 51/51, Access Management 31/31, structure 17/17, offline, navigation (0 errors) | Similarity thresholds and the liveness threshold for your camera |
 | HTTPS with a generated certificate, 12/12 live checks; other-device token rules (simulated LAN client address) | A real phone on your Wi-Fi |
 | Live Monitoring with Chromium's fake camera (real backend and scripted test server) | Twilio WhatsApp/SMS delivery (tested against a fake Twilio only) |
 | AI with MOCK OpenAI-compatible servers (Ollama- and OpenAI-shaped) | A real language model and neural embeddings |

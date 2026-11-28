@@ -223,8 +223,8 @@ It prints names and problems only, never your values. Run it again after every c
 python -m pytest -q tests
 ```
 
-**Expected:** the last line is `207 passed, 1 skipped` with no `failed`. Compared with the development
-sandbox (205 passed, 1 skipped, where the whole vision file is skipped), two more tests run here: `tests\test_vision_runtime.py` loads the real models and
+**Expected:** the last line is `234 passed, 1 skipped` with no `failed`. Compared with the development
+sandbox (232 passed, 1 skipped, where the whole vision file is skipped), two more tests run here: `tests\test_vision_runtime.py` loads the real models and
 checks a blank frame and a broken image. The one skipped test needs your own photos (I3).
 
 Also run the vision tests on their own, so you can see they really ran:

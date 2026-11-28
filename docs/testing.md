@@ -1,4 +1,4 @@
-# Testing report (28 Nov 2026, final verification)
+# Testing report (28 Nov 2026, final remaining-work round)
 
 Environment: Linux sandbox, Python 3.11, headless Chromium with a fake camera. No PyPI (no numpy, OpenCV, ONNX
 Runtime), no internet, no webcam, no Twilio account, no language model. Everything marked MOCK below is a test
@@ -8,11 +8,11 @@ double that lives only under `backend/tests/` or `frontend/scripts/`.
 
 | Suite | Command | Result |
 |---|---|---|
-| Backend unit + API + database + security | `python -m pytest -q tests` | 205 passed, 1 skipped (`test_vision_runtime.py`: module skipped, needs numpy/OpenCV/ONNX Runtime and the models). 15 consecutive full runs without a failure after the last fix |
+| Backend unit + API + database + security | `python -m pytest -q tests` | 232 passed, 1 skipped (`test_vision_runtime.py`: module skipped, needs numpy/OpenCV/ONNX Runtime and the models). 10 consecutive full runs without a failure after the last fix |
 | of which AI Security Intelligence | `tests/test_intel.py` | 23 passed |
 | of which networking / search / notifications / anomaly / liveness / final audit | `test_network`, `test_security_search`, `test_notify_reliability`, `test_anomaly`, `test_liveness`, `test_final_audit` | 12 / 4 / 13 / 7 / 9 / 4 passed |
 | Frontend type check | `bunx tsc --noEmit --noUnusedLocals` | clean |
-| Frontend unit (incl. 3D scene state) | `bun test tests` | 79 passed |
+| Frontend unit (incl. 3D scene state and boundary) | `bun test tests` | 82 passed |
 | Dashboard / Access Management / Security Events / Analytics / Settings (browser, real backend) | `.vt` suites | 22/22, 31/31, 38/38, 77/77, 51/51 |
 | Page 4 AI integration + Settings AI test button (browser, real backend, MOCK LLM server over HTTP) | `scripts/intel-test.mjs` | 26/26 |
 | Security Events search, custom window, filtered CSV (browser) | `scripts/search-test.mjs` | 15/15 |
@@ -61,3 +61,17 @@ the full Windows install.
 * Status sets used for Twilio messages: delivered/read = delivered, sent = sent (not confirmed),
   failed/undelivered/canceled = failed; queued/accepted/sending = waiting. Polling `GET Messages/{sid}` is used;
   no status-callback webhook is configured (it would need a public https address).
+
+## Final remaining-work round
+
+| Area | Tests | Result |
+|---|---|---|
+| Persistent notification jobs: retry survives restart, retried after restart, delivered never resent, retry limit across restarts, 12 alerts / 2 workers without duplicates, WhatsApp→SMS once, send cut off by a restart not repeated, unconfirmed message re-checked after restart | `test_notify_persistence.py` | 12 passed (FAKE Twilio) |
+| Twilio status callbacks: signature (Twilio's documented example `0/KCTR6DLpKmkAf8muzZqo1nDgQ=`), forged / unsigned / tampered rejected, no downgrade, foreign account and unknown SID ignored, repeated callback = one SMS, phone and token not logged, disabled without public address | `test_notify_persistence.py` | passed (FAKE Twilio) |
+| Admin token: no GET route returns it, every change needs it, throttling, strict mode, tunnel/proxy requests not local | `test_admin_security.py` | 11 passed |
+| Configuration check | `test_config_check.py` | 5 passed |
+| Strict mode in the browser (token dialog, counts, snapshot via blob URL, members) | `scripts/strict-test.mjs` | 8/8 |
+| Fresh ZIP extraction | `.vt/zip_rehearsal.sh` | 232 passed / 1 skipped, first start OK, all assets 200 |
+
+Intermittent failure found by the 10x loop and fixed: `test_manual_unlock_is_recorded_then_relocks` read the event log
+before the notifier thread had written its event. The test now waits for the notifier (same assertion).
