@@ -66,16 +66,14 @@ describe("3D scene boundary (static checks)", () => {
     expect(s).toMatch(/render\(state\)/);
   });
   test("every visual state is reachable and only OPEN/OPENING are open", () => {
-    const seen = new Set<string>();
+    const states = [];
     let f = facts();
-    seen.add(sceneState({ ...f, online: false }, T).visual);
-    seen.add(sceneState(f, T + 5000).visual);
+    states.push(sceneState({ ...f, online: false }, T), sceneState(f, T + 5000));
     f = applyDoorEvent(f, ev("door_state", { state: "UNLOCKED" }), T);
-    seen.add(sceneState(f, T + 10).visual);
-    seen.add(sceneState(f, T + 5000).visual);
+    states.push(sceneState(f, T + 10), sceneState(f, T + 5000));
     f = applyDoorEvent(f, ev("door_state", { state: "LOCKED" }), T + 6000);
-    seen.add(sceneState(f, T + 6010).visual);
-    expect([...seen].sort()).toEqual(["CLOSED", "CLOSING", "OFFLINE", "OPEN", "OPENING"]);
-    for (const v of seen) expect(sceneState(f, T).doorOpen || true).toBe(true);
+    states.push(sceneState(f, T + 6010));
+    expect(states.map((s) => s.visual)).toEqual(["OFFLINE", "CLOSED", "OPENING", "OPEN", "CLOSING"]);
+    for (const s of states) expect(s.doorOpen).toBe(s.visual === "OPEN" || s.visual === "OPENING");
   });
 });
