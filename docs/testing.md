@@ -66,9 +66,9 @@ the full Windows install.
 
 | Area | Tests | Result |
 |---|---|---|
-| Persistent notification jobs: retry survives restart, retried after restart, delivered never resent, retry limit across restarts, 12 alerts / 2 workers without duplicates, WhatsApp→SMS once, send cut off by a restart not repeated, unconfirmed message re-checked after restart | `test_notify_persistence.py` | 12 passed (FAKE Twilio) |
-| Twilio status callbacks: signature (Twilio's documented example `0/KCTR6DLpKmkAf8muzZqo1nDgQ=`), forged / unsigned / tampered rejected, no downgrade, foreign account and unknown SID ignored, repeated callback = one SMS, phone and token not logged, disabled without public address | `test_notify_persistence.py` | passed (FAKE Twilio) |
-| Admin token: no GET route returns it, every change needs it, throttling, strict mode, tunnel/proxy requests not local | `test_admin_security.py` | 11 passed |
+| Persistent notification jobs: retry survives restart, retried after restart, delivered never resent, retry limit across restarts, 12 alerts / 2 workers without duplicates, WhatsApp→SMS once, send cut off by a restart not repeated, unconfirmed message re-checked after restart | `test_notify_persistence.py` (8 of its 12 tests) | passed (FAKE Twilio) |
+| Twilio status callbacks: signature (Twilio's documented example `0/KCTR6DLpKmkAf8muzZqo1nDgQ=`), forged / unsigned / tampered rejected, no downgrade, foreign account and unknown SID ignored, repeated callback = one SMS, phone and token not logged, disabled without public address | `test_notify_persistence.py` (the other 4) | passed (FAKE Twilio); 12/12 in the file |
+| Admin token: no GET route returns it, every change needs it, throttling, strict mode, tunnel/proxy requests not local | `test_admin_security.py` | 10 passed |
 | Configuration check | `test_config_check.py` | 5 passed |
 | Strict mode in the browser (token dialog, counts, snapshot via blob URL, members) | `scripts/strict-test.mjs` | 8/8 |
 | Fresh ZIP extraction | `.vt/zip_rehearsal.sh` | 232 passed / 1 skipped, first start OK, all assets 200 |
