@@ -737,21 +737,35 @@ def create_app(
         return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
 
     # ------------------------------------------------------------ security events (read-only + advisory analysis)
-    RANGE_PATTERN = "^(24h|7d|30d|all)$"
+    RANGE_PATTERN = "^(24h|7d|30d|all|custom)$"
     CATEGORY_PATTERN = "^(" + "|".join(feed.CATEGORIES) + ")$"
 
     def _since(rng: str) -> Optional[float]:
-        return None if rng == "all" else clock() - feed.RANGES[rng]
+        return None if rng in ("all", "custom") else clock() - feed.RANGES[rng]
+
+    def _window(rng: str, from_ts: Optional[float], to_ts: Optional[float]) -> tuple[Optional[float], Optional[float]]:
+        """(since, until). range=custom needs from_ts; to_ts defaults to now. At most 400 days."""
+        if rng != "custom":
+            if from_ts is not None or to_ts is not None:
+                raise HTTPException(422, "from_ts/to_ts need range=custom")
+            return _since(rng), None
+        if from_ts is None:
+            raise HTTPException(422, "range=custom needs from_ts")
+        until = to_ts if to_ts is not None else clock()
+        if not 0 <= from_ts <= until or until - from_ts > 400 * 86400:
+            raise HTTPException(422, "from_ts must be before to_ts, at most 400 days apart")
+        return from_ts, until
 
     @app.get("/api/security/summary", dependencies=[Depends(require_reader)])
-    def security_summary(range: str = Query("24h", pattern=RANGE_PATTERN)):  # noqa: A002
-        since = _since(range)
+    def security_summary(range: str = Query("24h", pattern=RANGE_PATTERN), from_ts: Optional[float] = None, to_ts: Optional[float] = None):  # noqa: A002
+        since, until = _window(range, from_ts, to_ts)
         pending = db.one("SELECT COUNT(*) AS n FROM access_decisions WHERE hold_state = 'pending'")["n"]
-        return {"range": range, "since": since, "until": clock(), **attempt_counts(db, since or 0), "pending_holds": pending}
+        return {"range": range, "since": since, "until": until or clock(), **attempt_counts(db, since or 0, until), "pending_holds": pending}
 
     @app.get("/api/security/analysis", dependencies=[Depends(require_reader)])
-    def security_analysis(range: str = Query("24h", pattern=RANGE_PATTERN)):  # noqa: A002
-        result = analyzer.analyze(_since(range) or 0)
+    def security_analysis(range: str = Query("24h", pattern=RANGE_PATTERN), from_ts: Optional[float] = None, to_ts: Optional[float] = None):  # noqa: A002
+        since, until = _window(range, from_ts, to_ts)
+        result = analyzer.analyze(since or 0, until)
         _with_evidence(result["findings"])
         return {"range": range, **result}
 
@@ -774,16 +788,22 @@ def create_app(
     @app.get("/api/security/events", dependencies=[Depends(require_reader)])
     def security_events(range: str = Query("24h", pattern=RANGE_PATTERN), category: str = Query("all", pattern=CATEGORY_PATTERN),  # noqa: A002
                         member: Optional[str] = None, page: int = Query(1, ge=1, le=100000), page_size: int = Query(7, ge=1, le=100),
-                        after_id: Optional[int] = None):
+                        after_id: Optional[int] = None, q: Optional[str] = Query(None, max_length=feed.SEARCH_MAX),
+                        from_ts: Optional[float] = None, to_ts: Optional[float] = None):
         category, member = _feed_args(category, member)
-        return {"range": range, "category": category, **feed.list_events(db, category, _since(range), member, page, page_size, after_id)}
+        since, until = _window(range, from_ts, to_ts)
+        return {"range": range, "category": category, "q": q or None,
+                **feed.list_events(db, category, since, member, page, page_size, after_id, until, q)}
 
     @app.get("/api/security/export.csv", dependencies=[Depends(require_reader)])
     def security_export(range: str = Query("24h", pattern=RANGE_PATTERN), category: str = Query("all", pattern=CATEGORY_PATTERN),  # noqa: A002
-                        member: Optional[str] = None):
+                        member: Optional[str] = None, q: Optional[str] = Query(None, max_length=feed.SEARCH_MAX),
+                        from_ts: Optional[float] = None, to_ts: Optional[float] = None):
         category, member = _feed_args(category, member)
-        body = feed.export_csv(db, category, _since(range), member)
-        name = f"security-events-{category}-{range}-{datetime.fromtimestamp(clock()).strftime('%Y%m%d-%H%M')}.csv"
+        since, until = _window(range, from_ts, to_ts)
+        body = feed.export_csv(db, category, since, member, until=until, q=q)
+        span = range if range != "custom" else f"{datetime.fromtimestamp(since).strftime('%Y%m%d%H%M')}-{datetime.fromtimestamp(until).strftime('%Y%m%d%H%M')}"
+        name = f"security-events-{category}-{span}{'-search' if q and q.strip() else ''}-{datetime.fromtimestamp(clock()).strftime('%Y%m%d-%H%M')}.csv"
         return Response(body, media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
     @app.get("/api/security/events/{event_id}", dependencies=[Depends(require_reader)])

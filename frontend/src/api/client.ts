@@ -163,8 +163,8 @@ export const api = {
   // Page 4: Security Events (all read-only; HOLD resolution uses resolveHold above)
   securityEvents: (q: SecurityQuery & { page?: number; pageSize?: number }, signal?: AbortSignal) =>
     get<SecurityEventsPage>(`/api/security/events?${securityParams(q, { page: String(q.page ?? 1), page_size: String(q.pageSize ?? 7) })}`, signal),
-  securitySummary: (range: SecurityRange, signal?: AbortSignal) => get<SecuritySummaryDto>(`/api/security/summary?range=${range}`, signal),
-  securityAnalysis: (range: SecurityRange, signal?: AbortSignal) => get<SecurityAnalysisDto>(`/api/security/analysis?range=${range}`, signal),
+  securitySummary: (range: SecurityRange, signal?: AbortSignal, w?: TimeWindow | null) => get<SecuritySummaryDto>(`/api/security/summary?${windowParams(range, w)}`, signal),
+  securityAnalysis: (range: SecurityRange, signal?: AbortSignal, w?: TimeWindow | null) => get<SecurityAnalysisDto>(`/api/security/analysis?${windowParams(range, w)}`, signal),
   securityEvent: (id: number, signal?: AbortSignal) => get<SecurityEventDetail>(`/api/security/events/${id}`, signal),
   securityExport: (q: SecurityQuery) => download(`/api/security/export.csv?${securityParams(q)}`, "security-events.csv"),
 
@@ -250,12 +250,27 @@ export interface SecurityQuery {
   range: SecurityRange;
   category: SecurityCategory;
   member?: string;
+  /** free-text search (message, type, camera, member, reason; "#123" = event id) */
+  q?: string;
+  /** custom window in unix seconds; replaces `range` when set */
+  window?: TimeWindow | null;
+}
+
+export interface TimeWindow {
+  from: number;
+  to?: number | null;
+}
+
+function windowParams(range: SecurityRange, w?: TimeWindow | null): string {
+  if (!w) return `range=${range}`;
+  return `range=custom&from_ts=${Math.floor(w.from)}${w.to ? `&to_ts=${Math.floor(w.to)}` : ""}`;
 }
 
 function securityParams(q: SecurityQuery, extra: Record<string, string> = {}): string {
-  const p = new URLSearchParams({ range: q.range, category: q.category, ...extra });
+  const p = new URLSearchParams({ category: q.category, ...extra });
   if (q.member) p.set("member", q.member);
-  return p.toString();
+  if (q.q && q.q.trim()) p.set("q", q.q.trim().slice(0, 100));
+  return `${windowParams(q.range, q.window)}&${p}`;
 }
 
 async function download(path: string, fallback: string): Promise<{ blob: Blob; filename: string }> {

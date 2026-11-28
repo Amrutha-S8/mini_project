@@ -33,13 +33,37 @@ CATEGORY_SQL = {
 }
 
 
-def _where(category: str, since: Optional[float], member: Optional[str], after_id: Optional[int] = None) -> tuple[str, list]:
+SEARCH_MAX = 100
+SEARCH_FIELDS = ("message", "type", "IFNULL(camera_id, '')", "IFNULL(json_extract(data_json, '$.member_name'), '')",
+                 "IFNULL(json_extract(data_json, '$.reason'), '')", "IFNULL(json_extract(data_json, '$.outcome'), '')")
+
+
+def _like(text: str) -> str:
+    return "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+def _where(category: str, since: Optional[float], member: Optional[str], after_id: Optional[int] = None,
+           until: Optional[float] = None, q: Optional[str] = None) -> tuple[str, list]:
     if category not in CATEGORY_SQL:
         raise ValueError(f"category must be one of {', '.join(CATEGORIES)}")
     sql, params = [CATEGORY_SQL[category]], []
     if since is not None:
         sql.append("created_at >= ?")
         params.append(since)
+    if until is not None:
+        sql.append("created_at <= ?")
+        params.append(until)
+    q = (q or "").strip()[:SEARCH_MAX]
+    if q:
+        # free text over the recorded message, type, camera, member name, decision reason and outcome; "#123" = event id.
+        # Parameterised LIKE with escaped wildcards: the text is data, never SQL.
+        for word in q.split()[:6]:
+            if word.startswith("#") and word[1:].isdigit():
+                sql.append("(id = ? OR decision_id = ?)")
+                params += [int(word[1:]), int(word[1:])]
+                continue
+            sql.append("(" + " OR ".join(f"{f} LIKE ? ESCAPE '\\'" for f in SEARCH_FIELDS) + ")")
+            params += [_like(word)] * len(SEARCH_FIELDS)
     if after_id is not None:
         sql.append("id > ?")
         params.append(after_id)
@@ -75,8 +99,8 @@ def _enrich(db: Database, items: list[dict]) -> list[dict]:
 
 
 def list_events(db: Database, category: str, since: Optional[float], member: Optional[str], page: int, page_size: int,
-                after_id: Optional[int] = None) -> dict:
-    where, params = _where(category, since, member, after_id)
+                after_id: Optional[int] = None, until: Optional[float] = None, q: Optional[str] = None) -> dict:
+    where, params = _where(category, since, member, after_id, until, q)
     total = db.one(f"SELECT COUNT(*) AS n FROM events WHERE {where}", tuple(params))["n"]
     rows = db.query(f"SELECT * FROM events WHERE {where} ORDER BY id DESC LIMIT ? OFFSET ?",
                     tuple(params + [page_size, (page - 1) * page_size]))
@@ -127,8 +151,9 @@ def _safe_cell(value) -> str:
     return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
 
 
-def export_csv(db: Database, category: str, since: Optional[float], member: Optional[str], limit: int = 10000) -> str:
-    where, params = _where(category, since, member)
+def export_csv(db: Database, category: str, since: Optional[float], member: Optional[str], limit: int = 10000,
+               until: Optional[float] = None, q: Optional[str] = None) -> str:
+    where, params = _where(category, since, member, until=until, q=q)
     rows = [event_row(r) for r in db.query(f"SELECT * FROM events WHERE {where} ORDER BY id DESC LIMIT ?", tuple(params + [limit]))]
     _enrich(db, rows)
     buf = io.StringIO()

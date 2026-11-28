@@ -1520,3 +1520,28 @@ button.se-ai-alert:hover {
 .live-grid .alert-button {
   font: revert-layer;
 }
+
+/* Security Events search box: between the table title and the member filter */
+.se-search {
+  max-width: 15rem;
+}
+.se-search input {
+  width: 100%;
+  height: 1.75rem;
+  font-size: 0.6875rem;
+}
+/* never let the right-hand filters overlap the tabs: the tabs scroll instead */
+.se-tabs {
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.se-search input::-webkit-search-cancel-button {
+  display: none;
+}
+@media not ((min-width: 900px) and (min-aspect-ratio: 5/4)) {
+  .se-search {
+    max-width: none;
+    flex-basis: 100%;
+    order: 3;
+  }
+}

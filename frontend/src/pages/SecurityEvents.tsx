@@ -9,7 +9,7 @@
 import type { ComponentChildren } from "preact";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { Icon, type IconName } from "../components/Icon";
-import { api, subscribeEvents } from "../api/client";
+import { api, subscribeEvents, type TimeWindow } from "../api/client";
 import type {
   AccessDecisionRow,
   AccessSettingsDto,
@@ -41,7 +41,7 @@ const QUIET = new Set(["face_detected", "member_recognized"]);
 
 /* ------------------------------------------------------------------ data */
 
-function useSecurityData(range: SecurityRange, category: SecurityCategory, member: string, page: number) {
+function useSecurityData(range: SecurityRange, category: SecurityCategory, member: string, page: number, search: string, win: TimeWindow | null) {
   const [list, setList] = useState<SecurityEventsPage | null>(null);
   const [summary, setSummary] = useState<SecuritySummaryDto | null>(null);
   const [analysis, setAnalysis] = useState<SecurityAnalysisDto | null>(null);
@@ -50,19 +50,19 @@ function useSecurityData(range: SecurityRange, category: SecurityCategory, membe
   const [status, setStatus] = useState<SystemStatusDto | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [tick, setTick] = useState(0); // bumps when something new was recorded
-  const q = useRef({ range, category, member, page });
-  q.current = { range, category, member, page };
+  const q = useRef({ range, category, member, page, search, win });
+  q.current = { range, category, member, page, search, win };
 
   const loadList = useCallback(async () => {
     const c = q.current;
-    setList(await api.securityEvents({ range: c.range, category: c.category, member: c.member || undefined, page: c.page, pageSize: PAGE_SIZE }));
+    setList(await api.securityEvents({ range: c.range, category: c.category, member: c.member || undefined, q: c.search, window: c.win, page: c.page, pageSize: PAGE_SIZE }));
   }, []);
   const loadAll = useCallback(async () => {
     const c = q.current;
     const results = await Promise.allSettled([
       loadList(),
-      api.securitySummary(c.range).then(setSummary),
-      api.securityAnalysis(c.range).then(setAnalysis),
+      api.securitySummary(c.range, undefined, c.win).then(setSummary),
+      api.securityAnalysis(c.range, undefined, c.win).then(setAnalysis),
       api.members().then(setMembers),
       api.accessSettings().then(setSettings),
       api.status().then(setStatus),
@@ -74,12 +74,13 @@ function useSecurityData(range: SecurityRange, category: SecurityCategory, membe
   useEffect(() => {
     setList(null);
     loadList().then(() => setError(null), (e) => setError(errText(e)));
-  }, [category, member, page]);
+  }, [category, member, page, search]);
   useEffect(() => {
     setSummary(null);
     setAnalysis(null);
+    setList(null);
     loadAll();
-  }, [range]);
+  }, [range, win]);
 
   useEffect(() => {
     let timer = 0;
@@ -130,8 +131,11 @@ export function SecurityEvents() {
   const [page, setPage] = useState(1);
   const [detail, setDetail] = useState<number | null>(query.event ? Number(query.event) : null);
   const [findingsOpen, setFindingsOpen] = useState(false);
+  const [search, setSearch] = useState("");
+  const [win, setWin] = useState<TimeWindow | null>(null);
+  const [pickWindow, setPickWindow] = useState(false);
   const toasts = useToasts();
-  const d = useSecurityData(range, category, member, page);
+  const d = useSecurityData(range, category, member, page, search, win);
   const intel = useInvestigations(d.tick, !d.error);
   const aiError = (msg: string) => toasts.push("bad", `AI investigation: ${msg}`, 8000);
 
@@ -147,7 +151,7 @@ export function SecurityEvents() {
 
   const exportCsv = async () => {
     try {
-      const { blob, filename } = await api.securityExport({ range, category, member: member || undefined });
+      const { blob, filename } = await api.securityExport({ range, category, member: member || undefined, q: search, window: win });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -165,11 +169,13 @@ export function SecurityEvents() {
   return (
     <>
       <Toolbar category={category} onCategory={(c) => { setCategory(c); setPage(1); }}
-        range={range} onRange={(r) => { setRange(r); setPage(1); }} canExport={!d.error} onExport={exportCsv} />
+        range={range} onRange={(r) => { if (r === "custom") { setPickWindow(true); return; } setWin(null); setRange(r); setPage(1); }}
+        win={win} canExport={!d.error} onExport={exportCsv} />
       <StatCards summary={d.summary} error={d.error} />
       <EventsTable list={d.list} error={d.error} page={page} onPage={setPage} onOpen={setDetail} category={category}
-        member={member} members={d.members} onMember={(m) => { setMember(m); setPage(1); }} />
-      <AnalysisCard analysis={d.analysis} error={d.error} range={range} onDetails={() => setFindingsOpen(true)} onOpen={setDetail} latest={intel.latest} />
+        member={member} members={d.members} onMember={(m) => { setMember(m); setPage(1); }}
+        search={search} onSearch={(s) => { setSearch(s); setPage(1); }} />
+      <AnalysisCard analysis={d.analysis} error={d.error} range={range} win={win} onDetails={() => setFindingsOpen(true)} onOpen={setDetail} latest={intel.latest} />
 
       {findingsOpen && d.analysis && (
         <FindingsDialog analysis={d.analysis} onClose={() => setFindingsOpen(false)} onOpen={(id) => { setFindingsOpen(false); setDetail(id); }}
@@ -179,25 +185,70 @@ export function SecurityEvents() {
         <EventDetailDialog id={detail} tick={d.tick} settings={d.settings} latest={intel.latest} onAiChanged={intel.load} onAiError={aiError} onClose={() => { setDetail(null); clearRouteQuery(); }} onOpen={setDetail}
           onResolved={(msg, tone) => { toasts.push(tone, msg, 8000); d.loadAll(); }} />
       )}
+      {pickWindow && <WindowDialog initial={win} onClose={() => setPickWindow(false)}
+        onApply={(w) => { setWin(w); setPage(1); setPickWindow(false); }} />}
       <AdminTokenDialog />
       <Toasts items={toasts.items} dismiss={toasts.dismiss} />
     </>
   );
 }
 
+/* ------------------------------------------------------------------ custom date/time window */
+
+function toLocalInput(sec: number): string {
+  const d = new Date(sec * 1000);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+export function windowLabel(w: TimeWindow): string {
+  const f = (s: number) => {
+    const d = new Date(s * 1000);
+    return `${d.getDate()} ${d.toLocaleString(undefined, { month: "short" })} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  };
+  return `${f(w.from)} → ${w.to ? f(w.to) : "now"}`;
+}
+
+function WindowDialog({ initial, onClose, onApply }: { initial: TimeWindow | null; onClose: () => void; onApply: (w: TimeWindow) => void }) {
+  const now = Date.now() / 1000;
+  const [from, setFrom] = useState(toLocalInput(initial?.from ?? now - 86400));
+  const [to, setTo] = useState(initial?.to ? toLocalInput(initial.to) : "");
+  const f = from ? new Date(from).getTime() / 1000 : NaN;
+  const t = to ? new Date(to).getTime() / 1000 : null;
+  const err = !Number.isFinite(f) ? "Choose a start date and time." : t !== null && t <= f ? "The end must be after the start."
+    : (t ?? now) - f > 400 * 86400 ? "At most 400 days." : null;
+  return (
+    <Modal title="Custom date and time" icon="clock" onClose={onClose}>
+      <form class="flex flex-col gap-10" onSubmit={(e) => { e.preventDefault(); if (!err) onApply({ from: f, to: t }); }}>
+        <label class="am-label" for="se-from">From</label>
+        <input id="se-from" type="datetime-local" class="am-input" value={from} max={toLocalInput(now)} onInput={(e) => setFrom((e.target as HTMLInputElement).value)} />
+        <label class="am-label" for="se-to">To (empty = now)</label>
+        <input id="se-to" type="datetime-local" class="am-input" value={to} onInput={(e) => setTo((e.target as HTMLInputElement).value)} />
+        {err && <p class="am-error m-0 rounded-8 px-10 py-6 text-12" role="alert">{err}</p>}
+        <p class="m-0 text-11 text-(color:--text-muted)">Times are this computer's local time. The events, counts, analysis and CSV export all use this window.</p>
+        <div class="flex justify-end gap-8">
+          <button type="button" class="am-btn" onClick={onClose}>Cancel</button>
+          <button type="submit" class="am-btn am-btn-primary" disabled={!!err}>Apply</button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
 /* ------------------------------------------------------------------ toolbar */
 
-function Toolbar({ category, onCategory, range, onRange, canExport, onExport }: {
+function Toolbar({ category, onCategory, range, onRange, win, canExport, onExport }: {
   category: SecurityCategory;
   onCategory: (c: SecurityCategory) => void;
   range: SecurityRange;
-  onRange: (r: SecurityRange) => void;
+  onRange: (r: SecurityRange | "custom") => void;
+  win: TimeWindow | null;
   canExport: boolean;
   onExport: () => void;
 }) {
   return (
     <div class="se-toolbar rise-in flex items-center justify-between gap-10" style={{ "--d": "40ms" }}>
-      <div class="flex min-w-0 gap-6" role="tablist" aria-label="Event categories">
+      <div class="se-tabs flex min-w-0 gap-6" role="tablist" aria-label="Event categories">
         {TABS.map((t) => (
           <button key={t.id} type="button" role="tab" aria-selected={category === t.id}
             class={`se-tab inline-flex h-28 shrink-0 cursor-pointer items-center gap-6 rounded-8 px-10 text-11 font-medium ${category === t.id ? "se-tab-on" : ""}`}
@@ -207,14 +258,37 @@ function Toolbar({ category, onCategory, range, onRange, canExport, onExport }: 
         ))}
       </div>
       <div class="flex shrink-0 items-center gap-6">
-        <select class="am-input am-select-sm se-select w-auto" aria-label="Time range" value={range} onChange={(e) => onRange((e.target as HTMLSelectElement).value as SecurityRange)}>
+        <select class="am-input am-select-sm se-select w-auto max-w-[9.5rem]" aria-label="Time range" title={win ? windowLabel(win) : undefined} value={win ? "custom" : range}
+          onChange={(e) => { const v = (e.target as HTMLSelectElement).value as SecurityRange | "custom"; onRange(v); if (v === "custom") (e.target as HTMLSelectElement).value = win ? "custom" : range; }}>
           {RANGES.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
+          <option value="custom">{win ? windowLabel(win) : "Custom range…"}</option>
         </select>
+        {win && <button type="button" class="am-btn am-btn-sm px-6" onClick={() => onRange("custom")} aria-label="Change the custom range" title="Change the custom range"><Icon name="pencil" size="0.8rem" /></button>}
         <button type="button" class="neon-button inline-flex h-28 cursor-pointer items-center gap-6 rounded-8 px-10 text-11 font-medium disabled:cursor-default disabled:opacity-50"
           disabled={!canExport} title={canExport ? "Download the filtered events as CSV" : "Backend unavailable"} onClick={onExport}>
           <Icon name="download" size="0.9rem" strokeWidth={2.2} /> Export
         </button>
       </div>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ search */
+
+function SearchBox({ value, onChange }: { value: string; onChange: (s: string) => void }) {
+  const [text, setText] = useState(value);
+  useEffect(() => setText(value), [value]);
+  useEffect(() => {
+    if (text === value) return;
+    const t = window.setTimeout(() => onChange(text), 350);
+    return () => window.clearTimeout(t);
+  }, [text]);
+  return (
+    <div class="se-search relative min-w-0 flex-1">
+      <input type="search" class="am-input pr-22" placeholder="Search events, people, reasons, #id" aria-label="Search events"
+        maxLength={100} value={text} onInput={(e) => setText((e.target as HTMLInputElement).value)} data-testid="se-search" />
+      {text && <button type="button" class="absolute top-1/2 right-4 grid h-18 w-18 -translate-y-1/2 cursor-pointer place-items-center rounded-4 border-0 bg-transparent text-(color:--text-muted)"
+        aria-label="Clear search" onClick={() => { setText(""); onChange(""); }}><Icon name="x" size="0.75rem" /></button>}
     </div>
   );
 }
@@ -274,7 +348,9 @@ const EMPTY_TEXT: Record<SecurityCategory, string> = {
   notifications: "No WhatsApp/SMS notifications in this period.",
 };
 
-function EventsTable({ list, error, page, onPage, onOpen, category, member, members, onMember }: {
+function EventsTable({ list, error, page, onPage, onOpen, category, member, members, onMember, search, onSearch }: {
+  search: string;
+  onSearch: (s: string) => void;
   member: string;
   members: MemberDto[];
   onMember: (m: string) => void;
@@ -294,6 +370,7 @@ function EventsTable({ list, error, page, onPage, onOpen, category, member, memb
     <Card label="Recent security events" class="se-table-card flex min-h-0 flex-col px-14 pt-12 pb-10" delay={140}>
       <div class="se-table-head flex items-center justify-between gap-x-10 gap-y-6">
         <CardTitle icon="shieldCheck">{category === "all" ? "Recent Security Events" : TABS.find((t) => t.id === category)!.label}</CardTitle>
+        <SearchBox value={search} onChange={onSearch} />
         <select class="am-input am-select-sm se-select w-auto" aria-label="Member or visitor" value={member} onChange={(e) => onMember((e.target as HTMLSelectElement).value)}>
           <option value="">All members and visitors</option>
           <option value="unknown">Unknown visitors</option>
@@ -326,7 +403,7 @@ function EventsTable({ list, error, page, onPage, onOpen, category, member, memb
               </tr>
             ) : rows.length === 0 ? (
               <tr class="se-empty-row">
-                <td colSpan={5} role="status"><div class="py-12 text-(color:--text-muted)">{EMPTY_TEXT[category]}</div></td>
+                <td colSpan={5} role="status"><div class="py-12 text-(color:--text-muted)">{search.trim() ? `No events match "${search.trim()}" with these filters.` : EMPTY_TEXT[category]}</div></td>
               </tr>
             ) : (
               rows.map((r) => (
@@ -368,7 +445,8 @@ function EventsTable({ list, error, page, onPage, onOpen, category, member, memb
 
 const LEVEL_LABEL = { high: "HIGH", medium: "MEDIUM", low: "LOW", none: "NONE" } as const;
 
-function AnalysisCard({ analysis, error, range, onDetails, onOpen, latest }: {
+function AnalysisCard({ analysis, error, range, win, onDetails, onOpen, latest }: {
+  win: TimeWindow | null;
   latest: (fingerprint: string) => AiInvestigation | null;
   analysis: SecurityAnalysisDto | null;
   error: string | null;
@@ -379,7 +457,7 @@ function AnalysisCard({ analysis, error, range, onDetails, onOpen, latest }: {
   const a = error ? null : analysis;
   const top = a?.findings[0];
   const flagged = top && top.severity !== "low" ? top : null;
-  const period = RANGES.find((r) => r.id === range)!.label.toLowerCase();
+  const period = win ? `period ${windowLabel(win)}` : RANGES.find((r) => r.id === range)!.label.toLowerCase();
   return (
     <Card label="AI security analysis" class="se-ai-card flex min-h-0 flex-col px-14 pt-12 pb-12" delay={180}>
       <div class="flex items-center justify-between">
