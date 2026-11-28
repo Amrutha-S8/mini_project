@@ -5,12 +5,34 @@ OpenCV and the InsightFace `buffalo_l` models through ONNX Runtime, and the fron
 
 **Status:** these commands match the project as delivered, but the full vision stack (OpenCV, ONNX Runtime, the
 real models and a real webcam) has **not run yet**: the development sandbox could not install those packages.
-Your laptop run is that test. Do the steps one at a time and send me the output of any step that does not
+Your laptop run is that test. Do the sections in this order: A1, B, A2–A4, C, D1, D2, E, D3, F, G, H, I, J, then K–Q when you are ready. Do them one at a time and send me the output of any step that does not
 match "Expected".
 
 Everything goes on the **D: drive** (project, virtual environment, packages, models, database). Nothing is
-deleted and no system setting is changed. Only the Python installer (step 1, if needed) and the Visual C++
-Redistributable (only if step 5 reports a DLL error) install anything outside D:.
+deleted and no system setting is changed. Only the Python installer (A1, if needed) and the Visual C++
+Redistributable (only if A4 reports a DLL error) install anything outside D:.
+
+## Sections
+
+| | Section | Needs |
+|---|---|---|
+| A | Install Python 3.11 and the packages (A1–A4) | internet |
+| B | Extract the final ZIP | the ZIP |
+| C | Download the ONNX face models | internet |
+| D | Settings file, configuration check, start the backend (D1–D3) | |
+| E | Automated tests | |
+| F | Open the application | Chrome or Edge |
+| G | Laptop webcam | webcam |
+| H | Enrol a family member | webcam or a photo |
+| I | Recognition and ALLOW / DENY / HOLD (I1–I3) | a second person or a phone photo |
+| J | Virtual door and automatic relock | |
+| K, L, M | Twilio setup, WhatsApp delivery, SMS fallback | Twilio account, your phone |
+| N, O | AI provider (Ollama or cloud) and the Settings test | Ollama or an API key |
+| P | Liveness with a printed photo and a phone screen | printer, phone |
+| Q | HTTPS and a phone on the same Wi-Fi | phone |
+
+Nothing below has been run on Windows yet. Each "Expected" is what the code does in the development sandbox or
+what it should do on real hardware. **Send me the result of every section, matching or not.**
 
 ## What you need
 
@@ -48,7 +70,7 @@ unknown-person snapshots).
 
 ---
 
-## Step 1. Check for Python 3.11
+## A1. Check for Python 3.11
 
 Open **Command Prompt** (Start, type `cmd`, Enter) and run:
 
@@ -63,7 +85,7 @@ https://www.python.org/downloads/windows/, run it, keep **"Use admin privileges 
 **"py launcher"** ticked, click **Install Now**, then open a **new** Command Prompt and run `py -0p` again.
 You do not need to tick "Add python.exe to PATH"; this guide always uses `py -3.11`.
 
-## Step 2. Extract the project to D:
+## B. Extract the final ZIP to D:
 
 1. Copy `smart-home-security-final.zip` to `D:\`.
 2. Right-click it, **Extract All…**, set the destination to `D:\` (exactly `D:\`, so Windows does not add another folder), **Extract**.
@@ -85,7 +107,7 @@ If you see `D:\smart-home-security-final\smart-home-security\...` instead, Windo
 the inner `smart-home-security` folder to `D:\`, or replace `D:\smart-home-security` in every command below with
 the path that `dir` shows. Do not continue until these three commands show the expected lists.
 
-## Step 3. Create the virtual environment (once)
+## A2. Create the virtual environment (once)
 
 ```bat
 cd /d D:\smart-home-security\backend
@@ -104,7 +126,7 @@ cd /d D:\smart-home-security\backend
 .venv\Scripts\activate
 ```
 
-## Step 4. Install the packages (once)
+## A3. Install the packages (once)
 
 ```bat
 python -m pip install --no-cache-dir --upgrade pip
@@ -124,7 +146,7 @@ pip install --no-cache-dir -r requirements.txt
 
 **Expected:** the last line starts with `Successfully installed`.
 
-## Step 5. Check OpenCV and ONNX Runtime
+## A4. Check OpenCV and ONNX Runtime
 
 ```bat
 python -c "import cv2, numpy, onnxruntime as ort; print('cv2', cv2.__version__, '| numpy', numpy.__version__, '| onnxruntime', ort.__version__, ort.get_available_providers())"
@@ -134,9 +156,9 @@ python -c "import cv2, numpy, onnxruntime as ort; print('cv2', cv2.__version__, 
 
 If it says `DLL load failed`: install **Microsoft Visual C++ Redistributable 2015–2022 (x64)** (`vc_redist.x64.exe`)
 from https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist, open a new Command Prompt, activate
-the venv again (step 3, last box) and repeat this step.
+the venv again (A2, last box) and repeat this step.
 
-## Step 6. Download the face models (once)
+## C. Download the ONNX face models (once)
 
 ```bat
 python scripts\download_models.py
@@ -164,7 +186,7 @@ not use the `insightface` pip package (that one needs C++ build tools on Windows
 If the download fails (proxy, antivirus): open the URL above in the browser, save `buffalo_l.zip`, then run
 `python scripts\download_models.py --zip "%USERPROFILE%\Downloads\buffalo_l.zip"`.
 
-## Step 7. Create your settings file (once)
+## D1. Create your settings file (once)
 
 ```bat
 copy .env.example .env
@@ -178,7 +200,24 @@ In Notepad, paste the printed value after `SHS_ADMIN_TOKEN=` (no spaces, no quot
 
 `backend\.env` is never shown by the app, never sent to the browser and is not in the zip.
 
-## Step 8. Run the backend tests
+## D2. Check the configuration
+
+```bat
+python scripts\check_config.py
+```
+
+**Expected** now: `OK SHS_ADMIN_TOKEN: set (43 characters)`, `OK det_10g.onnx: found (16 MB)`,
+`OK w600k_r50.onnx: found (174 MB)`, the rest `INFO` (not configured yet), and a last line like `0 ERROR, ...`.
+It prints names and problems only, never your values. Run it again after every change to `.env`.
+
+| Output | Fix |
+|---|---|
+| `ERROR SHS_ADMIN_TOKEN: not set` | D1: paste the token after `SHS_ADMIN_TOKEN=` and save |
+| `WARN SHS_ADMIN_TOKEN: set but weak` | Use the printed 43-character value, not your own word |
+| `ERROR det_10g.onnx: missing` | C |
+| `backend/.env cannot be loaded: ...` | The message names the wrong line (for example `SHS_LIVENESS must be off or hold`) |
+
+## E. Run the automated tests
 
 ```bat
 python -m pytest -q tests
@@ -186,7 +225,7 @@ python -m pytest -q tests
 
 **Expected:** the last line is `207 passed, 1 skipped` with no `failed`. Compared with the development
 sandbox (205 passed, 1 skipped, where the whole vision file is skipped), two more tests run here: `tests\test_vision_runtime.py` loads the real models and
-checks a blank frame and a broken image. The one skipped test needs your own photos (step 15).
+checks a blank frame and a broken image. The one skipped test needs your own photos (I3).
 
 Also run the vision tests on their own, so you can see they really ran:
 
@@ -196,9 +235,9 @@ python -m pytest -v tests\test_vision_runtime.py
 
 **Expected:** `test_blank_frame_has_no_faces PASSED`, `test_garbage_is_rejected PASSED`,
 `test_same_person_scores_higher_than_different_person SKIPPED`. If you see `1 skipped` for the whole file,
-a package or a model is missing: repeat steps 5 and 6.
+a package or a model is missing: repeat A4 and C.
 
-## Step 9. Start the backend
+## D3. Start the backend
 
 ```bat
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
@@ -231,9 +270,9 @@ initialisation step. The last two lines appear a few seconds later, when the mod
 `face recognition unavailable: ...` instead, send me that line.
 
 Keep this window open. Ctrl+C stops the backend. To start it again later: new Command Prompt, the two lines
-from step 3, then this command.
+from A2, then this command.
 
-## Step 10. Open the app
+## F. Open the application
 
 In Chrome or Edge open **http://127.0.0.1:8000** (type it; do not open an `.html` file from disk, which
 cannot connect to the backend).
@@ -247,7 +286,7 @@ cannot connect to the backend).
 The frontend needs no separate start: the backend serves `frontend\dist`. (Rebuilding it is only needed if you
 change the frontend code; that needs Bun and `bun install`, `bun run build` in `frontend\`.)
 
-## Step 11. Test the webcam
+## G. Test the laptop webcam
 
 1. Open **Live Monitoring** and press **Start**. Allow the camera when the browser asks.
 2. **Expected:** your camera picture, and the status cards say the camera is working and recognition is connected.
@@ -258,15 +297,15 @@ change the frontend code; that needs Bun and `bun install`, `bun run build` in `
 If the picture is black or "in use by another application", close Zoom/Teams/Camera and press Start again.
 To choose a different webcam: **Settings → Camera → Camera device**, then Stop/Start on Live Monitoring.
 
-## Step 12. Enrol yourself
+## H. Enrol a family member
 
 1. **Access Management → Add Member**: your name, relationship, then **Capture Photo** (look straight at the
    camera, good light, only your face) or **Upload Photo**.
-2. **Register Member**. Enter the admin token from step 7 when asked.
+2. **Register Member**. Enter the admin token from D1 when asked.
 3. **Expected:** the card shows **Enrolled**. If it says the photo was not enrolled, the reason is shown
    (for example no face, two faces, too blurry); try again with a clearer photo.
 
-## Step 13. Test recognition
+## I1. Test recognition: ALLOW, DENY, HOLD
 
 1. **Live Monitoring → Start**, look at the camera.
 2. **Expected:** a green box with your name, **Access Granted**, the virtual door **Unlocked**, then **Locked**
@@ -279,14 +318,14 @@ To choose a different webcam: **Settings → Camera → Camera device**, then St
 Send me the similarity numbers shown for you and for the other person (Security Events → click the entry).
 We use them to check the thresholds (0.50 recognized / 0.35 unknown) for your camera.
 
-## Step 14. Test the Face Recognition switch
+## I2. Test the Face Recognition switch
 
 1. **Settings → Access Control → Face Recognition** off (admin token).
 2. Look at the camera. **Expected:** you are recognized, but the result is **Access On Hold** ("face recognition
    access is turned off"), and the door stays locked.
 3. Turn the switch back on.
 
-## Step 15. Optional: measure recognition with your own photos
+## I3. Optional: measure recognition with your own photos
 
 Put three photos in `D:\smart-home-security\backend\tests\faces\` (this folder is never shared):
 `person_a_1.jpg` and `person_a_2.jpg` (two different photos of you), `person_b_1.jpg` (someone else). Then:
@@ -297,45 +336,135 @@ python -m pytest -s tests\test_vision_runtime.py
 
 **Expected:** `3 passed` and a line `same-person similarity 0.xx, different-person 0.xx`. Send me that line.
 
-## Later: WhatsApp / SMS
+## J. Virtual door and automatic relocking
 
-When you have a Twilio account, fill `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_WHATSAPP_FROM` and/or
-`TWILIO_SMS_FROM`, and `HOMEOWNER_PHONE` in `backend\.env`, restart the backend (Ctrl+C, step 9), then
-**Settings → WhatsApp / SMS → Send test**. The app reports what Twilio confirms: *Queued at Twilio* first, then
-*Delivered* (confirmed), *Sent, delivery not confirmed*, or *Failed* with Twilio's error code. If WhatsApp fails,
-SMS is tried. A Twilio WhatsApp sandbox only delivers to numbers that joined it.
+1. **Settings → Access Control**: Automatic Relock on, 5 s.
+2. Live Monitoring → Start, look at the camera as the enrolled member.
+   **Expected:** Access Granted; the door line says **Door unlocked (virtual)**, and after 5 s **Door locked (virtual)**.
+   Security Events shows `Access Granted`, then `Door Unlocked`, then `Door Locked` ("auto-relock").
+3. An unknown face: Access Denied, the door stays **locked** (no `Door Unlocked` event). Same for a HOLD.
+4. Settings → Automatic Relock off, recognise yourself: the door stays unlocked; **Lock now** locks it. Turn relock on again.
+5. Stop the backend (Ctrl+C) while the page is open: the header says **Backend Offline**; restart it (D3): the door
+   is **locked** after every start.
 
-WhatsApp rule that matters for alerts: Twilio delivers free text only within 24 hours after the homeowner's phone last
-messaged your WhatsApp sender. Outside that window it reports **undelivered (error 63016)** and the app falls back to
-SMS. For reliable WhatsApp alerts, create a template in Twilio's Content Template Builder with `{{1}}` in its body,
-get it approved, and set `TWILIO_WHATSAPP_CONTENT_SID=HX...` in `.env`. With the sandbox, send the join code again
-from the phone before testing.
+| Problem | Cause / fix |
+|---|---|
+| Door never unlocks for you | You get HOLD, not ALLOW: see I1 similarity numbers, Face Recognition switch (I2), liveness (P) must be off |
+| Door unlocks for an unknown face | Stop and send me the Security Events entry: this must never happen |
 
-Test checklist (send me the results; nothing here can be checked without your account and phone):
-1. Settings → **Send test**: the phone receives the WhatsApp message; Settings shows *Delivered*.
-2. Remove `TWILIO_WHATSAPP_FROM` (or use a number that has not joined the sandbox), restart, Send test: SMS arrives,
-   Security Events shows the WhatsApp failure and the SMS delivery.
-3. Look at the camera with nobody enrolled: one "unknown person" alert arrives, not two (repeat limit).
-4. Turn Wi-Fi off, Send test, turn it on within 30 s: one message arrives after the automatic retry.
+## K. Configure Twilio WhatsApp and SMS
 
-## Later: liveness check (photo / screen spoofing)
+What you need from https://console.twilio.com (keep these values only in `backend\.env`):
 
-Off by default. Turn it on only after this test shows it works on your camera.
+| `.env` line | Where to find it | Format |
+|---|---|---|
+| `TWILIO_ACCOUNT_SID` | Console home → Account info | `AC` + 32 characters |
+| `TWILIO_AUTH_TOKEN` | Console home → Account info → Auth Token (show) | 32 characters |
+| `TWILIO_WHATSAPP_FROM` | Messaging → Try it out → Send a WhatsApp message (sandbox number), or your approved WhatsApp sender | `+14155238886`, **without** `whatsapp:` |
+| `TWILIO_SMS_FROM` | Phone Numbers → Manage → Active numbers (a number that can send SMS to India) | `+1...` |
+| `HOMEOWNER_PHONE` | your phone | `+91XXXXXXXXXX` |
+| `TWILIO_WHATSAPP_CONTENT_SID` (optional) | Messaging → Content Template Builder → an **approved** template whose body contains `{{1}}` | `HX` + 32 characters |
 
-1. Print a clear photo of an enrolled member, and have the same face ready on a phone.
-2. `python scripts\liveness_probe.py` and follow the four prompts (turn head, keep still, photo, phone).
-3. It prints the scores and either "Separated. Suggested SHS_LIVENESS_MIN_RANGE=…" or "NOT separated".
-4. Only if separated: in `backend\.env` set `SHS_LIVENESS=hold` and the suggested `SHS_LIVENESS_MIN_RANGE`, restart.
-5. Check in Live Monitoring: the member turning their head gets ALLOW; standing still, the photo and the phone get
-   HOLD with "liveness not confirmed". Send me the probe output and these four results.
+1. **WhatsApp sandbox:** on your phone, send the join code shown in the console (e.g. `join ...`) to the sandbox
+   number on WhatsApp. Twilio only delivers to phones that joined.
+2. Put the values in `backend\.env`, save, then `python scripts\check_config.py`.
+   **Expected:** `OK` for every `TWILIO_*` line and `HOMEOWNER_PHONE (ends …NN)`.
+   `WARN TWILIO_WHATSAPP_CONTENT_SID: not set` is expected with the sandbox.
+3. Restart the backend (Ctrl+C, then D3). **Expected** in the log: `notifications: whatsapp, sms`.
 
-It cannot stop a video of the member turning their head, a 3D mask, or a curved photo. Keep the door virtual.
+Important WhatsApp rule: Twilio delivers free text only **within 24 hours after your phone last sent a message to
+the sender**. Outside that window Twilio reports `undelivered` with error **63016**, and the app then sends the SMS.
+For reliable WhatsApp alerts use an approved template (`TWILIO_WHATSAPP_CONTENT_SID`).
 
-## Later: phone or tablet on the home network (HTTPS)
+Optional, delivery updates pushed by Twilio (instead of only the app asking Twilio every 5 s for 90 s): needs an https
+address that reaches the laptop from the internet, e.g. a Cloudflare tunnel (`cloudflared tunnel --url http://127.0.0.1:8000`
+prints `https://<name>.trycloudflare.com`). Put it in `SHS_PUBLIC_BASE_URL`, add its host name to `SHS_ALLOWED_HOSTS`,
+restart. Twilio then posts to `<SHS_PUBLIC_BASE_URL>/api/notifications/twilio-status`; every post is checked against
+Twilio's signature, and requests through that address always need the token. This also attaches the snapshot to
+WhatsApp alerts (signed link, valid 15 minutes). Without it, both are simply off.
 
-1. Find the laptop's address: `ipconfig` → "IPv4 Address", e.g. `192.168.1.20`.
-2. Make a certificate: `python scripts\make_cert.py 192.168.1.20` (writes `backend\certs\`; keep `shs-key.pem` private).
-3. In `backend\.env` add:
+## L. Test real WhatsApp delivery
+
+1. Send your phone a WhatsApp message to the sender first (opens the 24-hour window), unless you use a template.
+2. **Settings → WhatsApp / SMS → Send test** (admin token).
+3. **Expected** on the phone within a minute: "Smart Home Security: test notification."
+   **Expected** in Settings → Last message: *Queued at Twilio (WHATSAPP)* first, then *Delivered by WHATSAPP (confirmed by Twilio)*.
+4. Security Events → Notifications tab: `Alert accepted by Twilio`, then `Homeowner notified via WHATSAPP: delivered`.
+5. Real alert: look at the camera with nobody enrolled. **Expected:** one WhatsApp "unknown person detected at
+   front-door" (not two; the repeat limit is 2 minutes).
+
+| Settings / event shows | Meaning / fix |
+|---|---|
+| `Failed ... HTTP 401` | Wrong SID or auth token |
+| `Failed ... HTTP 400 ... 21211` | `HOMEOWNER_PHONE` not valid (+91…) |
+| `... error 63015` / `63016` | Phone has not joined the sandbox / outside the 24 h window → SMS should follow (M) |
+| `Sent ..., delivery not confirmed` | Twilio handed it over but WhatsApp did not report back; check the phone |
+| `Not sent: Twilio not reachable, retrying automatically` | No internet; it retries after 30 s, 2 min, 5 min |
+
+## M. Test SMS fallback
+
+1. Make WhatsApp fail on purpose: in `.env` put `#` in front of `TWILIO_WHATSAPP_FROM` (or leave the sandbox:
+   send `stop` to it), restart.
+2. Settings → **Send test**. **Expected:** an SMS on the phone; Last message *Delivered by SMS* (or *Sent by SMS,
+   delivery not confirmed*: many Indian carriers do not return delivery reports).
+3. With WhatsApp configured but outside the 24 h window: **Expected** Security Events shows the WhatsApp failure
+   with error 63016, then the SMS; exactly **one** SMS arrives.
+4. Retry: turn Wi-Fi off, Send test (shows *retrying*), turn Wi-Fi on within 30 s. **Expected:** exactly one message
+   arrives about 30 s later. Restarting the backend in between does not lose it and does not send it twice.
+5. Remove the `#` again and restart.
+
+Twilio trial accounts can only send SMS to verified numbers (Console → Verified Caller IDs) and add a "Sent from your
+Twilio trial account" prefix.
+
+## N. Configure the AI provider (optional)
+
+Without this, Security Events still shows every finding and a rule-based summary.
+
+**Ollama (offline, on the laptop):** install from https://ollama.com, then in a new Command Prompt:
+`ollama pull llama3.1:8b` and, for neural search, `ollama pull nomic-embed-text`. In `.env`:
+```
+SHS_LLM_BASE_URL=http://127.0.0.1:11434/v1
+SHS_LLM_MODEL=llama3.1:8b
+SHS_EMBED_MODEL=nomic-embed-text
+```
+**Cloud:** `SHS_LLM_BASE_URL=https://api.openai.com/v1`, `SHS_LLM_MODEL=gpt-4o-mini`, `SHS_LLM_API_KEY=sk-...`
+(only event text is sent; names become `Member-1` labels). Then `python scripts\check_config.py` (all `AI` lines OK)
+and restart. **Expected** in the log: `AI investigations: llama3.1:8b via 127.0.0.1` and
+`knowledge base: ... (hashed-tfidf-2048 + nomic-embed-text)`.
+
+## O. Test the AI provider from Settings
+
+1. Settings → System & Appearance → **AI model → Test**. **Expected:** "answered in N ms" (and "embeddings OK (768 dims)").
+2. Security Events → View Details → **Re-run** on a finding. **Expected:** status "Explained by llama3.1:8b via 127.0.0.1",
+   a summary that cites real `#event` numbers, and knowledge sources.
+3. Open `http://127.0.0.1:8000/api/intel/kb/eval` and send me `hit_at_1`, `hit_at_3`, `mrr` (word-based index alone: 0.733 / 1.0 / 0.867).
+
+| Result | Fix |
+|---|---|
+| `model "..." not found, try pulling it first` | `ollama pull <model>` |
+| `cannot reach the provider` | Ollama not running (start the Ollama app) |
+| `HTTP 401` | Wrong API key |
+| `no answer within 25 s` | Model too slow on CPU: a smaller model, or `SHS_LLM_TIMEOUT_S=60` |
+
+## P. Liveness with a printed photo and a phone screen
+
+Off by default. It can only change an ALLOW into HOLD. It does not stop a video of the member turning their head,
+a mask or a bent photo.
+
+1. Print a clear photo of an enrolled member; have the same face on a phone.
+2. `python scripts\liveness_probe.py` (backend may be stopped; close Live Monitoring so the camera is free) and follow
+   the four prompts. **Expected:** four lines with scores and either `Separated. Suggested SHS_LIVENESS_MIN_RANGE=...`
+   or `NOT separated`.
+3. Only if separated: in `.env` set `SHS_LIVENESS=hold` and the suggested value, restart.
+4. Live Monitoring: **Expected** you (turning your head a little) get ALLOW after about 3 s; standing perfectly still,
+   the photo and the phone get **HOLD** "liveness not confirmed". Send me the probe output and these results.
+   If any photo or screen gets ALLOW, set `SHS_LIVENESS=off` again and tell me.
+
+## Q. HTTPS and a phone on the same Wi-Fi
+
+1. `ipconfig` → "Wireless LAN adapter Wi-Fi" → **IPv4 Address**, e.g. `192.168.1.20`.
+2. `python scripts\make_cert.py 192.168.1.20`. **Expected:** `valid for: localhost, 127.0.0.1, 192.168.1.20`.
+3. In `.env`:
    ```
    SHS_BIND_HOST=0.0.0.0
    SHS_SSL_CERTFILE=certs/shs-cert.pem
@@ -343,38 +472,22 @@ It cannot stop a video of the member turning their head, a 3D mask, or a curved 
    SHS_ALLOWED_HOSTS=127.0.0.1,localhost,192.168.1.20
    SHS_ALLOWED_ORIGINS=https://127.0.0.1:8000,https://localhost:8000,https://192.168.1.20:8000
    ```
-4. Start with `python scripts\serve.py` (instead of the uvicorn command). It prints `https://0.0.0.0:8000`.
-5. Allow it through Windows Firewall when asked (Private networks only).
-6. On the phone open `https://192.168.1.20:8000`. The browser warns about the self-signed certificate; accept it for
-   this site (or install `certs\shs-cert.pem` as a trusted certificate). For no warning, use mkcert instead:
-   `mkcert -install` then `mkcert 192.168.1.20 localhost 127.0.0.1` and point the two `.env` lines at its files.
-7. The phone asks for the admin token on the first page that needs it. Every request from the phone needs it.
-8. Check Settings → System & Appearance → Network: it should say **HTTPS** and "LAN access on: 192.168.1.20".
+   `python scripts\check_config.py`: the `HTTPS` and `Network` lines must be OK.
+4. Start with `python scripts\serve.py`. **Expected:** `Smart Home Security on https://0.0.0.0:8000`. Allow Python
+   in the Windows Firewall prompt for **Private networks**.
+5. On the laptop open `https://localhost:8000` (accept the certificate warning once). Webcam use needs this or
+   `http://127.0.0.1:8000`.
+6. On the phone (same Wi-Fi) open `https://192.168.1.20:8000`, accept the warning ("Advanced → Proceed").
+   **Expected:** the token dialog; after the token, the Dashboard with the same numbers as on the laptop, live
+   updates when something happens at the camera, snapshots in Security Events.
+7. Settings → Network on the phone: **HTTPS**, "LAN access on: 192.168.1.20".
 
-The phone cannot use its own camera for recognition here: the laptop's Live Monitoring tab runs the webcam. To watch
-the entrance camera from the phone, an app or the 3D scene asks `POST /api/camera/stream-ticket` (admin token) and
-shows the returned MJPEG URL in an `<img>`. The ticket is valid for 60 seconds; a stream lasts at most 10 minutes.
-
-## Later: AI explanations (optional)
-
-Without this, Security Events still shows every finding and a rule-based summary for each one.
-
-1. Easiest offline option: install Ollama from https://ollama.com, then in a new terminal run `ollama pull llama3.1:8b`.
-2. In `backend\.env` set `SHS_LLM_BASE_URL=http://127.0.0.1:11434/v1` and `SHS_LLM_MODEL=llama3.1:8b`, then restart the backend.
-3. The start-up log should say `AI investigations: llama3.1:8b via 127.0.0.1`.
-4. Settings → System & Appearance → AI model should say **Ready**.
-5. In Security Events open **View Details** and press **Re-run** on a finding. The status line should read
-   "Explained by llama3.1:8b via 127.0.0.1". If it says "Rule-based summary (...)", the text in brackets is the reason.
-
-A cloud provider works the same way with its https URL, model name and `SHS_LLM_API_KEY`. Only event text is sent.
-
-6. Optional neural search for the knowledge base: `ollama pull nomic-embed-text`, set `SHS_EMBED_MODEL=nomic-embed-text`,
-   restart. Settings → Knowledge base should show `hashed-tfidf-2048 + nomic-embed-text`. Then open
-   `http://127.0.0.1:8000/api/intel/kb/eval` and send me the `hit_at_1`, `hit_at_3` and `mrr` numbers.
-7. Settings → AI model → **Test** sends one fixed sentence (no recorded data) and shows the answer time, or the
-   provider's error (for Ollama, "model not found, try pulling it first" means step 1 was skipped).
-
-Tested here only against MOCK servers shaped like Ollama and OpenAI responses. No real provider has been called.
+| Problem | Fix |
+|---|---|
+| Phone: "site can't be reached" | Firewall: Windows Security → Firewall → Allow an app → Python (Private); laptop and phone on the same Wi-Fi (not guest) |
+| `Invalid host header` | The address is missing from `SHS_ALLOWED_HOSTS` |
+| Page loads but never updates / changes fail | The address is missing from `SHS_ALLOWED_ORIGINS` (must be `https://<IP>:8000` exactly) |
+| Address changed after a router restart | Repeat 1–3, or reserve the address in the router |
 
 ## Starting over without losing anything
 
@@ -385,18 +498,18 @@ The next start creates a new empty database. Nothing needs to be deleted.
 
 | Message | Cause | Fix |
 |---|---|---|
-| `'py' is not recognized` | Python launcher not installed | Step 1: install Python 3.11 with "py launcher" ticked |
-| `No suitable Python runtime found` | 3.11 not installed | Step 1 |
-| `.venv\Scripts\activate` is not recognized | Wrong folder or step 3 not done | `cd /d D:\smart-home-security\backend`, then step 3 |
-| `Could not find a version that satisfies the requirement onnxruntime==1.20.1` | 32-bit Python or not 3.11 | Step 3 must print `Python 3.11` and `64 bit` |
-| `DLL load failed while importing onnxruntime_pybind11_state` or `cv2` | Visual C++ Redistributable missing | Step 5 fix |
+| `'py' is not recognized` | Python launcher not installed | A1: install Python 3.11 with "py launcher" ticked |
+| `No suitable Python runtime found` | 3.11 not installed | A1 |
+| `.venv\Scripts\activate` is not recognized | Wrong folder or A2 not done | `cd /d D:\smart-home-security\backend`, then A2 |
+| `Could not find a version that satisfies the requirement onnxruntime==1.20.1` | 32-bit Python or not 3.11 | A2 must print `Python 3.11` and `64 bit` |
+| `DLL load failed while importing onnxruntime_pybind11_state` or `cv2` | Visual C++ Redistributable missing | A4 fix |
 | Both `opencv-python` and `opencv-python-headless` in `pip list` | Another package pulled in OpenCV | `pip uninstall opencv-python` |
-| `SSL: CERTIFICATE_VERIFY_FAILED` / `URLError` in step 6 | Proxy or antivirus | Step 6, browser download with `--zip` |
-| `face models could not be loaded: model file missing` | Step 6 not done or wrong folder | Step 6, then check `dir` there |
+| `SSL: CERTIFICATE_VERIFY_FAILED` / `URLError` in C | Proxy or antivirus | C, browser download with `--zip` |
+| `face models could not be loaded: model file missing` | C not done or wrong folder | C, then check `dir` there |
 | `ModuleNotFoundError: No module named 'app'` | Started from the wrong folder | Run from `D:\smart-home-security\backend` |
 | `[Errno 10048] ... only one usage of each socket address` | Port 8000 in use | Stop the other server, or use `--port 8001` and add `http://127.0.0.1:8001` to `SHS_ALLOWED_ORIGINS` in `.env` |
 | `Invalid host header` in the browser | Opened by IP address or a different name | Use `http://127.0.0.1:8000` or `http://localhost:8000` |
-| Header says **Backend Offline** | Backend window closed or crashed | Look at the backend window; start it again (step 9) |
+| Header says **Backend Offline** | Backend window closed or crashed | Look at the backend window; start it again (D3) |
 | Every change says **Admin token required** | Token not entered or wrong | Copy `SHS_ADMIN_TOKEN` from `backend\.env` exactly |
 | "too many wrong admin tokens" | 10 wrong tokens in 5 minutes | Wait 5 minutes, then use the right token |
 | Camera "permission was denied" | Browser blocked the camera | Camera icon in the address bar → Allow → Start |

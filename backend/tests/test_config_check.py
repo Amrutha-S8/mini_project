@@ -73,10 +73,12 @@ def test_local_ollama_needs_no_key(settings):
 
 def test_command_exit_code_and_no_secret_output(tmp_path):
     env_file = tmp_path / "backend-env"
-    r = subprocess.run([sys.executable, str(SCRIPTS / "check_config.py")], capture_output=True, text=True,
-                       env={"PATH": "", "PYTHONPATH": ":".join(sys.path), "SHS_ADMIN_TOKEN": GOOD["admin_token"],
-                            "SHS_DATA_DIR": str(tmp_path), "TWILIO_AUTH_TOKEN": GOOD["twilio_auth_token"]})
-    assert r.returncode == 1  # models missing / Twilio incomplete in this environment
+    import os
+
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path), "SHS_ADMIN_TOKEN": GOOD["admin_token"],
+           "SHS_DATA_DIR": str(tmp_path), "SHS_MODELS_DIR": str(tmp_path / "no-models"), "TWILIO_AUTH_TOKEN": GOOD["twilio_auth_token"]}
+    r = subprocess.run([sys.executable, str(SCRIPTS / "check_config.py")], capture_output=True, text=True, env=env)
+    assert r.returncode == 1  # models missing (empty folder on purpose), so there is an ERROR on every machine
     assert GOOD["admin_token"] not in r.stdout and GOOD["twilio_auth_token"] not in r.stdout
     assert "[Admin]" in r.stdout and "OK    SHS_ADMIN_TOKEN" in r.stdout
     assert not env_file.exists()

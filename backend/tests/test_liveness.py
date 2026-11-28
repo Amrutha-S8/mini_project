@@ -136,8 +136,10 @@ def test_engine_applies_liveness_only_when_enabled(settings, clock):
 
 
 def test_liveness_setting_is_validated(monkeypatch):
-    from app.config import load_settings
+    from app import config
 
+    monkeypatch.setattr(config, "_load_dotenv", lambda path: None)  # never read the real backend/.env in tests
+    load_settings = config.load_settings
     monkeypatch.setenv("SHS_LIVENESS", "maybe")
     with pytest.raises(ValueError):
         load_settings()
