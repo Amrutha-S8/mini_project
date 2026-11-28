@@ -132,6 +132,16 @@ def test_public_base_must_be_https():
         _https_or_none("http://door.example.net")
 
 
+def wait_calls(t, n, timeout=5.0):
+    """The notifier's own worker thread (started by the app) may send the alert; wait for it."""
+    import time
+
+    end = time.time() + timeout
+    while len(t.calls) < n and time.time() < end:
+        time.sleep(0.02)
+    return t.calls
+
+
 def snapshot_app(settings, clock, transport, base):
     s = replace(settings, public_base_url=base, **CREDS)
     app = create_app(s, analyzer_factory=lambda s: (FakeAnalyzer(), None), notifier_transport=transport, clock=clock, background=False)
@@ -148,6 +158,7 @@ def test_no_media_without_public_address(settings, clock):
         app.state.events.emit("unknown_person", "critical", "Unknown person detected", camera_id="front-door", data={"track_id": 1},
                               snapshot="unknown-1.jpg")
         app.state.notifier.drain()
+        wait_calls(t, 1)
     assert t.calls and "MediaUrl" not in t.calls[0][1]  # default: the snapshot never leaves the laptop
 
 
@@ -159,7 +170,7 @@ def test_signed_snapshot_link(settings, clock):
         e = app.state.events.emit("unknown_person", "critical", "Unknown person detected", camera_id="front-door",
                                   data={"track_id": 1}, snapshot="unknown-1.jpg")
         app.state.notifier.drain()
-        form = t.calls[0][1]
+        form = wait_calls(t, 1)[0][1]
         url = urlparse(form["MediaUrl"])
         assert url.scheme == "https" and url.netloc == "door.example.net" and url.path == f"/api/media/snapshot/{e['id']}.jpg"
         q = parse_qs(url.query)
@@ -184,4 +195,5 @@ def test_signed_snapshot_link(settings, clock):
         app2.state.events.emit("unknown_person", "critical", "Unknown person detected", camera_id="front-door",
                                data={"track_id": 2}, snapshot="unknown-1.jpg")
         app2.state.notifier.drain()
+        wait_calls(t2, 2)
     assert "MediaUrl" in t2.calls[0][1] and "MediaUrl" not in t2.calls[1][1]

@@ -51,7 +51,8 @@ def test_search_text_is_data_not_sql_or_wildcards(settings, clock):
     app = build(settings, clock)
     c, *_ = setup(app, clock)
     total = c.get("/api/security/events", params={"range": "all"}).json()["total"]
-    for evil in ("' OR 1=1 --", "%", "_", "\\", "\"; DROP TABLE events; --"):
+    # "_" is not in this list: a literal underscore really does match types such as access_decision
+    for evil in ("' OR 1=1 --", "%", "\\", "\"; DROP TABLE events; --"):
         r = c.get("/api/security/events", params={"range": "all", "q": evil})
         assert r.status_code == 200 and r.json()["total"] < total, evil
     assert c.get("/api/security/events", params={"range": "all", "q": "100%"}).json()["total"] == 1  # literal %

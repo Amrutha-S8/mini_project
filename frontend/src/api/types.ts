@@ -327,7 +327,7 @@ export interface DeliveryDto {
   created_at: number;
   event_id: number | null;
   channel: string;
-  status: "accepted" | "sent" | "delivered" | "failed" | "not_configured";
+  status: "accepted" | "sent" | "delivered" | "failed" | "not_configured" | "retrying";
   detail: string | null;
 }
 
