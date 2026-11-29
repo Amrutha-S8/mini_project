@@ -45,9 +45,16 @@ def _buckets(since: float, until: float, unit: str, local: Callable[[float], dat
     return out or [since]
 
 
-def report(db: Database, rng: str, now: float, local: Callable[[float], datetime] = datetime.fromtimestamp) -> dict:
+def report(db: Database, rng: str, now: float, local: Callable[[float], datetime] = datetime.fromtimestamp,
+           window: tuple[float, float] | None = None) -> dict:
+    """rng: 24h | 7d | 30d | all | custom (then window = (since, until), checked by the caller)."""
     first = db.one("SELECT MIN(created_at) AS t FROM access_decisions")["t"]
-    if rng == "all":
+    if rng == "custom":
+        since = count_since = window[0]
+        now = window[1]
+        span = now - since
+        unit = "hour" if span <= 2 * 86400 else "day" if span <= 62 * 86400 else "week"
+    elif rng == "all":
         since = first if first is not None else now
         span = now - since
         unit = "day" if span <= 62 * 86400 else "week"
@@ -124,7 +131,8 @@ def report(db: Database, rng: str, now: float, local: Callable[[float], datetime
     members = sorted(people.values(), key=lambda p: (order[p["kind"]], -p["total"], p["name"]))
     previous = None
     if rng != "all":
-        previous = attempt_counts(db, count_since - RANGES[rng], count_since - 1e-6)
+        length = RANGES[rng] if rng in RANGES else now - since
+        previous = attempt_counts(db, count_since - length, count_since - 1e-6)
     pending_now = db.one("SELECT COUNT(*) AS n FROM access_decisions WHERE hold_state = 'pending'")["n"]
     return {
         "range": rng, "since": since, "until": now, "bucket": unit, "first_record_at": first,
@@ -132,6 +140,39 @@ def report(db: Database, rng: str, now: float, local: Callable[[float], datetime
         "members": members, "pending_holds_now": pending_now,
         "alerts": {"total": len(alerts), "high": sum(1 for a in alerts if a["severity"] == "critical"),
                    "medium": sum(1 for a in alerts if a["severity"] == "warning")},
+        **monitoring_stats(db, count_since, now),
+    }
+
+
+def monitoring_stats(db: Database, since: float, until: float) -> dict:
+    """Tampering, camera and recognition figures for the same window, from recorded events and decisions."""
+    w = (since, until)
+    mon = {r["k"]: r["n"] for r in db.query(
+        "SELECT json_extract(data_json, '$.kind') AS k, COUNT(*) AS n FROM events WHERE type = 'security_alert' "
+        "AND json_extract(data_json, '$.source') = 'security-monitor' AND created_at >= ? AND created_at <= ? GROUP BY k", w)}
+    liveness = db.one("SELECT COUNT(*) AS n FROM access_decisions WHERE parent_id IS NULL AND reason LIKE '%liveness not confirmed%' "
+                      "AND created_at >= ? AND created_at <= ?", w)["n"]
+    tokens = db.one("SELECT COUNT(*) AS n FROM events WHERE type = 'system' AND message LIKE 'Too many wrong admin tokens%' "
+                    "AND created_at >= ? AND created_at <= ?", w)["n"]
+    cam = db.one("SELECT SUM(type = 'camera_connected') AS sessions, SUM(type = 'camera_disconnected') AS disconnects, "
+                 "COALESCE(SUM(CASE WHEN type = 'camera_disconnected' THEN json_extract(data_json, '$.frames') END), 0) AS frames "
+                 "FROM events WHERE type IN ('camera_connected', 'camera_disconnected') AND created_at >= ? AND created_at <= ?", w)
+    rec = db.one("SELECT SUM(kind = 'AUTO' AND outcome = 'ALLOW') AS recognized, "
+                 "SUM(kind = 'AUTO' AND outcome = 'HOLD' AND reason LIKE 'recognition uncertain%') AS uncertain, "
+                 "SUM(kind = 'AUTO' AND outcome = 'DENY' AND member_id IS NULL AND member_name IS NULL) AS unknown, "
+                 "AVG(CASE WHEN kind = 'AUTO' AND outcome = 'ALLOW' THEN similarity END) AS avg_match, "
+                 "MIN(CASE WHEN kind = 'AUTO' AND outcome = 'ALLOW' THEN similarity END) AS min_match "
+                 "FROM access_decisions WHERE parent_id IS NULL AND created_at >= ? AND created_at <= ?", w)
+    faces = (rec["recognized"] or 0) + (rec["uncertain"] or 0) + (rec["unknown"] or 0)
+    camera_tamper = sum(v for k, v in mon.items() if str(k).startswith("tamper_"))
+    return {
+        "tamper": {"total": camera_tamper + mon.get("untrusted_context", 0) + liveness + tokens, "camera": camera_tamper,
+                   "by_kind": {k: v for k, v in mon.items() if k}, "liveness_failed": liveness, "wrong_admin_tokens": tokens},
+        "camera": {"sessions": cam["sessions"] or 0, "disconnects": cam["disconnects"] or 0, "frames": int(cam["frames"] or 0)},
+        "recognition": {"decided_faces": faces, "recognized": rec["recognized"] or 0, "uncertain": rec["uncertain"] or 0, "unknown": rec["unknown"] or 0,
+                        "recognized_share": round((rec["recognized"] or 0) / faces, 3) if faces else None,
+                        "avg_match_similarity": round(rec["avg_match"], 3) if rec["avg_match"] is not None else None,
+                        "min_match_similarity": round(rec["min_match"], 3) if rec["min_match"] is not None else None},
     }
 
 

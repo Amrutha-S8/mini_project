@@ -64,6 +64,22 @@ goto :envdone
 echo  [4/5] Settings file: backend\.env
 :envdone
 
+rem first start: a few questions instead of editing backend\.env (all optional)
+"%VPY%" scripts\setup_wizard.py --check >nul 2>&1
+if errorlevel 1 "%VPY%" scripts\setup_wizard.py
+
+rem face models (about 280 MB, once). Without them the app runs but cannot recognise faces.
+if exist "models\buffalo_l\det_10g.onnx" if exist "models\buffalo_l\w600k_r50.onnx" goto :modelsok
+echo.
+set "DL=Y"
+set /p "DL=  Face models are not installed. Download them now (about 280 MB)? [Y/n]: "
+if /I "%DL%"=="n" goto :modelsdone
+"%VPY%" scripts\download_models.py
+:modelsok
+"%VPY%" scripts\verify_models.py
+if errorlevel 1 echo  Face recognition will show as unavailable until the problem above is fixed. The rest of the app works.
+:modelsdone
+
 rem port from backend\.env (SHS_PORT=...), default 8000
 set "PORT=8000"
 for /f "tokens=2 delims==" %%p in ('findstr /B /C:"SHS_PORT=" .env 2^>nul') do set "PORT=%%p"
@@ -82,7 +98,8 @@ echo  [5/5] Starting the backend at %URL%
 echo        The app opens in your browser in a few seconds. Keep this window open.
 echo        To stop the backend: press Ctrl+C in this window.
 echo.
-start "" /min cmd /c "timeout /t 6 /nobreak >nul & start "" %URL%"
+rem open the browser only when the backend really answers (up to 90 s, e.g. while face models load)
+start "" /min "%VPY%" scripts\open_when_ready.py %URL% 90
 "%VPY%" scripts\serve.py
 echo.
 echo  The backend has stopped. If you did not stop it yourself, the lines above say why.
@@ -99,10 +116,14 @@ exit /b 0
 
 rem ---------------------------------------------------------------- messages
 :portbusy
-echo  Port %PORT% is already in use. Usually the backend is already running in another window.
-echo  Opening %URL% ... If the page says "can't be reached", close the other program using port %PORT%
-echo  (or put SHS_PORT=8001 in backend\.env) and start this file again.
+"%VPY%" -c "import json,sys,urllib.request;b=json.load(urllib.request.urlopen(sys.argv[1]+'/api/health',timeout=3));sys.exit(0 if b.get('ok') is True and 'version' in b else 1)" %URL% >nul 2>&1
+if errorlevel 1 goto :portother
+echo  Smart Home Security is already running (another window). Opening %URL% - no second copy is started.
 start "" %URL%
+goto :end
+:portother
+echo  ERROR: port %PORT% is used by another program, not by Smart Home Security.
+echo  Close that program, or put SHS_PORT=8001 in backend\.env, then start this file again.
 goto :end
 
 :nopython

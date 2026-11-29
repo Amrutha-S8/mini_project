@@ -62,6 +62,30 @@ class FrameAnalysis:
         return buf.tobytes() if ok else None
 
 
+# lighting of the face itself (0-255 grey): too dark, washed out, or so flat it is probably covered or a blank area
+MIN_FACE_BRIGHTNESS = 45.0
+MAX_FACE_BRIGHTNESS = 225.0
+MIN_FACE_CONTRAST = 12.0
+
+
+def face_quality(score: float, side_px: int, sharpness: float, brightness: float, contrast: float,
+                 min_det_score: float = 0.6, min_face_px: int = 60, min_sharpness: float = 40.0) -> str | None:
+    """None when the face is usable for recognition, else the reason (shown to the homeowner as-is)."""
+    if score < min_det_score:
+        return f"low detection score {score:.2f}"
+    if side_px < min_face_px:
+        return f"face too small ({side_px} px): move closer"
+    if brightness < MIN_FACE_BRIGHTNESS:
+        return f"face too dark ({brightness:.0f}/255): add light in front of the face"
+    if brightness > MAX_FACE_BRIGHTNESS:
+        return f"face overexposed ({brightness:.0f}/255): avoid strong light behind or on the face"
+    if contrast < MIN_FACE_CONTRAST:
+        return f"face area too flat ({contrast:.0f}): partly covered or out of focus"
+    if sharpness < min_sharpness:
+        return f"image too blurry ({sharpness:.0f}): hold still"
+    return None
+
+
 class InvalidImage(ValueError):
     pass
 
@@ -133,13 +157,8 @@ class FaceAnalyzer:
                 continue
             gray = cv2.cvtColor(img[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
             sharp = float(cv2.Laplacian(cv2.resize(gray, (112, 112)), cv2.CV_64F).var())
-            reason = None
-            if score < self.min_det_score:
-                reason = f"low detection score {score:.2f}"
-            elif min(bw, bh) < self.min_face_px:
-                reason = f"face too small ({min(bw, bh)} px)"
-            elif sharp < self.min_sharpness:
-                reason = f"image too blurry ({sharp:.0f})"
+            reason = face_quality(float(score), min(bw, bh), sharp, float(gray.mean()), float(gray.std()),
+                                  self.min_det_score, self.min_face_px, self.min_sharpness)
             emb = None
             if reason is None:
                 with self._lock:

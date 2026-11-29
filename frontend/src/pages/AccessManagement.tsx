@@ -15,6 +15,7 @@ import { navigate, useDismiss } from "../lib/hooks";
 import { enrollBadge } from "../access/logic";
 import { MemberDialog } from "../access/MemberDialog";
 import { ConfirmDialog, Toasts, useToasts } from "../access/ui";
+import { MemberAccessDialog, PendingApprovalsDialog, describeSchedule } from "../access/MemberAccessDialog";
 import { Card, CardTitle, useAccessData } from "../access/shared";
 
 /* ------------------------------------------------------------------ page */
@@ -22,13 +23,15 @@ import { Card, CardTitle, useAccessData } from "../access/shared";
 export function AccessManagement() {
   const d = useAccessData();
   const toasts = useToasts();
-  const [dialog, setDialog] = useState<{ kind: "add" } | { kind: "edit"; member: MemberDto } | { kind: "remove"; member: MemberDto } | null>(null);
+  const [dialog, setDialog] = useState<{ kind: "add" } | { kind: "pending" } | { kind: "edit" | "access" | "remove"; member: MemberDto } | null>(null);
   const close = () => setDialog(null);
 
   return (
     <>
       <FamilyCard members={d.members} error={d.error} onAdd={() => setDialog({ kind: "add" })}
         onEdit={(m) => setDialog({ kind: "edit", member: m })}
+        onAccess={(m) => setDialog({ kind: "access", member: m })}
+        onPending={() => setDialog({ kind: "pending" })}
         onRemove={(m) => setDialog({ kind: "remove", member: m })}
         onRetry={async (m) => {
           try {
@@ -44,6 +47,8 @@ export function AccessManagement() {
 
       {dialog?.kind === "add" && <MemberDialog member={null} onClose={close} onSaved={(r) => { toasts.push(r.tone, r.text, 9000); d.loadMembers(); }} />}
       {dialog?.kind === "edit" && <MemberDialog member={dialog.member} onClose={close} onSaved={(r) => { toasts.push(r.tone, r.text, 9000); d.loadMembers(); }} />}
+      {dialog?.kind === "access" && <MemberAccessDialog member={dialog.member} onClose={close} onSaved={(t, tone) => { toasts.push(tone, t, 9000); d.loadMembers(); }} />}
+      {dialog?.kind === "pending" && <PendingApprovalsDialog onClose={close} onChanged={(t, tone) => toasts.push(tone, t, 9000)} />}
       {dialog?.kind === "remove" && (
         <ConfirmDialog
           title={`Remove ${dialog.member.name}?`}
@@ -65,7 +70,9 @@ export function AccessManagement() {
 
 /* ------------------------------------------------------------------ family members */
 
-function FamilyCard({ members, error, onAdd, onEdit, onRemove, onRetry }: {
+function FamilyCard({ members, error, onAdd, onEdit, onAccess, onPending, onRemove, onRetry }: {
+  onAccess: (m: MemberDto) => void;
+  onPending: () => void;
   members: MemberDto[] | null;
   error: string | null;
   onAdd: () => void;
@@ -77,9 +84,14 @@ function FamilyCard({ members, error, onAdd, onEdit, onRemove, onRetry }: {
     <Card label="Family members" class="family-card flex min-h-0 flex-col px-16 pt-14 pb-14" delay={60}>
       <div class="flex items-center justify-between">
         <CardTitle icon="users">Family Members</CardTitle>
-        <button type="button" class="neon-button am-add inline-flex h-28 cursor-pointer items-center gap-6 rounded-8 px-12 text-12 font-medium" onClick={onAdd}>
-          <Icon name="plus" size="0.875rem" strokeWidth={2.6} /> Add Member
-        </button>
+        <span class="flex gap-8">
+          <button type="button" class="am-btn am-btn-sm inline-flex items-center gap-6" onClick={onPending} data-testid="am-pending">
+            <Icon name="circlePause" size="0.85rem" /> Pending approvals
+          </button>
+          <button type="button" class="neon-button am-add inline-flex h-28 cursor-pointer items-center gap-6 rounded-8 px-12 text-12 font-medium" onClick={onAdd}>
+            <Icon name="plus" size="0.875rem" strokeWidth={2.6} /> Add Member
+          </button>
+        </span>
       </div>
       {/* No registered members to show (offline, loading, or none yet): four labelled placeholders. */}
       {members === null || members.length === 0 ? (
@@ -99,7 +111,7 @@ function FamilyCard({ members, error, onAdd, onEdit, onRemove, onRetry }: {
       ) : (
         <>
           <div class="am-members mt-14 flex-none" role="list">
-            {members.map((m, i) => <MemberCard key={m.id} member={m} index={i} onEdit={onEdit} onRemove={onRemove} onRetry={onRetry} />)}
+            {members.map((m, i) => <MemberCard key={m.id} member={m} index={i} onEdit={onEdit} onAccess={onAccess} onRemove={onRemove} onRetry={onRetry} />)}
           </div>
           {error && (
             <p class="am-note m-0 mt-auto flex items-center gap-6 text-11" role="status">
@@ -138,7 +150,8 @@ function MemberPhoto({ member, class: cls }: { member: MemberDto; class: string 
   return <MemberAvatar seed={member.id} class={cls} />;
 }
 
-function MemberCard({ member, index, onEdit, onRemove, onRetry }: {
+function MemberCard({ member, index, onEdit, onAccess, onRemove, onRetry }: {
+  onAccess: (m: MemberDto) => void;
   member: MemberDto;
   index: number;
   onEdit: (m: MemberDto) => void;
@@ -167,6 +180,9 @@ function MemberCard({ member, index, onEdit, onRemove, onRetry }: {
             <button type="button" role="menuitem" class={item} onClick={() => { setOpen(false); onEdit(member); }}>
               <Icon name="image" size="0.875rem" /> {member.has_photo ? "Update photo" : "Add photo"}
             </button>
+            <button type="button" role="menuitem" class={item} onClick={() => { setOpen(false); onAccess(member); }}>
+              <Icon name="keyRound" size="0.875rem" /> Access &amp; schedule
+            </button>
             {canRetry && (
               <button type="button" role="menuitem" class={item} disabled={retrying}
                 onClick={async () => { setOpen(false); setRetrying(true); await onRetry(member); setRetrying(false); }}>
@@ -187,6 +203,11 @@ function MemberCard({ member, index, onEdit, onRemove, onRetry }: {
         <Icon name={badge.tone === "ok" ? "circleCheck" : "circleAlert"} size="0.8rem" strokeWidth={2.4} />
         {retrying ? "Enrolling…" : badge.label}
       </span>
+      {(!member.active || member.schedule) && ( // shown only when access is limited (the default needs no line)
+        <span class={`mt-4 text-10 ${member.active ? "text-(color:--text-muted)" : "font-semibold text-bad"}`} data-testid="member-access-state" title={describeSchedule(member.schedule)}>
+          {member.active ? "Scheduled access" : "Deactivated"}
+        </span>
+      )}
     </div>
   );
 }

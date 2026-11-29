@@ -31,7 +31,8 @@ class CameraService:
         self.snapshots_dir = snapshots_dir
         self.clock = clock
         self.active: dict[str, "CameraSession"] = {}
-        self.latest: dict[str, tuple[float, bytes]] = {}  # newest JPEG per camera, for the authenticated MJPEG view
+        self.latest: dict[str, tuple[float, bytes]] = {}
+        self.monitor = None  # SecurityMonitor, set by create_app  # newest JPEG per camera, for the authenticated MJPEG view
 
     def latest_frame(self, camera_id: str, max_age_s: float = 5.0) -> tuple[float, bytes] | None:
         """The newest frame if the camera is still live; None for a stopped or stale camera."""
@@ -79,6 +80,8 @@ class CameraSession:
         self.svc.active.pop(self.session_id, None)
         self.svc.events.emit("camera_disconnected", "warning", f"{self.camera_id} disconnected: {reason}", camera_id=self.camera_id,
                              data={"session": self.session_id, "frames": self.frames})
+        if self.svc.monitor is not None:
+            self.svc.monitor.on_close(self.camera_id, self.session_id)
 
     def process(self, seq: int, jpeg: bytes) -> dict:
         svc = self.svc
@@ -87,6 +90,8 @@ class CameraSession:
         now = svc.clock()
         self.last_frame_at = now
         svc.latest[self.camera_id] = (now, jpeg)
+        if svc.monitor is not None:  # tamper indicators from the frame itself; observation only, never a decision
+            svc.monitor.on_frame(self.camera_id, self.session_id, jpeg)
         analyzer, reason = svc.analyzer_state()
         if analyzer is None:
             return {"type": "detections", "seq": seq, "vision": {"ready": False, "reason": reason}, "faces": [], "latency_ms": 0}

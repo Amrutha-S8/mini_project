@@ -105,7 +105,7 @@ def test_tamper_counts_liveness_failures_and_wrong_token_bursts(client):
     for _ in range(11):
         other.patch("/api/access/settings", json={}, headers={"Authorization": "Bearer wrong"})
     t = summary(client)["tamper"]
-    assert t == {"total": 2, "liveness_failed": 1, "wrong_admin_tokens": 1}
+    assert t == {"total": 2, "liveness_failed": 1, "wrong_admin_tokens": 1, "camera": 0, "untrusted_context": 0}
 
 
 def test_database_failure_is_503_not_backend_offline(client, monkeypatch):

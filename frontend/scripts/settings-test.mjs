@@ -132,7 +132,11 @@ if (mode === "offline") {
     && /Not set/.test(await text('[data-testid="st-sms"]')) && /TWILIO_AUTH_TOKEN/.test(await text('[data-testid="st-twilio"]')) && /Not set/.test(await text('[data-testid="st-recipient"]')));
   check("Admin token shown as set, never its value", /Set/.test(await text('[data-testid="st-admin-token"]')) && !(await page.content()).includes(TOKEN));
   const sys = await text('[data-testid="st-system"]');
-  check("Read-only system values come from the backend", sys.includes(`≥ ${v.system.recognized_at_similarity.toFixed(2)}`) && sys.includes(`${v.system.snapshot_retention_days} days`), sys);
+  const sysSel = (k) => page.locator(`[data-testid="st-sys-${k}-select"]`).inputValue();
+  check("System values (editable thresholds, HOLD timeout, retention; read-only cooldown) come from the backend",
+    Number(await sysSel("recognized_at_similarity")) === v.system.recognized_at_similarity && Number(await sysSel("unknown_below_similarity")) === v.system.unknown_below_similarity
+    && Number(await sysSel("hold_timeout_s")) === v.system.hold_timeout_s && Number(await sysSel("snapshot_retention_days")) === v.system.snapshot_retention_days
+    && /Decision cooldown/.test(sys), sys);
   check("Camera card shows the real recognition engine state", (await text('[data-testid="st-vision"]')).includes(v.camera.vision.ready ? "Ready" : (v.camera.vision.reason ?? "").slice(0, 20)), await text('[data-testid="st-vision"]'));
 
   // ---------------------------------------------------------------- change on this laptop: no token prompt

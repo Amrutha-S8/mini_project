@@ -1,5 +1,7 @@
 import type {
   AccessDecisionRow,
+  SystemSettingKey,
+  MemberSchedule,
   DashboardRange,
   DashboardSummaryDto,
   FaceScanAngles,
@@ -232,7 +234,7 @@ export const api = {
     if (frontPitch !== null) fd.append("front_pitch", String(frontPitch));
     return admin<ScanCheckDto>("POST", "/api/enroll/scan-check", fd);
   },
-  updateMember: (id: number, fields: { name?: string; relation?: string }) => admin<MemberDto>("PATCH", `/api/members/${id}`, fields),
+  updateMember: (id: number, fields: { name?: string; relation?: string; active?: boolean; schedule?: MemberSchedule | null }) => admin<MemberDto>("PATCH", `/api/members/${id}`, fields),
   setMemberPhoto: (id: number, photo: Blob) => {
     const fd = new FormData();
     fd.append("photo", photo, "photo.jpg");
@@ -244,8 +246,10 @@ export const api = {
   /** `v` busts the browser cache when the photo changes. */
   memberPhotoUrl: (id: number, v: number | null) => `${apiBase()}/api/members/${id}/photo?v=${v ?? 0}`,
   /* ---- Page 3: access ---- */
-  decisions: (params: { limit?: number; beforeId?: number; outcome?: string } = {}, signal?: AbortSignal) => {
+  decisions: (params: { limit?: number; beforeId?: number; outcome?: string; memberId?: number; pendingHolds?: boolean } = {}, signal?: AbortSignal) => {
     const q = new URLSearchParams({ limit: String(params.limit ?? 20) });
+    if (params.memberId) q.set("member_id", String(params.memberId));
+    if (params.pendingHolds) q.set("pending_holds", "true");
     if (params.beforeId) q.set("before_id", String(params.beforeId));
     if (params.outcome) q.set("outcome", params.outcome);
     return get<{ items: AccessDecisionRow[] }>(`/api/access/decisions?${q}`, signal).then((r) => r.items);
@@ -272,14 +276,32 @@ export const api = {
 
   // Page 5: Analytics (read-only)
   dashboardSummary: (range: DashboardRange, signal?: AbortSignal) => get<DashboardSummaryDto>(`/api/dashboard/summary?range=${range}`, signal),
-  analytics: (range: SecurityRange, signal?: AbortSignal) => get<AnalyticsDto>(`/api/analytics?range=${range}`, signal),
-  analyticsExport: (range: SecurityRange) => download(`/api/analytics/export.csv?range=${range}`, "analytics.csv"),
+  analytics: (range: SecurityRange, signal?: AbortSignal, win?: TimeWindow | null) => get<AnalyticsDto>(`/api/analytics?${windowParams(range, win)}`, signal),
+  analyticsPdf: (range: SecurityRange, win?: TimeWindow | null) => download(`/api/analytics/report.pdf?${windowParams(range, win)}`, "analytics.pdf"),
+  incidentPdf: (eventId: number) => download(`/api/security/events/${eventId}/report.pdf`, `incident-${eventId}.pdf`),
+  analyticsExport: (range: SecurityRange, win?: TimeWindow | null) => download(`/api/analytics/export.csv?${windowParams(range, win)}`, "analytics.csv"),
 
   // Page 6: Settings. Every change goes through admin() (admin token) and returns the saved values.
   settings: (signal?: AbortSignal) => get<SettingsDto>("/api/settings", signal),
   updateAlertPrefs: (changes: Partial<Omit<AlertPrefsDto, "levels" | "cooldown_seconds_range">>) => admin<AlertPrefsDto>("PATCH", "/api/settings/alerts", changes),
   updateCameraPrefs: (changes: { frame_rate: number }) => admin<CameraPrefsDto>("PATCH", "/api/settings/camera", changes),
   adminCheck: () => admin<{ ok: true }>("GET", "/api/settings/admin-check"),
+  updateSystemSettings: (changes: Partial<Record<SystemSettingKey, number>>) => admin<SettingsDto["system"]>("PATCH", "/api/settings/system", changes),
+  /** admin() is JSON; the backup is a file, so it is fetched with the same token rules here */
+  backup: async () => {
+    const t = getAdminToken();
+    const res = await fetch(apiBase() + "/api/system/backup", { headers: t ? { Authorization: `Bearer ${t}` } : {} });
+    if (res.status === 401) throw new ApiError(401, "Admin token required on this device");
+    if (!res.ok) throw new ApiError(res.status, await errorDetail(res));
+    const cd = res.headers.get("content-disposition") ?? "";
+    return { blob: await res.blob(), filename: /filename="([^"]+)"/.exec(cd)?.[1] ?? "backup.db" };
+  },
+  restore: (file: File) => {
+    const fd = new FormData();
+    fd.append("backup", file, file.name);
+    return admin<{ staged: boolean; restart_required: boolean; members: number; decisions: number; events: number }>("POST", "/api/system/restore", fd);
+  },
+  cancelRestore: () => admin<{ staged: boolean }>("DELETE", "/api/system/restore"),
   door: (signal?: AbortSignal) => get<DoorDto>("/api/door", signal),
   /** Short-lived ticket for the read-only MJPEG camera view (admin token required, also on this computer). */
   streamTicket: (cameraId = "front-door") => admin<{ ticket: string; expires_at: number; url: string; live: boolean }>("POST", `/api/camera/stream-ticket?camera_id=${encodeURIComponent(cameraId)}`),

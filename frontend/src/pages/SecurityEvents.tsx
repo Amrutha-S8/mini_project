@@ -10,7 +10,7 @@ import { AuthedImg } from "../components/AuthedImg";
 import type { ComponentChildren } from "preact";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { Icon, type IconName } from "../components/Icon";
-import { api, subscribeEvents, type TimeWindow } from "../api/client";
+import { saveFile, api, subscribeEvents, type TimeWindow } from "../api/client";
 import type {
   AccessDecisionRow,
   AccessSettingsDto,
@@ -216,7 +216,7 @@ export function windowLabel(w: TimeWindow): string {
   return `${f(w.from)} → ${w.to ? f(w.to) : "now"}`;
 }
 
-function WindowDialog({ initial, onClose, onApply }: { initial: TimeWindow | null; onClose: () => void; onApply: (w: TimeWindow) => void }) {
+export function WindowDialog({ initial, onClose, onApply }: { initial: TimeWindow | null; onClose: () => void; onApply: (w: TimeWindow) => void }) {
   const now = Date.now() / 1000;
   const [from, setFrom] = useState(toLocalInput(initial?.from ?? now - 86400));
   const [to, setTo] = useState(initial?.to ? toLocalInput(initial.to) : "");
@@ -642,6 +642,12 @@ function EventDetailDialog({ id, tick, settings, onClose, onOpen, onResolved, la
         !err && <p class="m-0 py-8 text-12 text-(color:--text-muted)">Loading…</p>
       ) : (
         <div class="se-detail flex max-h-[68vh] flex-col gap-12 overflow-y-auto pr-4" data-testid="se-detail">
+          <div class="flex justify-end">
+            <button type="button" class="am-btn am-btn-sm" data-testid="se-incident-pdf"
+              onClick={async () => { try { saveFile(await api.incidentPdf(id)); } catch (e) { onAiError(`PDF: ${(e as Error).message}`); } }}>
+              <Icon name="download" size="0.85rem" /> Incident report (PDF)
+            </button>
+          </div>
           <div class="flex flex-wrap items-center gap-8">
             <Badge b={row.badge} pending={pendingHold} />
             <span class="text-12 tabular-nums text-(color:--text-muted)">{fmtFull(ev.created_at * 1000)} · event #{ev.id}</span>

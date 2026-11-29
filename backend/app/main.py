@@ -8,6 +8,7 @@ import hmac
 import ipaddress
 import os
 import logging
+import json
 import math
 import re
 import sqlite3
@@ -27,7 +28,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import photos
+from . import pdf, photos, system_settings
 from .access.decision import Outcome
 from .access.door import VirtualDoor
 from .access.engine import AccessEngine, HoldError, OverrideError
@@ -37,8 +38,9 @@ from .vision import pose
 from .streaming import BOUNDARY, StreamTickets, Viewers, mjpeg
 from .security import analytics, feed
 from .security.analysis import SecurityAnalyzer, attempt_counts
+from .security.monitor import SecurityMonitor
 from .config import Settings, load_settings
-from .db import Database, audit, member_photo_file
+from .db import SCHEMA_VERSION, Database, audit, member_photo_file
 from .intel import llm as intel_llm
 from .intel.routes import register as register_intel
 from .intel.service import IntelService
@@ -79,6 +81,10 @@ class _RedactTokens(logging.Filter):
 
 for _name in ("uvicorn.error", "uvicorn.access"):
     logging.getLogger(_name).addFilter(_RedactTokens())
+
+
+def json_dumps(v) -> str:
+    return json.dumps(v, ensure_ascii=False, sort_keys=True)[:800]
 
 
 def websocket_library() -> Optional[str]:
@@ -187,8 +193,13 @@ def create_app(
     llm_factory: Optional[Callable[[Settings], tuple]] = None,
 ) -> FastAPI:
     settings = settings or load_settings()
+    restored = system_settings.apply_pending_restore(settings.db_path, settings.db_path.parent, SCHEMA_VERSION)  # before opening it
     db = Database(settings.db_path)
+    settings = system_settings.load(db, settings)  # homeowner-edited thresholds, HOLD timeout, retention (validated)
     events = EventLog(db, clock=clock)
+    if restored:
+        log.warning(restored)
+        events.emit("system", "warning", restored)
     # .env values are the defaults; the homeowner's saved choices (Access Control Settings) override them.
     access_settings = AccessSettingsStore(db, AccessSettings(relock_seconds=settings.unlock_seconds))
     cur = access_settings.get()
@@ -211,6 +222,8 @@ def create_app(
     intel = IntelService(settings, db, events, notifier, llm=llm, llm_reason=llm_reason, clock=clock)
     events.add_listener(intel.on_event)
     camera = CameraService(vision, gallery, engine, events, db, settings.snapshots_dir, clock=clock)
+    monitor = SecurityMonitor(events, clock=clock)  # tampering and untrusted-context indicators; no access to the door
+    camera.monitor = monitor
 
     def load_vision():
         if analyzer_factory is not None:
@@ -302,7 +315,8 @@ def create_app(
     )
     # Bodies: one photo (5 MB) plus form overhead; the multi-photo enrolment route allows up to 10 photos.
     one_photo = settings.max_photo_bytes + 1_000_000
-    app.add_middleware(BodyLimit, limit=lambda path: one_photo * 10 if path.endswith("/faces") else one_photo)
+    app.add_middleware(BodyLimit, limit=lambda path: system_settings.MAX_BACKUP_BYTES + 1_000_000 if path == "/api/system/restore"
+                       else one_photo * 10 if path.endswith(("/faces", "/face-scan")) else one_photo)
     # Only answer to the expected Host names (DNS rebinding protection). Added last, so it runs first.
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(settings.allowed_hosts))
     @app.exception_handler(sqlite3.DatabaseError)
@@ -755,8 +769,13 @@ def create_app(
             fields["schedule"] = _schedule(body.schedule)
         m = db.update_member(member_id, **fields)
         if fields:  # recorded, and pushed to open pages (the sidebar profile, member cards) over /ws/events
-            events.emit("enrollment", "info", f"Member details updated: {m['name']}", member_id=member_id,
-                        data={"changed": sorted(fields)})
+            if "active" in fields and fields["active"] is not None:
+                what = "reactivated: can be let in again" if fields["active"] else "deactivated: is denied at the door"
+                events.emit("enrollment", "warning" if not fields["active"] else "info", f"Member {what} ({m['name']})", member_id=member_id,
+                            data={"changed": sorted(fields), "active": bool(fields["active"])})
+            else:
+                events.emit("enrollment", "info", f"Member details updated: {m['name']}", member_id=member_id,
+                            data={"changed": sorted(fields)})
         return m
 
     @app.delete("/api/members/{member_id}", status_code=204, dependencies=[Depends(require_admin)])
@@ -807,8 +826,11 @@ def create_app(
     # ------------------------------------------------------------ access decisions
     @app.get("/api/access/decisions", dependencies=[Depends(require_reader)])
     def list_decisions(limit: int = Query(50, ge=1, le=500), outcome: Optional[str] = None, pending_holds: bool = False,
-                       before_id: Optional[int] = None, since: Optional[float] = None):
+                       before_id: Optional[int] = None, since: Optional[float] = None, member_id: Optional[int] = None):
         sql, params = "SELECT * FROM access_decisions WHERE 1=1", []
+        if member_id is not None:  # one member's access history (Access Management)
+            sql += " AND member_id = ?"
+            params.append(member_id)
         if outcome:
             if outcome.upper() not in ("ALLOW", "DENY", "HOLD"):
                 raise HTTPException(422, "outcome must be ALLOW, DENY or HOLD")
@@ -915,8 +937,10 @@ def create_app(
                 "remote_reads_need_token": True,
                 "allowed_origins": list(settings.allowed_origins),
             },
-            # read-only startup values from backend/.env (shown so the homeowner can see what is in force)
+            # values in force: backend/.env, overridden by the homeowner's saved choices (PATCH /api/settings/system)
             "system": {
+                "editable": {system_settings.VIEW_NAME.get(k, k): list(v) for k, v in system_settings.LIMITS.items()},
+                "restore_pending": (settings.db_path.parent / system_settings.PENDING).exists(),
                 "recognized_at_similarity": p.match_threshold,
                 "unknown_below_similarity": p.uncertain_threshold,
                 "hold_timeout_s": p.hold_timeout_s,
@@ -927,6 +951,55 @@ def create_app(
                 "security_analysis": "rule-based, advisory only",
             },
         }
+
+    @app.patch("/api/settings/system", dependencies=[Depends(require_admin)])
+    def update_system_settings(body: dict):
+        """Recognition thresholds, HOLD timeout and snapshot retention. Applied at once and kept after a restart."""
+        nonlocal settings
+        # the page uses the names it shows; AccessEngine's own parameter names stay in the backend
+        body = {system_settings.ALIASES.get(k, k): v for k, v in body.items()}
+        try:
+            new, diff = system_settings.save(db, settings, body)
+        except system_settings.SystemSettingsError as e:
+            raise HTTPException(422, str(e))
+        settings = new
+        app.state.settings = new
+        engine.policy = new.policy  # AccessEngine enforces the new values from the next frame on
+        analyzer.ap = new.policy  # advisory rules use the same thresholds
+        intel.s = new
+        intel.analyzer.ap = new.policy
+        _setting_events("System", diff)
+        return _settings_view()["system"]
+
+    @app.get("/api/system/backup", dependencies=[Depends(require_admin)])
+    def system_backup():
+        """A consistent copy of the whole database (members, face data, decisions, events, settings). Admin only."""
+        data = system_settings.backup_bytes(settings.db_path, settings.db_path.parent / "tmp")
+        events.emit("system", "info", "Database backup downloaded")
+        name = f"smart-home-security-backup-{datetime.fromtimestamp(clock()).strftime('%Y%m%d-%H%M')}.db"
+        return Response(data, media_type="application/x-sqlite3", headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+    @app.post("/api/system/restore", dependencies=[Depends(require_admin)])
+    async def system_restore(backup: UploadFile = File(...)):
+        """Validate an uploaded backup and stage it. It replaces the database at the next backend start (the current
+        database is kept in data/backups). Nothing changes now."""
+        data = await backup.read(system_settings.MAX_BACKUP_BYTES + 1)
+        try:
+            summary = system_settings.stage_restore(data, settings.db_path.parent, SCHEMA_VERSION)
+        except system_settings.SystemSettingsError as e:
+            raise HTTPException(422, str(e))
+        events.emit("system", "warning", f"Database restore staged ({summary['members']} members, {summary['decisions']} decisions): applied at the next backend start",
+                    data=summary)
+        return {"staged": True, "restart_required": True, **summary}
+
+    @app.delete("/api/system/restore", dependencies=[Depends(require_admin)])
+    def cancel_restore():
+        p = settings.db_path.parent / system_settings.PENDING
+        existed = p.exists()
+        p.unlink(missing_ok=True)
+        if existed:
+            events.emit("system", "info", "Staged database restore cancelled")
+        return {"staged": False}
 
     @app.get("/api/settings", dependencies=[Depends(require_reader)])
     def get_all_settings(request: Request):
@@ -975,7 +1048,7 @@ def create_app(
 
     # ------------------------------------------------------------ security events (read-only + advisory analysis)
     RANGE_PATTERN = "^(24h|7d|30d|all|custom)$"
-    ANALYTICS_RANGE = "^(24h|7d|30d|all)$"  # Analytics has no custom window
+    ANALYTICS_RANGE = "^(24h|7d|30d|all|custom)$"  # custom needs from_ts (to_ts defaults to now)
     CATEGORY_PATTERN = "^(" + "|".join(feed.CATEGORIES) + ")$"
 
     def _since(rng: str) -> Optional[float]:
@@ -1068,16 +1141,82 @@ def create_app(
         detail["hold_timeout_s"] = pol.hold_timeout_s
         return detail
 
+    @app.get("/api/security/events/{event_id}/report.pdf", dependencies=[Depends(require_reader)])
+    def security_event_pdf(event_id: int):
+        """One incident as a PDF: the event, AccessEngine's decision chain, findings, evidence, door and notifications."""
+        d = security_event_detail(event_id)
+        ev = d["event"]
+        fmt = lambda t: datetime.fromtimestamp(t).strftime("%d %b %Y %H:%M:%S") if t else "-"  # noqa: E731
+        lines: list = [f"Event #{ev['id']}   {fmt(ev['created_at'])}   type {ev['type']}   severity {ev['severity']}",
+                       f"Camera {ev.get('camera_id') or '-'}", ev["message"]]
+        if d["decision"]:
+            dec = d["decision"]
+            lines += [("h", "AccessEngine decision"), f"#{dec['id']} {dec['outcome']} ({dec['kind']}) for {dec.get('member_name') or 'unknown visitor'}",
+                      f"Reason: {dec['reason']}"]
+            if d.get("similarity_note"):
+                lines.append(f"Similarity {d['similarity_note']}")
+        if d["chain"]:
+            lines.append(("h", "Decision chain"))
+            lines += [f"{fmt(c['created_at'])}  #{c['id']} {c['outcome']} ({c['kind']}) by {c.get('actor') or '-'}: {c['reason']}" for c in d["chain"]]
+        if d["findings"]:
+            lines.append(("h", "Advisory findings (rule-based, cannot change decisions)"))
+            lines += [f"[{f.get('severity')}] {f.get('title')}: {'; '.join(f.get('points') or [])}" for f in d["findings"]]
+        if ev.get("data", {}).get("evidence"):
+            lines += [("h", "Evidence"), json_dumps(ev["data"]["evidence"])]
+        lines += [("h", "Virtual door")] + ([f"{fmt(x['created_at'])}  {x['message']}" for x in d["door"]] or ["No door change linked to this event."])
+        lines += [("h", "Homeowner notifications")] + ([f"{fmt(x['created_at'])}  {x['message']}" for x in d["notifications"]] or ["None recorded."])
+        lines += [("h", "Snapshot"), "A camera snapshot is stored with this event (view it in Security Events)." if ev.get("has_snapshot") else "No snapshot."]
+        body = pdf.build(f"Smart Home Security - Incident #{ev['id']}", lines)
+        return Response(body, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="incident-{ev["id"]}.pdf"'})
+
     # ------------------------------------------------------------ analytics (read-only)
     @app.get("/api/analytics", dependencies=[Depends(require_reader)])
-    def analytics_report(range: str = Query("7d", pattern=ANALYTICS_RANGE)):  # noqa: A002
-        return analytics.report(db, range, clock())
+    def analytics_report(range: str = Query("7d", pattern=ANALYTICS_RANGE), from_ts: Optional[float] = None, to_ts: Optional[float] = None):  # noqa: A002
+        return _analytics(range, from_ts, to_ts)
+
+    def _analytics(rng: str, from_ts: Optional[float], to_ts: Optional[float]) -> dict:
+        if rng != "custom":
+            if from_ts is not None or to_ts is not None:
+                raise HTTPException(422, "from_ts/to_ts need range=custom")
+            return analytics.report(db, rng, clock())
+        since, until = _window("custom", from_ts, to_ts)  # same checks as Security Events (order, at most 400 days)
+        return analytics.report(db, "custom", clock(), window=(since, min(until, clock())))
 
     @app.get("/api/analytics/export.csv", dependencies=[Depends(require_reader)])
-    def analytics_export(range: str = Query("7d", pattern=ANALYTICS_RANGE)):  # noqa: A002
-        body = analytics.report_csv(analytics.report(db, range, clock()))
+    def analytics_export(range: str = Query("7d", pattern=ANALYTICS_RANGE), from_ts: Optional[float] = None, to_ts: Optional[float] = None):  # noqa: A002
+        body = analytics.report_csv(_analytics(range, from_ts, to_ts))
         name = f"analytics-{range}-{datetime.fromtimestamp(clock()).strftime('%Y%m%d-%H%M')}.csv"
         return Response(body, media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+    @app.get("/api/analytics/report.pdf", dependencies=[Depends(require_reader)])
+    def analytics_pdf(range: str = Query("7d", pattern=ANALYTICS_RANGE), from_ts: Optional[float] = None, to_ts: Optional[float] = None):  # noqa: A002
+        r = _analytics(range, from_ts, to_ts)
+        fmt = lambda t: datetime.fromtimestamp(t).strftime("%d %b %Y %H:%M") if t else "-"  # noqa: E731
+        t, ho, tm, cam, rec = r["totals"], r["hold_outcomes"], r["tamper"], r["camera"], r["recognition"]
+        lines: list = [f"Period: {fmt(r['since'])} to {fmt(r['until'])}   Generated: {fmt(clock())}",
+                       "Counts come from AccessEngine's recorded decisions (one attempt = one decision that does not resolve an earlier HOLD).",
+                       ("h", "Access attempts"),
+                       f"Total {t['total']}   Allowed {t['authorized']}   Denied (registered member) {t['denied']}   Unknown face denied {t['suspicious']}   On hold {t['hold']}"]
+        if r["previous"]:
+            p = r["previous"]
+            lines.append(f"Previous period of the same length: total {p['total']}, allowed {p['authorized']}, denied {p['denied']}, unknown {p['suspicious']}, hold {p['hold']}")
+        lines += [("h", "HOLD outcomes"), ", ".join(f"{k} {v}" for k, v in ho.items()),
+                  ("h", "Security alerts and tampering"),
+                  f"Alerts {r['alerts']['total']} (high {r['alerts']['high']}, medium {r['alerts']['medium']})   Tampering {tm['total']} "
+                  f"(camera {tm['camera']}, liveness failed {tm['liveness_failed']}, wrong admin tokens {tm['wrong_admin_tokens']})",
+                  *(f"  {k}: {v}" for k, v in tm["by_kind"].items()),
+                  ("h", "Camera and recognition"),
+                  f"Camera sessions {cam['sessions']}, disconnects {cam['disconnects']}, frames analysed {cam['frames']}",
+                  f"Faces decided {rec['decided_faces']}: recognized {rec['recognized']}, uncertain {rec['uncertain']}, unknown {rec['unknown']}"
+                  + (f"; average match similarity {rec['avg_match_similarity']}" if rec["avg_match_similarity"] is not None else ""),
+                  ("h", "By person")]
+        lines += [f"{m['name']}: {m['total']} (allowed {m['authorized']}, denied {m['denied'] + m['suspicious']}, hold {m['hold']}), last {fmt(m['last_at'])}"
+                  for m in r["members"]] or ["No access attempts in this period."]
+        busiest = sorted(r["by_hour"], key=lambda h: -h["total"])[:3]
+        lines += [("h", "Busiest hours"), ", ".join(f"{h['hour']:02d}:00 ({h['total']})" for h in busiest if h["total"]) or "No attempts."]
+        body = pdf.build("Smart Home Security - Analytics report", lines)
+        name = f"analytics-{range}-{datetime.fromtimestamp(clock()).strftime('%Y%m%d-%H%M')}.pdf"
+        return Response(body, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
     # ------------------------------------------------------------ dashboard (Page 1)
     DASHBOARD_RANGES = {"today": None, "7d": 7 * 86400, "30d": 30 * 86400}
@@ -1100,6 +1239,9 @@ def create_app(
                               "AND reason LIKE '%liveness not confirmed%'", (since,))["n"]
             tokens = db.one("SELECT COUNT(*) AS n FROM events WHERE type = 'system' AND created_at >= ? "
                             "AND message LIKE 'Too many wrong admin tokens%'", (since,))["n"]
+            mon = {r["k"]: r["n"] for r in db.query(
+                "SELECT json_extract(data_json, '$.kind') AS k, COUNT(*) AS n FROM events WHERE type = 'security_alert' AND created_at >= ? "
+                "AND json_extract(data_json, '$.source') = 'security-monitor' GROUP BY k", (since,))}
             holds = db.one("SELECT COUNT(*) AS n, MIN(created_at) AS oldest FROM access_decisions "
                            "WHERE hold_state = 'pending' AND created_at > ?", (now - settings.policy.hold_timeout_s,))
             mem = db.one("SELECT COUNT(*) AS total, COALESCE(SUM(active), 0) AS active, "
@@ -1114,7 +1256,8 @@ def create_app(
             "generated_at": now, "range": range, "since": since,
             "access": access,  # total, authorized, denied (registered member), suspicious (unknown face), hold (undecided)
             "alerts": alerts,
-            "tamper": {"total": liveness + tokens, "liveness_failed": liveness, "wrong_admin_tokens": tokens},
+            "tamper": {"total": liveness + tokens + sum(mon.values()), "liveness_failed": liveness, "wrong_admin_tokens": tokens,
+                       "camera": sum(v for k, v in mon.items() if str(k).startswith("tamper_")), "untrusted_context": mon.get("untrusted_context", 0)},
             "pending_holds": {"count": holds["n"], "oldest_at": holds["oldest"]},
             "members": {"total": mem["total"], "active": mem["active"], "enrolled": mem["enrolled"]},
             "camera": {"connected": bool(sessions), "sessions": len(sessions),
@@ -1301,6 +1444,7 @@ def create_app(
                     **{k: int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 10000 else None
                        for k, v in ((k, hello.get(k)) for k in ("width", "height", "fps"))}}
             session = await run_in_threadpool(camera.open, camera_id, info)
+            monitor.check_hello(camera_id, hello)  # untrusted client text: recorded as evidence, never used
             analyzer, reason = vision()
             await ws.send_json({"type": "ready", "session": session.session_id, "camera_id": camera_id,
                                 "vision": {"ready": analyzer is not None, "reason": reason,

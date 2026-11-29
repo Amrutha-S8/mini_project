@@ -10,11 +10,11 @@
  * never sent to the page; the backend only says whether each channel is configured and which variable names are missing.
  */
 import type { ComponentChildren } from "preact";
-import { useCallback, useEffect, useState } from "preact/hooks";
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { Icon, type IconName } from "../components/Icon";
-import { api, offlineHelp, subscribeEvents } from "../api/client";
+import { api, offlineHelp, saveFile, subscribeEvents } from "../api/client";
 import { getAdminToken, setAdminToken } from "../api/admin";
-import type { AlertLevel, AlertPrefsDto, IntelStatusDto, SettingsDto, SystemHealthDto, SystemLogsDto } from "../api/types";
+import type { AlertLevel, AlertPrefsDto, IntelStatusDto, SettingsDto, SystemHealthDto, SystemLogsDto, SystemSettingKey } from "../api/types";
 import { Card, CardTitle, errText } from "../access/shared";
 import { Modal, Toasts, Toggle, useToasts } from "../access/ui";
 import { OverrideDialog } from "../access/sections";
@@ -134,7 +134,32 @@ export function Settings({ theme, onThemeChange }: { theme: Theme; onThemeChange
           toasts.push("ok", "Admin token removed from this tab.");
           d.load();
         }} />
-      <SystemCard ctx={ctx} theme={theme} onThemeChange={(t) => {
+      <SystemCard ctx={ctx} theme={theme}
+        onSystem={(key, label, changes) => save(key, label, () => api.updateSystemSettings(changes), (r) => d.setData((x) => (x ? { ...x, system: r } : x)))}
+        onBackup={async () => {
+          try {
+            const f = await api.backup();
+            saveFile(f);
+            toasts.push("ok", `Backup saved: ${f.filename}. Keep it somewhere safe: it contains face data.`, 9000);
+          } catch (e) {
+            toasts.push("bad", `Backup failed: ${errText(e)}`, 9000);
+          }
+        }}
+        onRestore={async (file) => {
+          try {
+            if (file) {
+              const r = await api.restore(file);
+              toasts.push("warn", `Backup checked (${r.members} members, ${r.decisions} decisions). Restart the backend to restore it; the current database is kept in data/backups.`, 12000);
+            } else {
+              await api.cancelRestore();
+              toasts.push("ok", "Staged restore cancelled.");
+            }
+          } catch (e) {
+            toasts.push("bad", `Restore refused: ${errText(e)}`, 12000);
+          }
+          d.load();
+        }}
+        onThemeChange={(t) => {
         onThemeChange(t);
         toasts.push("ok", `Saved in this browser: ${t === "dark" ? "Dark" : "Light"} theme`);
       }} />
@@ -434,18 +459,49 @@ function AdminCard({ ctx, onVerify, onForget }: { ctx: Ctx; onVerify: () => void
 
 /* ------------------------------------------------------------------ system values and 8. theme */
 
-function SystemCard({ ctx, theme, onThemeChange }: { ctx: Ctx; theme: Theme; onThemeChange: (t: Theme) => void }) {
+const MATCH_CHOICES = [0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7];
+const UNCERTAIN_CHOICES = [0.25, 0.3, 0.35, 0.4, 0.45, 0.5];
+const HOLD_CHOICES = [30, 60, 120, 300, 600, 1800];
+const RETENTION_CHOICES = [7, 14, 30, 60, 90, 180, 365];
+
+function SystemCard({ ctx, theme, onThemeChange, onSystem, onBackup, onRestore }: {
+  ctx: Ctx; theme: Theme; onThemeChange: (t: Theme) => void;
+  onSystem: (key: string, label: string, changes: Partial<Record<SystemSettingKey, number>>) => void;
+  onBackup: () => void;
+  onRestore: (file: File | null) => void;
+}) {
   const y = ctx.s?.system;
+  const off = !y || ctx.locked;
+  const fileRef = useRef<HTMLInputElement>(null);
   const items: [string, string][] = y ? [
-    ["Recognized at similarity", `≥ ${y.recognized_at_similarity.toFixed(2)}`],
-    ["Unknown below similarity", `< ${y.unknown_below_similarity.toFixed(2)}`],
-    ["HOLD expires after", durationText(y.hold_timeout_s)],
     ["Decision cooldown", durationText(y.decision_cooldown_s)],
-    ["Snapshots kept", `${y.snapshot_retention_days} days`],
     ["Liveness check", y.liveness?.mode === "hold" ? "On" : "Off"],
   ] : [];
+  const sel = (key: SystemSettingKey, label: string, title: string, value: number, opts: number[], text: (n: number) => string) => (
+    <Row title={title} testid={`st-sys-${key}`}>
+      <Select label={label} testid={`st-sys-${key}-select`} value={String(value)} disabled={off || ctx.busy === key}
+        options={choices(opts, value).map((n) => ({ value: String(n), label: text(n) }))}
+        onChange={(v) => onSystem(key, `${label} ${text(Number(v))}`, { [key]: Number(v) })} />
+    </Row>
+  );
   return (
     <SCard cls="st-system-card" icon="settings" title="System & Appearance" delay={220} ctx={ctx}>
+      {y && sel("recognized_at_similarity", "Recognized at similarity", "Recognized at", y.recognized_at_similarity, MATCH_CHOICES, (n) => `≥ ${n.toFixed(2)}`)}
+      {y && sel("unknown_below_similarity", "Unknown below similarity", "Unknown below", y.unknown_below_similarity, UNCERTAIN_CHOICES, (n) => `< ${n.toFixed(2)}`)}
+      {y && sel("hold_timeout_s", "HOLD expires after", "HOLD expires after", y.hold_timeout_s, HOLD_CHOICES, durationText)}
+      {y && sel("snapshot_retention_days", "Snapshots kept", "Snapshots kept", y.snapshot_retention_days, RETENTION_CHOICES, (n) => `${n} days`)}
+      {y && (
+        <Row title="Database" testid="st-backup" sub={y.restore_pending ? <span class="am-warn-text">Restore staged: restart the backend to apply</span> : "Backup includes members, face data and history"}>
+          <span class="flex shrink-0 gap-6">
+            <button type="button" class="am-btn am-btn-sm" disabled={off} onClick={onBackup} data-testid="st-backup-btn">Backup</button>
+            <input ref={fileRef} type="file" accept=".db,.sqlite,application/octet-stream" class="hidden" data-testid="st-restore-input"
+              onChange={(e) => { const f = (e.target as HTMLInputElement).files?.[0]; if (f) onRestore(f); (e.target as HTMLInputElement).value = ""; }} />
+            {y.restore_pending
+              ? <button type="button" class="am-btn am-btn-sm am-btn-quiet" disabled={off} onClick={() => onRestore(null)}>Cancel restore</button>
+              : <button type="button" class="am-btn am-btn-sm" disabled={off} onClick={() => fileRef.current?.click()} data-testid="st-restore-btn">Restore…</button>}
+          </span>
+        </Row>
+      )}
       {y ? (
         <dl class="m-0 grid grid-cols-[1fr_auto] gap-x-10 gap-y-3 text-11" data-testid="st-system">
           {items.flatMap(([k, v]) => [
@@ -456,7 +512,7 @@ function SystemCard({ ctx, theme, onThemeChange }: { ctx: Ctx; theme: Theme; onT
       ) : (
         <p class="m-0 py-6 text-11"><Unknown ctx={ctx} /></p>
       )}
-      <p class="m-0 mt-3 text-9 text-(color:--text-muted)">From backend/.env at startup · read-only</p>
+      <p class="m-0 mt-3 text-9 text-(color:--text-muted)">Thresholds apply to AccessEngine at once and are kept after a restart</p>
       <StatusRows ctx={ctx} />
       <Row title="Theme" testid="st-theme" sub="Saved in this browser">
         <div class="an-seg flex shrink-0 rounded-8 p-2" role="radiogroup" aria-label="Theme">

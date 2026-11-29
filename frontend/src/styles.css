@@ -1702,3 +1702,16 @@ button.se-ai-alert:hover {
   color: inherit;
   border: 0.0625rem solid rgba(255, 61, 94, 0.6) !important;
 }
+/* Page 3: access & schedule dialog */
+.am-day { border: 0.0625rem solid var(--card-border); font: revert-layer; }
+.am-day-on { background: rgba(8, 123, 255, 0.45); color: #fff; }
+.am-outcome { border: 0.0625rem solid; font-size: 0.5625rem; }
+.am-outcome-allow { color: #20f5a0; }
+.am-outcome-deny { color: #ff3d5e; }
+.am-outcome-hold { color: #ffc53d; }
+/* Page 5: monitoring figures strip (below the charts) */
+.an-monitor { grid-column: 1 / -1; border-radius: 0.75rem; }
+/* Page 5 toolbar: range buttons + Custom + CSV + PDF wrap on narrow screens instead of overflowing */
+.an-toolbar { flex-wrap: wrap; }
+.an-toolbar > div { flex-wrap: wrap; min-width: 0; flex-shrink: 1; }
+.an-toolbar .an-seg { flex-wrap: wrap; }

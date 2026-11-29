@@ -10,7 +10,8 @@ import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { Icon, type IconName } from "../components/Icon";
 import { DonutChart, type AccessBreakdown } from "../components/DonutChart";
 import { MemberAvatar } from "../components/Avatar";
-import { api, saveFile, subscribeEvents } from "../api/client";
+import { api, saveFile, subscribeEvents, type TimeWindow } from "../api/client";
+import { WindowDialog } from "./SecurityEvents";
 import type { AnalyticsDto, SecurityRange } from "../api/types";
 import { Card, CardTitle, errText } from "../access/shared";
 import { Toasts, useToasts } from "../access/ui";
@@ -27,29 +28,32 @@ const RANGES: { id: SecurityRange; label: string; long: string }[] = [
 ];
 const LIVE = new Set(["access_decision", "security_alert"]);
 
-function useAnalytics(range: SecurityRange) {
+function useAnalytics(range: SecurityRange, win: TimeWindow | null) {
   const [data, setData] = useState<AnalyticsDto | null>(null);
   const [error, setError] = useState<string | null>(null);
   const r = useRef(range);
   r.current = range;
+  const w = useRef(win);
+  w.current = win;
   const load = useCallback(() => {
     const want = r.current;
-    return api.analytics(want).then(
+    const wantWin = w.current;
+    return api.analytics(want, undefined, wantWin).then(
       (d) => {
-        if (r.current === want) {
+        if (r.current === want && w.current === wantWin) {
           setData(d);
           setError(null);
         }
       },
       (e) => {
-        if (r.current === want) setError(errText(e)); // a failure for a range the user already left must not hide the new one
+        if (r.current === want && w.current === wantWin) setError(errText(e)); // a failure for a range the user already left must not hide the new one
       },
     );
   }, []);
   useEffect(() => {
     setData(null);
     load();
-  }, [range]);
+  }, [range, win]);
   useEffect(() => {
     let timer = 0;
     const unsub = subscribeEvents(
@@ -74,14 +78,26 @@ function useAnalytics(range: SecurityRange) {
 
 export function Analytics() {
   const [range, setRange] = useState<SecurityRange>("7d");
-  const { data, error, loading } = useAnalytics(range);
+  const [win, setWin] = useState<TimeWindow | null>(null);
+  const [pick, setPick] = useState(false);
+  const { data, error, loading } = useAnalytics(range, win);
   const toasts = useToasts();
   const empty = !!data && data.totals.total === 0;
-  const long = RANGES.find((x) => x.id === range)!.long;
+  const long = win ? "selected period" : RANGES.find((x) => x.id === range)!.long;
+
+  const exportPdf = async () => {
+    try {
+      const f = await api.analyticsPdf(range, win);
+      saveFile(f);
+      toasts.push("ok", `Saved ${f.filename}`);
+    } catch (e) {
+      toasts.push("bad", `PDF failed: ${errText(e)}`, 8000);
+    }
+  };
 
   const exportCsv = async () => {
     try {
-      const f = await api.analyticsExport(range);
+      const f = await api.analyticsExport(range, win);
       saveFile(f);
       toasts.push("ok", `Exported ${f.filename}`);
     } catch (e) {
@@ -96,19 +112,26 @@ export function Analytics() {
           {error ? "Backend unavailable: no analytics can be shown."
             : !data ? "Loading analytics…"
             : empty ? `No access attempts recorded in the ${long}.`
-            : `${data.totals.total} recorded access attempt${data.totals.total === 1 ? "" : "s"} · ${fmtFull(data.since * 1000)} – now · per ${data.bucket}`}
+            : `${data.totals.total} recorded access attempt${data.totals.total === 1 ? "" : "s"} · ${fmtFull(data.since * 1000)} – ${win ? fmtFull(data.until * 1000) : "now"} · per ${data.bucket}`}
         </p>
         <div class="flex shrink-0 items-center gap-8">
           <div class="an-seg flex rounded-8 p-2" role="radiogroup" aria-label="Date range">
             {RANGES.map((x) => (
-              <button key={x.id} type="button" role="radio" aria-checked={range === x.id} title={x.long}
-                class={`an-seg-btn h-24 cursor-pointer rounded-6 px-12 text-11 font-semibold ${range === x.id ? "an-seg-on" : ""}`}
-                onClick={() => setRange(x.id)}>{x.label}</button>
+              <button key={x.id} type="button" role="radio" aria-checked={!win && range === x.id} title={x.long}
+                class={`an-seg-btn h-24 cursor-pointer rounded-6 px-12 text-11 font-semibold ${!win && range === x.id ? "an-seg-on" : ""}`}
+                onClick={() => { setWin(null); setRange(x.id); }}>{x.label}</button>
             ))}
+            <button type="button" role="radio" aria-checked={!!win} title="Choose a start and end"
+              class={`an-seg-btn h-24 cursor-pointer rounded-6 px-12 text-11 font-semibold ${win ? "an-seg-on" : ""}`} data-testid="an-custom"
+              onClick={() => setPick(true)}>Custom</button>
           </div>
           <button type="button" class="neon-button inline-flex h-28 cursor-pointer items-center gap-6 rounded-8 px-10 text-11 font-medium disabled:cursor-default disabled:opacity-50"
             disabled={!data} title={data ? "Download this report as CSV" : "Backend unavailable"} onClick={exportCsv}>
             <Icon name="download" size="0.9rem" strokeWidth={2.2} /> Export CSV
+          </button>
+          <button type="button" class="neon-button inline-flex h-28 cursor-pointer items-center gap-6 rounded-8 px-10 text-11 font-medium disabled:cursor-default disabled:opacity-50"
+            disabled={!data} title={data ? "Download this report as PDF" : "Backend unavailable"} onClick={exportPdf} data-testid="an-pdf">
+            <Icon name="download" size="0.85rem" /> PDF
           </button>
         </div>
       </div>
@@ -134,8 +157,30 @@ export function Analytics() {
         right={data && !empty ? <span class="text-10 text-(color:--text-muted)" data-testid="an-member-count">{data.members.length} {data.members.length === 1 ? "row" : "rows"}</span> : null}>
         {data && <Members data={data} />}
       </ChartCard>
+      {data && <MonitoringStrip data={data} />}
+      {pick && <WindowDialog initial={win} onClose={() => setPick(false)} onApply={(w) => { setWin(w); setPick(false); }} />}
       <Toasts items={toasts.items} dismiss={toasts.dismiss} />
     </>
+  );
+}
+
+/** Tampering, camera and recognition figures for the same period (from recorded events and decisions). */
+function MonitoringStrip({ data }: { data: AnalyticsDto }) {
+  const { tamper: t, camera: c, recognition: r } = data;
+  const pct = r.recognized_share === null ? "–" : `${Math.round(r.recognized_share * 100)}%`;
+  return (
+    <div class="an-monitor glass-card rise-in flex flex-wrap items-center gap-x-18 gap-y-4 px-14 py-8 text-11" data-testid="an-monitor" style={{ "--d": "290ms" }}>
+      <span title="Camera tampering (frozen, covered, interrupted), untrusted camera text, liveness failures, wrong-token bursts">
+        <b>Tampering</b> <span data-testid="an-tamper">{t.total}</span> · camera {t.camera} · liveness {t.liveness_failed} · tokens {t.wrong_admin_tokens}
+      </span>
+      <span title="Camera sessions started, disconnects and frames analysed by the backend">
+        <b>Camera</b> <span data-testid="an-camera-sessions">{c.sessions}</span> sessions · {c.disconnects} disconnects · {c.frames} frames
+      </span>
+      <span title="Faces AccessEngine decided on automatically">
+        <b>Recognition</b> <span data-testid="an-recognized">{r.recognized}</span> recognized · {r.uncertain} uncertain · {r.unknown} unknown · {pct} recognized
+        {r.avg_match_similarity !== null && ` · avg similarity ${r.avg_match_similarity.toFixed(2)}`}
+      </span>
+    </div>
   );
 }
 

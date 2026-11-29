@@ -124,12 +124,19 @@ export interface SystemStatusDto {
 
 /* ---------- Page 3: Access Management ---------- */
 
+/** Allowed weekdays (Monday = 0) and HH:MM hours; end before start = overnight. Enforced by AccessEngine. */
+export interface MemberSchedule {
+  days?: number[];
+  start?: string;
+  end?: string;
+}
+
 export interface MemberDto {
   id: number;
   name: string;
   relation: string;
   active: boolean;
-  schedule: { days?: number[]; start?: string; end?: string } | null;
+  schedule: MemberSchedule | null;
   created_at: number;
   updated_at: number;
   photo_updated_at: number | null;
@@ -293,8 +300,15 @@ export interface AnalyticsPerson extends AttemptCounts {
   last_at: number | null;
 }
 
-export interface AnalyticsDto {
-  range: SecurityRange;
+export interface MonitoringStats {
+  tamper: { total: number; camera: number; by_kind: Record<string, number>; liveness_failed: number; wrong_admin_tokens: number };
+  camera: { sessions: number; disconnects: number; frames: number };
+  recognition: { decided_faces: number; recognized: number; uncertain: number; unknown: number; recognized_share: number | null;
+    avg_match_similarity: number | null; min_match_similarity: number | null };
+}
+
+export interface AnalyticsDto extends MonitoringStats {
+  range: SecurityRange | "custom";
   since: number;
   until: number;
   bucket: "hour" | "day" | "week";
@@ -369,8 +383,14 @@ export interface SettingsDto {
     decision_authority: string;
     liveness?: { mode: "off" | "hold"; min_score: number; tested_on_real_camera: boolean };
     security_analysis: string;
+    /** editable values and their [min, max] */
+    editable?: Record<SystemSettingKey, [number, number]>;
+    /** a validated backup is staged and replaces the database at the next backend start */
+    restore_pending?: boolean;
   };
 }
+
+export type SystemSettingKey = "recognized_at_similarity" | "unknown_below_similarity" | "hold_timeout_s" | "snapshot_retention_days";
 
 export interface TestNotificationResult {
   status: "accepted" | "sent" | "delivered" | "failed" | "not_configured";
