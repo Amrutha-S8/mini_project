@@ -1,0 +1,112 @@
+@echo off
+rem Smart Home Security - start the backend on Windows (double-click this file).
+rem It uses Python 3.11, the existing backend\.venv (created once if missing), installs packages only when
+rem they are missing, creates backend\.env from .env.example once, starts the backend and opens the app.
+rem Keep this window open while you use the app: closing it stops the backend.
+setlocal EnableExtensions
+title Smart Home Security - backend
+cd /d "%~dp0backend" || goto :nofolder
+
+echo.
+echo  Smart Home Security - starting the backend
+echo  ==========================================
+echo  Folder: %CD%
+echo.
+
+rem ---------------------------------------------------------------- 1. Python 3.11
+set "PY="
+py -3.11 -c "import sys" >nul 2>&1 && set "PY=py -3.11"
+if not defined PY python -c "import sys; sys.exit(0 if sys.version_info[:2] == (3, 11) else 1)" >nul 2>&1 && set "PY=python"
+if not defined PY goto :nopython
+echo  [1/5] Python 3.11 found: %PY%
+
+rem ---------------------------------------------------------------- 2. virtual environment (reuse it)
+if exist ".venv\Scripts\python.exe" goto :venvok
+echo  [2/5] Creating the Python environment backend\.venv (first start only) ...
+%PY% -m venv .venv
+if errorlevel 1 goto :novenv
+:venvok
+set "VPY=%CD%\.venv\Scripts\python.exe"
+echo  [2/5] Python environment: backend\.venv
+
+rem ---------------------------------------------------------------- 3. packages (only when missing)
+"%VPY%" -c "import fastapi, starlette, pydantic, uvicorn, websockets, multipart, httpx" >nul 2>&1
+if not errorlevel 1 goto :corepkgs
+echo  [3/5] Installing the packages from requirements.txt (first start only, needs internet) ...
+"%VPY%" -m pip install --disable-pip-version-check -r requirements.txt
+if not errorlevel 1 goto :corepkgs
+echo.
+echo  The full install failed (often the face-recognition packages). Installing only what the app needs to open ...
+findstr /V /I "numpy opencv onnxruntime" requirements.txt > "%TEMP%\shs-core-requirements.txt"
+"%VPY%" -m pip install --disable-pip-version-check -r "%TEMP%\shs-core-requirements.txt"
+if errorlevel 1 goto :nopackages
+echo  The app will open, but face recognition stays unavailable until this works:
+echo      backend\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+:corepkgs
+echo  [3/5] Packages: OK
+
+rem ---------------------------------------------------------------- 4. settings file
+if exist ".env" goto :envok
+copy ".env.example" ".env" >nul
+echo  [4/5] Created backend\.env from .env.example
+goto :envdone
+:envok
+echo  [4/5] Settings file: backend\.env
+:envdone
+
+rem port from backend\.env (SHS_PORT=...), default 8000
+set "PORT=8000"
+for /f "tokens=2 delims==" %%p in ('findstr /B /C:"SHS_PORT=" .env 2^>nul') do set "PORT=%%p"
+set "URL=http://127.0.0.1:%PORT%"
+
+rem ---------------------------------------------------------------- 5. checks, then start
+echo.
+echo  Configuration check (an ERROR about face models only means recognition is not set up yet):
+"%VPY%" scripts\check_config.py
+echo.
+
+netstat -ano | findstr /R /C:":%PORT% .*LISTENING" >nul
+if not errorlevel 1 goto :portbusy
+
+echo  [5/5] Starting the backend at %URL%
+echo        The app opens in your browser in a few seconds. Keep this window open.
+echo        To stop the backend: press Ctrl+C in this window.
+echo.
+start "" /min cmd /c "timeout /t 6 /nobreak >nul & start "" %URL%"
+"%VPY%" scripts\serve.py
+echo.
+echo  The backend has stopped. If you did not stop it yourself, the lines above say why.
+goto :end
+
+rem ---------------------------------------------------------------- messages
+:portbusy
+echo  Port %PORT% is already in use. Usually the backend is already running in another window.
+echo  Opening %URL% ... If the page says "can't be reached", close the other program using port %PORT%
+echo  (or put SHS_PORT=8001 in backend\.env) and start this file again.
+start "" %URL%
+goto :end
+
+:nopython
+echo  ERROR: Python 3.11 was not found.
+echo  Install "Python 3.11 (64-bit)" from https://www.python.org/downloads/windows/
+echo  and tick "Add python.exe to PATH" in the installer. Then start this file again.
+goto :end
+
+:novenv
+echo  ERROR: could not create backend\.venv. Delete the backend\.venv folder if it exists and try again.
+goto :end
+
+:nopackages
+echo  ERROR: the packages could not be installed. Check the internet connection and the messages above,
+echo  then start this file again.
+goto :end
+
+:nofolder
+echo  ERROR: the backend folder was not found next to this file. Keep start-windows.bat in the project folder
+echo  (the folder that contains "backend" and "frontend").
+goto :end
+
+:end
+echo.
+pause
+endlocal

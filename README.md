@@ -71,6 +71,11 @@ Unknown faces are **never enrolled automatically**. Members are enrolled only th
 * A webcam and Chrome or Edge. The built frontend (`frontend/dist`) is included and served by the backend;
   [Bun](https://bun.sh) is only needed to rebuild it.
 
+**Quickest start on Windows:** double-click **`start-windows.bat`** in the project folder. It finds Python 3.11,
+creates `backend\.venv` once, installs the packages only when they are missing, creates `backend\.env` once,
+checks the configuration, starts the backend and opens the app. Keep its window open while you use the app;
+if something is missing it stops and says what to do.
+
 Step-by-step Windows instructions, including how to test the webcam and recognition:
 **[`docs/windows-setup.md`](docs/windows-setup.md)**. In short, from `backend/` in Command Prompt:
 
