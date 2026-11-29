@@ -1,20 +1,23 @@
 import { AdminTokenDialog } from "./access/ui";
 import { Sidebar } from "./components/Sidebar";
 import { Header } from "./components/Header";
-import { AccessOverviewCard, QuickActionsCard, RecentActivityCard, SecurityStatusCard, TotalEventsCard } from "./components/Cards";
+import { AccessOverviewCard, ConnectionBanner, QuickActionsCard, RecentActivityCard, SecurityStatusCard, StageStatusPill, SystemTiles, TotalEventsCard } from "./components/Cards";
+import { retryNow, useBackendInfo } from "./lib/backend";
+import { useEffect } from "preact/hooks";
 import { LiveMonitoring } from "./pages/LiveMonitoring";
 import { AccessManagement } from "./pages/AccessManagement";
 import { Settings } from "./pages/Settings";
 import { Analytics } from "./pages/Analytics";
 import { SecurityEvents } from "./pages/SecurityEvents";
 import { HologramStage } from "./scene/HologramStage";
-import { securityState, useDashboard } from "./dashboard/useDashboard";
+import { securityState, setStageScanning, stageStatus, useDashboard, useStageScanning } from "./dashboard/useDashboard";
 import { routes, useRoute, useTheme } from "./lib/hooks";
 
 export function App() {
   const route = useRoute();
   const [theme, setTheme] = useTheme();
   const isDashboard = route === "dashboard";
+  const scanning = useStageScanning();
   const title = routes.find((r) => r.id === route)!.label;
 
   return (
@@ -25,7 +28,7 @@ export function App() {
         <main class="main-panel panel" aria-label={title}>
           {/* Kept mounted (and paused) on placeholder routes so returning to the dashboard is instant. */}
           <div class={isDashboard ? "contents" : "hidden"}>
-            <HologramStage theme={theme} active={isDashboard} />
+            <HologramStage theme={theme} active={isDashboard} scanning={scanning && isDashboard} />
           </div>
 
           {route === "live-monitoring" ? (
@@ -68,20 +71,35 @@ export function App() {
   );
 }
 
-/** Every other route has its own page above, so this is the Dashboard. Data: last 24 h from the backend. */
+/** Every other route has its own page above, so this is the Dashboard. All values come from the backend. */
 function DashboardCards() {
-  const { data, error } = useDashboard();
+  const { data, errors, range, setRange, reload } = useDashboard();
+  const backend = useBackendInfo();
+  const online = backend.state === "checking" ? null : backend.state === "online";
+  const stage = stageStatus(online, data.today, errors.summary);
+  useEffect(() => setStageScanning(stage.scanning), [stage.scanning]);
+  useEffect(() => () => setStageScanning(false), []);
+  const retry = async () => {
+    await retryNow();
+    await reload();
+  };
   return (
     <>
-      <div class="left-col flex flex-col">
-        <SecurityStatusCard status={securityState(data, error)} />
-        <TotalEventsCard data={data} error={error} />
-        <RecentActivityCard data={data} error={error} />
+      <div class="left-col flex min-h-0 flex-col pb-12">
+        <SecurityStatusCard status={securityState(online, data, errors)} />
+        <TotalEventsCard s={data.today} err={errors.summary} />
+        <RecentActivityCard items={data.recent} err={errors.recent} onRetry={retry} />
       </div>
-      <div class="center-spacer" />
-      <div class="right-col flex flex-col">
-        <AccessOverviewCard data={data} error={error} />
-        <QuickActionsCard />
+      <div class="center-spacer dash-center flex min-h-0 flex-col items-center justify-between px-14 pb-12">
+        <div class="flex max-w-full flex-col items-center gap-6 pt-2">
+          <ConnectionBanner state={backend.state} lastOkAt={backend.lastOkAt} nextCheckAt={backend.nextCheckAt} database={errors.summary === "database" ? false : backend.database} onRetry={retry} />
+          <StageStatusPill status={stage} />
+        </div>
+        <SystemTiles s={data.today} err={errors.summary} />
+      </div>
+      <div class="right-col flex min-h-0 flex-col pb-12">
+        <AccessOverviewCard s={data.overview} err={errors.overview} range={range} onRange={setRange} />
+        <QuickActionsCard s={data.today} />
       </div>
     </>
   );

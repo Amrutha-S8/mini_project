@@ -78,6 +78,7 @@ export class HoloScene {
   private headGroup = new THREE.Group();
   private headUniforms: U = {};
   private scanDisc!: THREE.Mesh;
+  private scanning = false;
   private scanDiscMat!: THREE.ShaderMaterial;
   private rings: { mesh: THREE.Mesh; speed: number }[] = [];
   private platformLayers: { mesh: THREE.Object3D; speed: number }[] = [];
@@ -147,6 +148,11 @@ export class HoloScene {
   /** Pause rendering while the dashboard is hidden (e.g. on a placeholder route). */
   setActive(active: boolean) {
     this.active = active;
+  }
+
+  /** The scanning beam is drawn only while face recognition really runs on a streaming camera (set by the Dashboard). */
+  setScanning(scanning: boolean) {
+    this.scanning = scanning;
   }
 
   dispose() {
@@ -589,7 +595,8 @@ export class HoloScene {
       const scanY = THREE.MathUtils.lerp(HEAD_TOP_OBJ - 0.35, CHIN_Y_OBJ - 0.15, eased);
       const alpha = ph < 0.06 ? ph / 0.06 : ph > 0.82 ? Math.max(0, 1 - (ph - 0.82) / 0.12) : 1;
       this.headUniforms.uScanY.value = scanY;
-      this.headUniforms.uScanAlpha.value = alpha;
+      this.headUniforms.uScanAlpha.value = this.scanning ? alpha : 0;
+      this.scanDisc.visible = this.scanning;
       this.scanDisc.position.set(this.headGroup.position.x, this.headGroup.position.y + scanY * HEAD_SCALE, 0.15);
       this.scanDisc.scale.setScalar(scanY < 0.3 ? 0.8 : 1);
       this.scanDiscMat.uniforms.uAlpha.value = alpha * 0.45;

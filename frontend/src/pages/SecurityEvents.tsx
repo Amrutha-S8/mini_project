@@ -154,6 +154,7 @@ export function SecurityEvents() {
     }
     if (query.member !== undefined) setMember(query.member);
     if (query.event && Number(query.event) > 0) setDetail(Number(query.event));
+    if (query.findings === "1") setFindingsOpen(true); // Dashboard "AI Event Analysis": the findings and AI reports panel
   }, [query]);
 
   const exportCsv = async () => {

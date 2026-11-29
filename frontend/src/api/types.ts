@@ -472,3 +472,25 @@ export interface SystemHealthDto {
   ai_queue: number;
   network: { scheme: string; client_is_local: boolean; allowed_hosts: string[]; allowed_origins: number; lan_addresses: string[]; lan_ready: boolean; websocket_clients_need_token: boolean };
 }
+
+/* ---------- Page 1: Dashboard ---------- */
+
+export type DashboardRange = "today" | "7d" | "30d";
+
+/** GET /api/dashboard/summary */
+export interface DashboardSummaryDto {
+  generated_at: number;
+  range: DashboardRange;
+  since: number;
+  /** access attempts (same rules as Analytics): authorized = ALLOW, denied = registered member denied, suspicious = unknown face denied, hold = undecided */
+  access: { total: number; authorized: number; denied: number; suspicious: number; hold: number };
+  /** warning/critical security events in the range */
+  alerts: number;
+  /** liveness (photo or screen) failures and bursts of wrong admin tokens */
+  tamper: { total: number; liveness_failed: number; wrong_admin_tokens: number };
+  pending_holds: { count: number; oldest_at: number | null };
+  members: { total: number; active: number; enrolled: number };
+  camera: { connected: boolean; sessions: number; streaming: boolean; last_frame_at: number | null; label: string | null };
+  recognition: { ready: boolean; reason: string | null; test_double: boolean; enrolled_faces: number };
+  door: DoorDto;
+}

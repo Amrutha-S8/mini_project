@@ -1,5 +1,7 @@
 import type {
   AccessDecisionRow,
+  DashboardRange,
+  DashboardSummaryDto,
   FaceScanAngles,
   ScanCheckDto,
   AccessSettingsDto,
@@ -269,6 +271,7 @@ export const api = {
   securityExport: (q: SecurityQuery) => download(`/api/security/export.csv?${securityParams(q)}`, "security-events.csv"),
 
   // Page 5: Analytics (read-only)
+  dashboardSummary: (range: DashboardRange, signal?: AbortSignal) => get<DashboardSummaryDto>(`/api/dashboard/summary?range=${range}`, signal),
   analytics: (range: SecurityRange, signal?: AbortSignal) => get<AnalyticsDto>(`/api/analytics?range=${range}`, signal),
   analyticsExport: (range: SecurityRange) => download(`/api/analytics/export.csv?range=${range}`, "analytics.csv"),
 
@@ -301,16 +304,29 @@ export const api = {
  * pages can actually load: a page opened from a file, which the backend does not allow, counts as offline.
  */
 export async function pingBackend(timeoutMs = 4000): Promise<boolean> {
+  return (await checkHealth(timeoutMs)) !== null;
+}
+
+export interface HealthDto {
+  ok: true;
+  version: string;
+  time: number;
+  /** false when the backend runs but its database query failed */
+  database?: boolean;
+}
+
+/** GET /api/health with a timeout: this backend's answer, or null (unreachable, timed out, or not this backend). */
+export async function checkHealth(timeoutMs = 4000): Promise<HealthDto | null> {
   const ctl = new AbortController();
   const t = window.setTimeout(() => ctl.abort(), timeoutMs);
   try {
     const res = await fetch(apiBase() + "/api/health", { cache: "no-store", signal: ctl.signal });
-    if (!res.ok) return false;
+    if (!res.ok) return null;
     // another web server (e.g. one serving the frontend files) may answer 200 with its own page: not the backend
     const body = await res.json().catch(() => null);
-    return isHealth(body);
+    return isHealth(body) ? (body as HealthDto) : null;
   } catch {
-    return false;
+    return null;
   } finally {
     window.clearTimeout(t);
   }

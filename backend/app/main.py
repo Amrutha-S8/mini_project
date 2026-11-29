@@ -416,8 +416,16 @@ def create_app(
     # ------------------------------------------------------------ system
     @app.get("/api/health")
     def health(request: Request):
-        return {"ok": True, "version": API_VERSION, "time": clock(), "token_for_reading": not settings.loopback_trusted,
-                "token_for_changes": not local_changes_ok(request)}
+        try:
+            db.one("SELECT 1 AS ok")
+            database = True
+        except Exception:
+            log.exception("health: database check failed")
+            database = False
+        # ok = the backend process answers; database is reported separately so the page does not call a database
+        # problem "backend offline"
+        return {"ok": True, "version": API_VERSION, "time": clock(), "database": database,
+                "token_for_reading": not settings.loopback_trusted, "token_for_changes": not local_changes_ok(request)}
 
     @app.get("/api/system/status", dependencies=[Depends(require_reader)])
     def system_status():
@@ -1057,6 +1065,52 @@ def create_app(
         body = analytics.report_csv(analytics.report(db, range, clock()))
         name = f"analytics-{range}-{datetime.fromtimestamp(clock()).strftime('%Y%m%d-%H%M')}.csv"
         return Response(body, media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+    # ------------------------------------------------------------ dashboard (Page 1)
+    DASHBOARD_RANGES = {"today": None, "7d": 7 * 86400, "30d": 30 * 86400}
+    LIVE_FRAME_S = 5.0  # a camera session counts as streaming if a frame arrived this recently
+
+    @app.get("/api/dashboard/summary", dependencies=[Depends(require_reader)])
+    def dashboard_summary(range: str = Query("today", pattern="^(today|7d|30d)$")):  # noqa: A002
+        """Everything the Dashboard shows besides the event list, from the database and the running services.
+
+        Read only. Counts use the same rules as Analytics and Security Events. No names of the AI provider,
+        tokens, phone numbers or credentials are included. A database error is a 503 "database unavailable",
+        so the page can tell it apart from the backend being down.
+        """
+        now = clock()
+        since = _range_start("today") if range == "today" else now - DASHBOARD_RANGES[range]
+        try:
+            access = attempt_counts(db, since)
+            alerts = db.one(f"SELECT COUNT(*) AS n FROM events WHERE created_at >= ? AND {feed.CATEGORY_SQL['alerts']}", (since,))["n"]
+            liveness = db.one("SELECT COUNT(*) AS n FROM access_decisions WHERE parent_id IS NULL AND created_at >= ? "
+                              "AND reason LIKE '%liveness not confirmed%'", (since,))["n"]
+            tokens = db.one("SELECT COUNT(*) AS n FROM events WHERE type = 'system' AND created_at >= ? "
+                            "AND message LIKE 'Too many wrong admin tokens%'", (since,))["n"]
+            holds = db.one("SELECT COUNT(*) AS n, MIN(created_at) AS oldest FROM access_decisions "
+                           "WHERE hold_state = 'pending' AND created_at > ?", (now - settings.policy.hold_timeout_s,))
+            mem = db.one("SELECT COUNT(*) AS total, COALESCE(SUM(active), 0) AS active, "
+                         "COALESCE(SUM(EXISTS (SELECT 1 FROM face_embeddings f WHERE f.member_id = m.id)), 0) AS enrolled FROM members m")
+        except Exception:
+            log.exception("dashboard summary: database query failed")
+            raise HTTPException(503, "database unavailable")
+        sessions = camera.status()["active_sessions"]
+        last_frame = max((s["last_frame_at"] or 0 for s in sessions), default=0) or None
+        analyzer, reason = vision()
+        return {
+            "generated_at": now, "range": range, "since": since,
+            "access": access,  # total, authorized, denied (registered member), suspicious (unknown face), hold (undecided)
+            "alerts": alerts,
+            "tamper": {"total": liveness + tokens, "liveness_failed": liveness, "wrong_admin_tokens": tokens},
+            "pending_holds": {"count": holds["n"], "oldest_at": holds["oldest"]},
+            "members": {"total": mem["total"], "active": mem["active"], "enrolled": mem["enrolled"]},
+            "camera": {"connected": bool(sessions), "sessions": len(sessions),
+                       "streaming": bool(last_frame and now - last_frame < LIVE_FRAME_S), "last_frame_at": last_frame,
+                       "label": sessions[0]["label"] if sessions else None},
+            "recognition": {"ready": analyzer is not None, "reason": reason, "test_double": bool(getattr(analyzer, "is_test_double", False)),
+                            "enrolled_faces": len(gallery)},
+            "door": door.snapshot(),
+        }
 
     # ------------------------------------------------------------ door
     @app.get("/api/door", dependencies=[Depends(require_reader)])

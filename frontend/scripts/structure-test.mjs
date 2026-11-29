@@ -58,7 +58,10 @@ check("Old #/ai-assistant URL falls back to the Dashboard", (await page.locator(
 
 await page.getByRole("button", { name: "AI Event Analysis" }).click();
 await page.waitForTimeout(1500);
-check("Dashboard quick action 'AI Event Analysis' opens Security Events", (await page.locator('nav a[aria-current="page"]').textContent())?.trim() === "Security Events");
+check("Dashboard quick action 'AI Event Analysis' opens Security Events with the AI reports", (await page.locator('nav a[aria-current="page"]').textContent())?.trim() === "Security Events"
+  && (await page.locator('[data-testid="se-reports"]').count()) === 1);
+await page.keyboard.press("Escape"); // close the findings and reports dialog
+await page.waitForTimeout(400);
 
 const settingsText = async () => {
   await page.locator("nav a", { hasText: "Settings" }).click();
