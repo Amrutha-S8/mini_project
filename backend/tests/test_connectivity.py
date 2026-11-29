@@ -83,3 +83,16 @@ def test_missing_websocket_package_is_reported(settings, monkeypatch):
 def test_websocket_package_is_found_when_installed(settings):
     assert app_main.websocket_library() in ("websockets", "wsproto")
     assert next(i for i in check(settings, {}) if i.name == "websockets").level == "OK"
+
+
+def test_editing_member_details_is_recorded_and_pushed_to_open_pages(settings, clock):
+    with TestClient(make(settings, clock)) as c:
+        mid = c.post("/api/members", json={"name": "Ravi"}).json()["id"]
+        with c.websocket_connect("/ws/events", headers={"origin": "http://127.0.0.1:8000"}) as ws:
+            assert ws.receive_json()["type"] == "hello"
+            assert c.patch(f"/api/members/{mid}", json={"name": "Ravi K"}).status_code == 200
+            msg = ws.receive_json()
+        assert msg["type"] == "event" and msg["event"]["type"] == "enrollment" and "Ravi K" in msg["event"]["message"]
+        assert msg["event"]["data"]["changed"] == ["name"]
+        assert c.patch(f"/api/members/{mid}", json={}).status_code == 200  # nothing changed: no event
+        assert sum("details updated" in e["message"] for e in c.get("/api/events?type=enrollment").json()["items"]) == 1

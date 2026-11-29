@@ -732,7 +732,11 @@ def create_app(
             fields["relation"] = _clean_text(fields["relation"], "Relationship", 40, False) or "family"
         if "schedule" in fields:
             fields["schedule"] = _schedule(body.schedule)
-        return db.update_member(member_id, **fields)
+        m = db.update_member(member_id, **fields)
+        if fields:  # recorded, and pushed to open pages (the sidebar profile, member cards) over /ws/events
+            events.emit("enrollment", "info", f"Member details updated: {m['name']}", member_id=member_id,
+                        data={"changed": sorted(fields)})
+        return m
 
     @app.delete("/api/members/{member_id}", status_code=204, dependencies=[Depends(require_admin)])
     def delete_member(member_id: int):
