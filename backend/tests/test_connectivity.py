@@ -1,0 +1,85 @@
+"""Settings page "Backend offline": the backend's own page must connect on any port; other origins still may not.
+
+Root causes reproduced in the browser (.vt/repro_all.mjs):
+* served on a port other than 8000 (the Windows guide says to use --port 8001 when 8000 is busy): the page called
+  127.0.0.1:8000 (frontend) and its own Origin was not in SHS_ALLOWED_ORIGINS (backend: WebSocket 403, changes 401);
+* uvicorn without a WebSocket package: every WebSocket got 404 and every page said "Backend offline".
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app import main as app_main
+from app.config_check import check
+from app.main import create_app
+from conftest import FakeAnalyzer
+
+OWN_8001 = {"origin": "http://127.0.0.1:8001", "sec-fetch-site": "same-origin"}
+
+
+def make(settings, clock, **kw):
+    return create_app(replace(settings, **kw), analyzer_factory=lambda s: (FakeAnalyzer(), None), clock=clock, background=False)
+
+
+@pytest.fixture
+def on_8001(settings, clock):
+    """The backend serving its page at http://127.0.0.1:8001 (default SHS_ALLOWED_ORIGINS only list :8000 and :5173)."""
+    with TestClient(make(settings, clock, allowed_hosts=("127.0.0.1", "localhost")), base_url="http://127.0.0.1:8001") as c:
+        yield c
+
+
+def test_the_page_served_on_another_port_gets_live_updates(on_8001):
+    # the test client sends Host: testserver for WebSockets; a browser sends the page's host, as here
+    with on_8001.websocket_connect("/ws/events", headers={"origin": "http://127.0.0.1:8001", "host": "127.0.0.1:8001"}) as ws:
+        ws.send_text("ping")  # accepted: the socket is open
+    assert "http://127.0.0.1:8001" not in on_8001.app.state.settings.allowed_origins
+
+
+def test_the_page_served_on_another_port_can_save_settings_without_a_token(on_8001):
+    r = on_8001.patch("/api/access/settings", json={"relock_seconds": 10}, headers=OWN_8001)
+    assert r.status_code == 200 and r.json()["relock_seconds"] == 10
+    assert on_8001.get("/api/access/settings").json()["relock_seconds"] == 10
+
+
+@pytest.mark.parametrize("origin", ["https://evil.example", "http://127.0.0.1:8002", "https://127.0.0.1:8001", "null"])
+def test_other_origins_are_still_refused(on_8001, origin):
+    with pytest.raises(Exception):
+        with on_8001.websocket_connect("/ws/events", headers={"origin": origin, "host": "127.0.0.1:8001"}) as ws:
+            ws.receive_json()
+    assert on_8001.patch("/api/access/settings", json={"relock_seconds": 10}, headers={"origin": origin}).status_code == 401
+    assert on_8001.get("/api/access/settings").json()["relock_seconds"] == 5.0
+
+
+def test_a_forged_host_cannot_make_an_origin_its_own(on_8001):
+    # Host must pass TrustedHostMiddleware first, so an attacker's name in Host is refused before the origin check
+    r = on_8001.patch("/api/access/settings", json={"relock_seconds": 10}, headers={"host": "evil.example", "origin": "http://evil.example"})
+    assert r.status_code == 400
+
+
+def test_other_devices_still_need_the_token_on_any_port(on_8001):
+    other = TestClient(on_8001.app, base_url="http://127.0.0.1:8001", client=("192.168.1.50", 50000))
+    assert other.patch("/api/access/settings", json={"relock_seconds": 10}, headers=OWN_8001).status_code == 401
+
+
+def test_health_says_what_the_page_needs(on_8001):
+    h = on_8001.get("/api/health").json()
+    assert h["ok"] is True and isinstance(h["version"], str) and h["token_for_changes"] is False
+
+
+def test_missing_websocket_package_is_reported(settings, monkeypatch):
+    import importlib.util
+
+    real = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec", lambda n, *a: None if n in ("websockets", "wsproto") else real(n, *a))
+    assert app_main.websocket_library() is None
+    item = next(i for i in check(settings, {}) if i.name == "websockets")
+    assert item.level == "ERROR" and "pip install -r requirements.txt" in item.message
+
+
+def test_websocket_package_is_found_when_installed(settings):
+    assert app_main.websocket_library() in ("websockets", "wsproto")
+    assert next(i for i in check(settings, {}) if i.name == "websockets").level == "OK"

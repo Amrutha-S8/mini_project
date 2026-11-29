@@ -80,6 +80,16 @@ for _name in ("uvicorn.error", "uvicorn.access"):
     logging.getLogger(_name).addFilter(_RedactTokens())
 
 
+def websocket_library() -> Optional[str]:
+    """The package uvicorn uses for WebSockets ('websockets' or 'wsproto'), or None when neither is installed."""
+    import importlib.util  # noqa: PLC0415
+
+    for name in ("websockets", "wsproto"):
+        if importlib.util.find_spec(name) is not None:
+            return name
+    return None
+
+
 class BodyLimit:
     """Reject request bodies over `limit(path)` bytes before they are read (uploads are otherwise spooled
     to disk before the admin check runs)."""
@@ -228,6 +238,11 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         dist_ok = (settings.frontend_dist / "index.html").is_file()
+        ws_lib = websocket_library()
+        if ws_lib is None:
+            # uvicorn then answers every WebSocket with 404: every page shows "Backend offline" for live updates
+            log.error("no WebSocket support: install it with  pip install websockets==15.0.1  (see requirements.txt), "
+                      "then restart. Live updates and the camera will not connect until then.")
         log.info("database: %s", settings.db_path)
         log.info("frontend: %s", f"serving {settings.frontend_dist}" if dist_ok else f"NOT FOUND at {settings.frontend_dist} (API only)")
         log.info("admin token: %s", "set" if settings.admin_token else "not set (changes only from this laptop; other devices are refused)")
@@ -322,6 +337,19 @@ def create_app(
             log.warning("too many wrong admin tokens from %s: refusing tokens from it for %.0f s", host, throttle.window)
             events.emit("system", "warning", f"Too many wrong admin tokens from {host}; further tries are refused for 5 minutes")
 
+    def origin_allowed(conn, origin: Optional[str]) -> bool:
+        """SHS_ALLOWED_ORIGINS, or the backend's own address (the page it served itself, on whatever port or scheme).
+
+        The Host header has already passed TrustedHostMiddleware, and another web site cannot send this Origin, so
+        accepting it is as safe as the configured list. Without it, the app served on a port other than the ones in
+        SHS_ALLOWED_ORIGINS (for example when port 8000 is busy) could not open its own WebSocket or save changes.
+        """
+        if origin is None or origin in settings.allowed_origins:
+            return True
+        host = conn.headers.get("host")
+        scheme = {"ws": "http", "wss": "https"}.get(conn.url.scheme, conn.url.scheme)
+        return bool(host) and origin == f"{scheme}://{host}"
+
     def local_changes_ok(conn) -> bool:
         """A change from this laptop that needs no admin token (SHS_LOOPBACK_TRUSTED=1, the default).
 
@@ -332,8 +360,7 @@ def create_app(
         """
         if not (_loopback(conn.client.host if conn.client else None) and not _via_public_address(conn)):
             return False
-        origin = conn.headers.get("origin")
-        if origin is not None and origin not in settings.allowed_origins:
+        if not origin_allowed(conn, conn.headers.get("origin")):
             return False
         return conn.headers.get("sec-fetch-site") != "cross-site"
 
@@ -373,8 +400,7 @@ def create_app(
         raise HTTPException(401, "token required for remote clients")
 
     def ws_allowed(ws: WebSocket) -> bool:
-        origin = ws.headers.get("origin")
-        if origin is not None and origin not in settings.allowed_origins:
+        if not origin_allowed(ws, ws.headers.get("origin")):
             return False  # blocks cross-site WebSocket hijacking from other web pages
         host = ws.client.host if ws.client else None
         if _loopback(host) and not _via_public_address(ws):

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { choices, deliveryText, durationText, splitMissing } from "../src/settings/logic";
 import { backendLabel } from "../src/lib/backend";
+import { isHealth } from "../src/api/client";
 
 describe("choices", () => {
   test("keeps a saved value that is not one of the fixed choices", () => {
@@ -48,6 +49,22 @@ describe("header backend status", () => {
     expect(backendLabel("online").text).toBe("System Online");
     expect(backendLabel("offline").text).toBe("Backend Offline");
     expect(backendLabel("checking").text).not.toContain("Online");
+  });
+
+  test("only this backend's health answer counts as online", () => {
+    expect(isHealth({ ok: true, version: "1.0", time: 1 })).toBe(true);
+    expect(isHealth(null)).toBe(false); // another web server answered with an HTML page
+    expect(isHealth({ ok: true })).toBe(false);
+    expect(isHealth({ ok: "yes", version: "1.0" })).toBe(false);
+  });
+
+  test("a backend that answers but has no live updates is not called offline", () => {
+    const l = backendLabel("online", false);
+    expect(l.text).toBe("System Online · live updates off");
+    expect(l.tone).toBe("warn");
+    expect(l.help).toContain("websockets");
+    expect(backendLabel("online", true).text).toBe("System Online");
+    expect(backendLabel("offline", true).text).toBe("Backend Offline"); // a stale socket never makes it look online
   });
 });
 

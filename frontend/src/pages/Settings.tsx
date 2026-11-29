@@ -12,7 +12,7 @@
 import type { ComponentChildren } from "preact";
 import { useCallback, useEffect, useState } from "preact/hooks";
 import { Icon, type IconName } from "../components/Icon";
-import { api, subscribeEvents } from "../api/client";
+import { api, offlineHelp, subscribeEvents } from "../api/client";
 import { getAdminToken, setAdminToken } from "../api/admin";
 import type { AlertLevel, AlertPrefsDto, IntelStatusDto, SettingsDto, SystemHealthDto, SystemLogsDto } from "../api/types";
 import { Card, CardTitle, errText } from "../access/shared";
@@ -100,7 +100,7 @@ export function Settings({ theme, onThemeChange }: { theme: Theme; onThemeChange
     <>
       <div class="st-toolbar rise-in flex items-center justify-between gap-10" style={{ "--d": "40ms" }}>
         <p class="st-wrap m-0 text-11 text-(color:--text-muted)" data-testid="st-basis">
-          {d.error ? "Backend offline: settings can't be loaded or changed. Nothing below is a saved value."
+          {d.error ? <>Backend offline: settings can't be loaded or changed. Nothing below is a saved value. <span data-testid="st-offline-help">{d.error === "Backend offline" ? offlineHelp() : d.error}</span></>
             : !s ? "Loading settings from the backend…"
             : <>Saved settings loaded from the backend at {formatClock(new Date(d.loadedAt ?? Date.now()))}. {local ? "Changes" : "Changes need the admin token,"} save immediately and are logged in Security Events.</>}
         </p>

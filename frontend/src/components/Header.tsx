@@ -2,7 +2,7 @@ import { useCallback, useRef, useState } from "preact/hooks";
 import { Icon, type IconName } from "./Icon";
 import { formatClock, navigate, useClock, useDismiss, type Theme } from "../lib/hooks";
 import { useAlerts } from "../events/alerts";
-import { backendLabel, useBackendState } from "../lib/backend";
+import { backendLabel, useBackendState, useLiveUpdates } from "../lib/backend";
 import { BADGE_COLOR, eventRow, fmtEventTime, isUnread } from "../events/logic";
 
 interface HeaderProps {
@@ -15,7 +15,7 @@ interface HeaderProps {
 
 export function Header({ title, theme, onThemeChange, titleIcon }: HeaderProps) {
   const now = useClock();
-  const backend = backendLabel(useBackendState());
+  const backend = backendLabel(useBackendState(), useLiveUpdates());
   return (
     <header class="header-area relative col-span-3 flex items-start justify-between">
       <div class="pt-4">
@@ -25,8 +25,8 @@ export function Header({ title, theme, onThemeChange, titleIcon }: HeaderProps) 
         </h1>
         <div class="mt-12 flex items-center gap-6 pl-8 text-11 font-medium" aria-live="off">
           {/* real backend reachability (GET /api/health), never a fixed "online" */}
-          <span class={`status-dot inline-block h-9 w-9 rounded-full ${backend.tone === "ok" ? "blink bg-ok text-ok" : backend.tone === "bad" ? "bg-bad text-bad" : "bg-[#8ea4d2] text-[#8ea4d2]"}`} aria-hidden="true" />
-          <span data-testid="backend-status" data-state={backend.tone} role="status">{backend.text}</span>
+          <span class={`status-dot inline-block h-9 w-9 rounded-full ${backend.tone === "ok" ? "blink bg-ok text-ok" : backend.tone === "warn" ? "bg-[#ffc53d] text-[#ffc53d]" : backend.tone === "bad" ? "bg-bad text-bad" : "bg-[#8ea4d2] text-[#8ea4d2]"}`} aria-hidden="true" />
+          <span data-testid="backend-status" data-state={backend.tone} role="status" title={backend.help}>{backend.text}</span>
           <span class="text-(color:--text-muted)" aria-hidden="true">
             ·
           </span>

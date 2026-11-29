@@ -41,8 +41,45 @@ export function apiBase(): string {
   } catch {
     /* storage unavailable */
   }
-  if (location.protocol.startsWith("http") && location.port === "8000") return location.origin;
-  return "http://127.0.0.1:8000";
+  // Served by the backend itself (the normal way): same address, whatever port or http/https it runs on.
+  // Only the frontend dev server (bun run dev, port 5173) and a page opened from a file use the default backend.
+  if (location.protocol.startsWith("http") && location.port !== DEV_SERVER_PORT) return location.origin;
+  return DEFAULT_API_BASE;
+}
+
+export const DEFAULT_API_BASE = "http://127.0.0.1:8000";
+const DEV_SERVER_PORT = "5173";
+
+/** True only for this backend's GET /api/health answer. */
+export function isHealth(body: unknown): boolean {
+  const b = body as { ok?: unknown; version?: unknown } | null;
+  return !!b && b.ok === true && typeof b.version === "string";
+}
+
+/** Why the page may not reach the backend, in words the homeowner can act on. */
+export function offlineHelp(): string {
+  if (typeof location === "undefined") return `No answer from the backend.`;
+  const base = apiBase();
+  const here = location.protocol.startsWith("http") ? location.origin : location.protocol === "file:" ? "a file on disk" : location.origin;
+  if (location.protocol === "file:")
+    return `This page was opened from a file. Start the backend and open ${DEFAULT_API_BASE} instead.`;
+  if (here === base && base !== DEFAULT_API_BASE && !/^https?:\/\/(localhost|127\.0\.0\.1):8000$/.test(base))
+    return `The Smart Home Security backend does not answer at ${base}. If these files are served by another web server, start the backend and open ${DEFAULT_API_BASE} instead.`;
+  return `No answer from ${base}. Start the backend (from backend: python scripts\\serve.py) and check its window for errors.`;
+}
+
+/* Live updates (/ws/events) separately from the API: the API can work while the socket cannot. */
+let liveOk: boolean | null = null;
+const liveListeners = new Set<(ok: boolean | null) => void>();
+function setLive(ok: boolean) {
+  if (ok === liveOk) return;
+  liveOk = ok;
+  liveListeners.forEach((l) => l(ok));
+}
+export const liveUpdatesOk = () => liveOk;
+export function onLiveUpdates(l: (ok: boolean | null) => void): () => void {
+  liveListeners.add(l);
+  return () => liveListeners.delete(l);
 }
 
 /** WebSocket URL. Browsers cannot set headers on WebSockets, so a stored admin token goes in the query
@@ -112,7 +149,11 @@ async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
     }
     throw new ApiError(res.status, String(detail));
   }
-  return (await res.json()) as T;
+  try {
+    return (await res.json()) as T;
+  } catch {
+    throw new ApiError(0, "backend unreachable"); // an HTML page from another web server, not the backend's JSON
+  }
 }
 
 async function errorDetail(res: Response): Promise<string> {
@@ -264,7 +305,10 @@ export async function pingBackend(timeoutMs = 4000): Promise<boolean> {
   const t = window.setTimeout(() => ctl.abort(), timeoutMs);
   try {
     const res = await fetch(apiBase() + "/api/health", { cache: "no-store", signal: ctl.signal });
-    return res.ok;
+    if (!res.ok) return false;
+    // another web server (e.g. one serving the frontend files) may answer 200 with its own page: not the backend
+    const body = await res.json().catch(() => null);
+    return isHealth(body);
   } catch {
     return false;
   } finally {
@@ -278,12 +322,19 @@ export function subscribeEvents(onEvent: (e: EventDto) => void, onState: (connec
   let closed = false;
   let retry = 0;
   let timer = 0;
+  let reported: boolean | null = null;
+  const report = (connected: boolean) => {
+    if (connected === reported && connected) return; // a repeated "connected" would reload the page data each retry
+    reported = connected;
+    onState(connected);
+  };
   const connect = () => {
     if (closed) return;
     ws = new WebSocket(wsUrl("/ws/events"));
     ws.onopen = () => {
       retry = 0;
-      onState(true);
+      setLive(true);
+      report(true);
     };
     ws.onmessage = (m) => {
       try {
@@ -293,9 +344,14 @@ export function subscribeEvents(onEvent: (e: EventDto) => void, onState: (connec
         /* ignore malformed */
       }
     };
-    ws.onclose = () => {
-      onState(false);
-      if (!closed) timer = window.setTimeout(connect, Math.min(10000, 1000 * 2 ** retry++));
+    ws.onclose = async () => {
+      // Socket closed: is the backend down, or only live updates (e.g. the websockets package missing)?
+      // Only a backend that does not answer counts as offline; otherwise the pages keep loading over HTTP.
+      const up = await pingBackend(3000);
+      if (closed) return;
+      setLive(false);
+      report(up);
+      timer = window.setTimeout(connect, Math.min(10000, 1000 * 2 ** retry++));
     };
   };
   connect();

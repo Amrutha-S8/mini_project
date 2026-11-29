@@ -56,6 +56,17 @@ def check(s: Settings, env: dict | None = None) -> list[Item]:
     add("Admin", "SHS_LOOPBACK_TRUSTED", "OK",
         "on: this laptop can read and change without the token (other devices need it)" if s.loopback_trusted else "off: every request needs the token")
 
+    # Python packages the pages need to connect (a missing one makes every page say "Backend offline")
+    import importlib.util  # noqa: PLC0415
+
+    ws = next((n for n in ("websockets", "wsproto") if importlib.util.find_spec(n) is not None), None)
+    add("Packages", "websockets", "OK" if ws else "ERROR",
+        f"installed ({ws}): live updates and the camera can connect" if ws
+        else "not installed: pages show 'Backend offline'. Run: pip install -r requirements.txt")
+    mp = importlib.util.find_spec("multipart") is not None or importlib.util.find_spec("python_multipart") is not None
+    add("Packages", "python-multipart", "OK" if mp else "ERROR",
+        "installed: photo uploads and the face scan work" if mp else "not installed: the backend cannot start. Run: pip install -r requirements.txt")
+
     # face models
     for f in ("det_10g.onnx", "w600k_r50.onnx"):
         p = Path(s.models_dir) / f

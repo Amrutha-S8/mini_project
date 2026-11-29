@@ -516,9 +516,11 @@ The next start creates a new empty database. Nothing needs to be deleted.
 | `SSL: CERTIFICATE_VERIFY_FAILED` / `URLError` in C | Proxy or antivirus | C, browser download with `--zip` |
 | `face models could not be loaded: model file missing` | C not done or wrong folder | C, then check `dir` there |
 | `ModuleNotFoundError: No module named 'app'` | Started from the wrong folder | Run from `D:\smart-home-security\backend` |
-| `[Errno 10048] ... only one usage of each socket address` | Port 8000 in use | Stop the other server, or use `--port 8001` and add `http://127.0.0.1:8001` to `SHS_ALLOWED_ORIGINS` in `.env` |
+| `[Errno 10048] ... only one usage of each socket address` | Port 8000 in use (often a backend window that is still open) | Close the other backend window, or start with `--port 8001` and open `http://127.0.0.1:8001` (no other setting needed) |
 | `Invalid host header` in the browser | Opened by IP address or a different name | Use `http://127.0.0.1:8000` or `http://localhost:8000` |
-| Header says **Backend Offline** | Backend window closed or crashed | Look at the backend window; start it again (D3) |
+| Header says **Backend Offline** | Backend window closed or crashed | Look at the backend window; start it again (D3). Settings shows the address it tried; hover over the status for details |
+| **Backend Offline** although the backend window runs | Page not opened from the backend: a double-clicked `index.html` (`file:///`), or the `frontend` files served by another program (for example VS Code Live Server on port 5500) | Open the address the backend prints, `http://127.0.0.1:8000` |
+| Header says **System Online · live updates off** | The `websockets` package is missing (the backend window shows `no WebSocket support`, and `check_config.py` an ERROR) | `pip install -r requirements.txt`, then restart the backend |
 | **Admin token required** on this laptop | Page not opened as `http://127.0.0.1:8000` (for example a `file:///` page or another port), or `SHS_LOOPBACK_TRUSTED=0` in `.env` | Open `http://127.0.0.1:8000`; remove `SHS_LOOPBACK_TRUSTED=0` |
 | **Admin token required** on a phone | Expected: other devices need it | Copy `SHS_ADMIN_TOKEN` from `backend\.env` exactly |
 | "too many wrong admin tokens" | 10 wrong tokens in 5 minutes | Wait 5 minutes, then use the right token |

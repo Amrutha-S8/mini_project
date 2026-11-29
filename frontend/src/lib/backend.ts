@@ -4,7 +4,7 @@
  * comes back online or the tab becomes visible.
  */
 import { useEffect, useState } from "preact/hooks";
-import { pingBackend } from "../api/client";
+import { liveUpdatesOk, offlineHelp, onLiveUpdates, pingBackend } from "../api/client";
 
 export type BackendState = "checking" | "online" | "offline";
 
@@ -59,7 +59,19 @@ export function useBackendState(): BackendState {
   return s;
 }
 
-/** Text and dot colour for the header status line. */
-export function backendLabel(s: BackendState): { text: string; tone: "ok" | "bad" | "muted" } {
-  return s === "online" ? { text: "System Online", tone: "ok" } : s === "offline" ? { text: "Backend Offline", tone: "bad" } : { text: "Connecting…", tone: "muted" };
+/** Is the live-update socket (/ws/events) connected? null until the first attempt finishes. */
+export function useLiveUpdates(): boolean | null {
+  const [ok, setOk] = useState(liveUpdatesOk());
+  useEffect(() => onLiveUpdates(setOk), []);
+  return ok;
+}
+
+/** Text, dot colour and explanation for the header status line. */
+export function backendLabel(s: BackendState, live: boolean | null = null): { text: string; tone: "ok" | "warn" | "bad" | "muted"; help: string } {
+  if (s === "online" && live === false)
+    return { text: "System Online · live updates off", tone: "warn",
+      help: "The backend answers, but its WebSocket does not (often the websockets package is missing: pip install -r requirements.txt). Pages refresh every few seconds instead." };
+  if (s === "online") return { text: "System Online", tone: "ok", help: "The backend answers." };
+  if (s === "offline") return { text: "Backend Offline", tone: "bad", help: offlineHelp() };
+  return { text: "Connecting…", tone: "muted", help: "Checking the backend…" };
 }
