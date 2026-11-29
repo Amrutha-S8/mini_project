@@ -17,7 +17,17 @@ rem ---------------------------------------------------------------- 1. Python 3
 set "PY="
 py -3.11 -c "import sys" >nul 2>&1 && set "PY=py -3.11"
 if not defined PY python -c "import sys; sys.exit(0 if sys.version_info[:2] == (3, 11) else 1)" >nul 2>&1 && set "PY=python"
+rem installed but not on PATH (the installer's "Add python.exe to PATH" box was not ticked)
+if not defined PY call :findpython
+if defined PY goto :pyfound
+rem not installed: install Python 3.11 for this user with winget (built into Windows 10/11), then look again
+where winget >nul 2>&1
+if errorlevel 1 goto :nopython
+echo  Python 3.11 is not installed. Installing it now with winget (needs internet, takes a few minutes) ...
+winget install -e --id Python.Python.3.11 --scope user --accept-package-agreements --accept-source-agreements
+call :findpython
 if not defined PY goto :nopython
+:pyfound
 echo  [1/5] Python 3.11 found: %PY%
 
 rem ---------------------------------------------------------------- 2. virtual environment (reuse it)
@@ -77,6 +87,15 @@ start "" /min cmd /c "timeout /t 6 /nobreak >nul & start "" %URL%"
 echo.
 echo  The backend has stopped. If you did not stop it yourself, the lines above say why.
 goto :end
+
+rem ---------------------------------------------------------------- helpers
+:findpython
+for %%f in ("%LOCALAPPDATA%\Programs\Python\Python311\python.exe" "%ProgramFiles%\Python311\python.exe" "%LOCALAPPDATA%\Programs\Python\Launcher\py.exe") do (
+  if not defined PY if exist %%f (
+    if /I "%%~nxf"=="py.exe" (%%f -3.11 -c "import sys" >nul 2>&1 && set "PY="%%~f" -3.11") else (set "PY="%%~f"")
+  )
+)
+exit /b 0
 
 rem ---------------------------------------------------------------- messages
 :portbusy
