@@ -34,7 +34,7 @@ const snap = (n) => page.screenshot({ path: `${out}/${String(++shot).padStart(2,
 // ---------------------------------------------------------------- 0. start: empty database
 await page.goto(`${base}/#/dashboard`, { waitUntil: "load" });
 await page.waitForTimeout(4000);
-check("Dashboard: header shows the real backend state (System Online)", (await text('[data-testid="backend-status"]')) === "System Online");
+check("Dashboard: header shows the real backend state (System Online)", (await text('[data-testid="backend-status"]')).replace(" · recognition off", "") === "System Online");
 check("Dashboard: total events comes from the backend", (await text('[data-testid="dash-total"]')) !== "" && (await text('[data-testid="dash-total"]')) !== "–");
 check("Sidebar: no homeowner registered yet, says so (not a made-up name)", (await page.locator('[data-testid="sidebar-profile"][data-state="none"]').count()) === 1, await text('[data-testid="sidebar-profile"]'));
 await snap("dashboard-empty");

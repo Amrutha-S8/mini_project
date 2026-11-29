@@ -10,6 +10,7 @@ import os
 import logging
 import math
 import re
+import sqlite3
 import struct
 import threading
 import time
@@ -304,6 +305,12 @@ def create_app(
     app.add_middleware(BodyLimit, limit=lambda path: one_photo * 10 if path.endswith("/faces") else one_photo)
     # Only answer to the expected Host names (DNS rebinding protection). Added last, so it runs first.
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(settings.allowed_hosts))
+    @app.exception_handler(sqlite3.DatabaseError)
+    async def _database_down(request: Request, exc: sqlite3.DatabaseError):
+        # a locked, damaged or missing database file: say so (503), instead of a bare 500 the page cannot explain
+        log.error("database error on %s %s: %s", request.method, request.url.path, exc)
+        return JSONResponse({"detail": "database unavailable"}, status_code=503)
+
     @app.exception_handler(OverflowError)
     async def _too_large(request: Request, exc: OverflowError):
         # SQLite integers are 64 bit: an id beyond that is bad input, not a server error
@@ -417,15 +424,21 @@ def create_app(
     @app.get("/api/health")
     def health(request: Request):
         try:
-            db.one("SELECT 1 AS ok")
+            db.one("SELECT COUNT(*) AS n FROM sqlite_master")  # reads the file itself (SELECT 1 never touches it)
             database = True
         except Exception:
             log.exception("health: database check failed")
             database = False
         # ok = the backend process answers; database is reported separately so the page does not call a database
         # problem "backend offline"
+        local = _loopback(request.client.host if request.client else None) and not _via_public_address(request)
+        analyzer, reason = vision()
         return {"ok": True, "version": API_VERSION, "time": clock(), "database": database,
-                "token_for_reading": not settings.loopback_trusted, "token_for_changes": not local_changes_ok(request)}
+                "token_for_reading": not settings.loopback_trusted, "token_for_changes": not local_changes_ok(request),
+                # can THIS client read? False = it needs (or sent a wrong) admin token: an authentication problem, not offline
+                "read_ok": local or _token_ok(request.headers.get("authorization")),
+                # dependent service, reported without making the backend "offline"; no paths or secrets
+                "recognition": {"ready": analyzer is not None, "reason": reason if analyzer is None else None}}
 
     @app.get("/api/system/status", dependencies=[Depends(require_reader)])
     def system_status():

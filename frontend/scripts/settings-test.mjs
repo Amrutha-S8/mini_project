@@ -93,7 +93,7 @@ if (mode === "offline") {
     && /Optional/.test(await text('[data-testid="st-admin-token"]')) && /No token needed/.test(await text('[data-testid="st-local"]')));
   const sws = await page.getByRole("switch").evaluateAll((xs) => xs.map((x) => x.disabled));
   check("Every switch is usable on this laptop", sws.length === 6 && sws.every((x) => !x), JSON.stringify(sws));
-  check("Saved values are still shown", await checked("Face Recognition access") === v.access.face_access_enabled && (await text('[data-testid="backend-status"]')) === "System Online");
+  check("Saved values are still shown", await checked("Face Recognition access") === v.access.face_access_enabled && (await text('[data-testid="backend-status"]')).replace(" · recognition off", "") === "System Online");
 } else if (mode === "twilio") {
   await snap("settings-twilio-configured");
   const v = await apiGet("/api/settings");
@@ -107,7 +107,7 @@ if (mode === "offline") {
 } else {
   // ---------------------------------------------------------------- shown values = saved values
   check("Settings is highlighted in the sidebar", (await text('nav a[aria-current="page"]')) === "Settings");
-  check("Header says System Online with the backend running", (await text('[data-testid="backend-status"]')) === "System Online");
+  check("Header says System Online with the backend running", (await text('[data-testid="backend-status"]')).replace(" · recognition off", "") === "System Online");
   await snap("01-settings");
   let v = await apiGet("/api/settings");
   const sel = async (id) => page.locator(`[data-testid="${id}"]`).inputValue();
@@ -259,7 +259,7 @@ if (mode === "offline") {
   for (const p of ["Dashboard", "Live Monitoring", "Access Management", "Security Events", "Analytics"]) {
     await page.locator("nav a", { hasText: p }).first().click();
     await settle(p === "Dashboard" ? 2500 : 1500);
-    if ((await text('[data-testid="backend-status"]')) === "System Online") online.push(p);
+    if ((await text('[data-testid="backend-status"]')).replace(" · recognition off", "") === "System Online") online.push(p);
   }
   check("Pages 1–5 show System Online while the backend runs", online.length === 5, online.join(","));
 }

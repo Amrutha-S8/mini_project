@@ -96,3 +96,60 @@ def test_editing_member_details_is_recorded_and_pushed_to_open_pages(settings, c
         assert msg["event"]["data"]["changed"] == ["name"]
         assert c.patch(f"/api/members/{mid}", json={}).status_code == 200  # nothing changed: no event
         assert sum("details updated" in e["message"] for e in c.get("/api/events?type=enrollment").json()["items"]) == 1
+
+
+# ------------------------------------------------------------------ Stage 1: central health states
+
+def test_health_tells_apart_database_token_and_recognition(settings, clock):
+    with TestClient(make(settings, clock)) as c:
+        h = c.get("/api/health").json()
+        assert h["ok"] is True and h["database"] is True and h["read_ok"] is True and h["recognition"] == {"ready": True, "reason": None}
+        other = TestClient(c.app, client=("192.168.1.50", 50000))
+        assert other.get("/api/health").json()["read_ok"] is False                                   # another device, no token
+        assert other.get("/api/health", headers={"Authorization": "Bearer wrong"}).json()["read_ok"] is False
+        assert other.get("/api/health", headers={"Authorization": "Bearer test-admin-token"}).json()["read_ok"] is True
+    app = create_app(replace(settings, db_path=settings.data_dir / "b.db"), analyzer_factory=lambda s: (None, "models missing (test)"), clock=clock, background=False)
+    with TestClient(app) as c:
+        h = c.get("/api/health").json()
+        assert h["ok"] is True and h["recognition"] == {"ready": False, "reason": "models missing (test)"}
+        assert "models_dir" not in str(h) and "test-admin-token" not in str(h)
+
+
+def test_a_damaged_database_file_is_503_database_unavailable_and_recovers(settings, clock):
+    """Found while reproducing a database failure: SELECT 1 never reads the file, and endpoints answered a bare 500."""
+    with TestClient(make(settings, clock)) as c:
+        db = settings.db_path
+        files = [p for p in (db, db.with_name(db.name + "-wal"), db.with_name(db.name + "-shm")) if p.exists()]
+        saved = {p: p.read_bytes() for p in files}
+        for p, b in saved.items():  # same files, garbage contents
+            with open(p, "r+b") as h:
+                h.write(b"\0" * len(b))
+        try:
+            assert c.get("/api/health").json()["database"] is False
+            for path in ("/api/members", "/api/dashboard/summary", "/api/security/events", "/api/analytics", "/api/settings"):
+                r = c.get(path)
+                assert r.status_code == 503 and r.json()["detail"] == "database unavailable", (path, r.status_code)
+        finally:
+            for p, b in saved.items():
+                with open(p, "r+b") as h:
+                    h.write(b)
+        assert c.get("/api/health").json()["database"] is True and c.get("/api/members").status_code == 200
+
+
+def test_serve_refuses_a_busy_port_with_a_clear_message():
+    import socket
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+    import serve
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    s.listen(1)
+    port = s.getsockname()[1]
+    try:
+        assert serve.port_in_use("127.0.0.1", port) is True
+    finally:
+        s.close()
+    assert serve.port_in_use("127.0.0.1", port) is False

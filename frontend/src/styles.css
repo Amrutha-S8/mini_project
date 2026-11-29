@@ -1695,3 +1695,10 @@ button.se-ai-alert:hover {
     max-width: none;
   }
 }
+/* header Retry now (shown on every page while the backend or its database is unavailable) */
+.hdr-retry {
+  font: revert-layer;
+  background: rgba(255, 61, 94, 0.18);
+  color: inherit;
+  border: 0.0625rem solid rgba(255, 61, 94, 0.6) !important;
+}

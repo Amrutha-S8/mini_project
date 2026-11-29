@@ -2,7 +2,7 @@ import { useCallback, useRef, useState } from "preact/hooks";
 import { Icon, type IconName } from "./Icon";
 import { formatClock, navigate, useClock, useDismiss, type Theme } from "../lib/hooks";
 import { useAlerts } from "../events/alerts";
-import { backendLabel, useBackendInfo, useLiveUpdates } from "../lib/backend";
+import { backendLabel, retryNow, useBackendInfo, useLiveUpdates } from "../lib/backend";
 import { BADGE_COLOR, eventRow, fmtEventTime, isUnread } from "../events/logic";
 
 interface HeaderProps {
@@ -16,7 +16,8 @@ interface HeaderProps {
 export function Header({ title, theme, onThemeChange, titleIcon }: HeaderProps) {
   const now = useClock();
   const bi = useBackendInfo();
-  const backend = backendLabel(bi.state, useLiveUpdates(), bi.database);
+  const backend = backendLabel(bi.state, useLiveUpdates(), bi.database, bi.readOk, bi.recognition);
+  const [checking, setChecking] = useState(false);
   const lastOk = bi.lastOkAt ? ` Last successful contact: ${formatClock(new Date(bi.lastOkAt))}.` : "";
   return (
     <header class="header-area relative col-span-3 flex items-start justify-between">
@@ -29,6 +30,14 @@ export function Header({ title, theme, onThemeChange, titleIcon }: HeaderProps) 
           {/* real backend reachability (GET /api/health), never a fixed "online" */}
           <span class={`status-dot inline-block h-9 w-9 rounded-full ${backend.tone === "ok" ? "blink bg-ok text-ok" : backend.tone === "warn" ? "bg-[#ffc53d] text-[#ffc53d]" : backend.tone === "bad" ? "bg-bad text-bad" : "bg-[#8ea4d2] text-[#8ea4d2]"}`} aria-hidden="true" />
           <span data-testid="backend-status" data-state={backend.tone} role="status" title={backend.help + lastOk}>{backend.text}</span>
+          {(bi.state === "offline" || bi.database === false) && (
+            // on every page: check now instead of waiting for the next automatic check
+            <button type="button" class="hdr-retry cursor-pointer rounded-6 border-0 px-6 py-1 text-10 font-semibold" disabled={checking} data-testid="header-retry"
+              onClick={async () => { setChecking(true); try { await retryNow(); } finally { setChecking(false); } }}
+              title={(bi.lastOkAt ? `Last successful contact ${formatClock(new Date(bi.lastOkAt))}. ` : "No successful contact since this page opened. ") + backend.help}>
+              {checking ? "Checking…" : "Retry now"}
+            </button>
+          )}
           <span class="text-(color:--text-muted)" aria-hidden="true">
             ·
           </span>

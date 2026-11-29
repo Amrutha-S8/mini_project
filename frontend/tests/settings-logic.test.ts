@@ -51,6 +51,17 @@ describe("header backend status", () => {
     expect(backendLabel("checking").text).not.toContain("Online");
   });
 
+  test("each dependent problem gets its own label; none of them is 'offline'", () => {
+    expect(backendLabel("online", true, false).text).toBe("System Online · database unavailable");
+    expect(backendLabel("online", true, true, false).text).toBe("System Online · admin token needed");
+    expect(backendLabel("online", true, true, true, { ready: false, reason: "cv2 missing" })).toMatchObject({ text: "System Online · recognition off", tone: "warn" });
+    expect(backendLabel("online", true, true, true, { ready: false, reason: "cv2 missing" }).help).toContain("cv2 missing");
+    expect(backendLabel("online", true, true, true, { ready: true, reason: null }).text).toBe("System Online");
+    // priority: database before token before live updates before recognition
+    expect(backendLabel("online", false, false, false, { ready: false, reason: "x" }).text).toBe("System Online · database unavailable");
+    expect(backendLabel("offline", true, true, true, { ready: true, reason: null }).text).toBe("Backend Offline");
+  });
+
   test("only this backend's health answer counts as online", () => {
     expect(isHealth({ ok: true, version: "1.0", time: 1 })).toBe(true);
     expect(isHealth(null)).toBe(false); // another web server answered with an HTML page

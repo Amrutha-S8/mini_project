@@ -313,6 +313,10 @@ export interface HealthDto {
   time: number;
   /** false when the backend runs but its database query failed */
   database?: boolean;
+  /** false: this client may not read without a (valid) admin token */
+  read_ok?: boolean;
+  /** face recognition service (a dependent service: never makes the backend "offline") */
+  recognition?: { ready: boolean; reason: string | null };
 }
 
 /** GET /api/health with a timeout: this backend's answer, or null (unreachable, timed out, or not this backend). */
@@ -320,7 +324,8 @@ export async function checkHealth(timeoutMs = 4000): Promise<HealthDto | null> {
   const ctl = new AbortController();
   const t = window.setTimeout(() => ctl.abort(), timeoutMs);
   try {
-    const res = await fetch(apiBase() + "/api/health", { cache: "no-store", signal: ctl.signal });
+    // the stored token goes along, so the answer says whether THIS tab can read (another device needs it)
+    const res = await fetch(apiBase() + "/api/health", { cache: "no-store", signal: ctl.signal, headers: readHeaders() });
     if (!res.ok) return null;
     // another web server (e.g. one serving the frontend files) may answer 200 with its own page: not the backend
     const body = await res.json().catch(() => null);
@@ -330,6 +335,27 @@ export async function checkHealth(timeoutMs = 4000): Promise<HealthDto | null> {
   } finally {
     window.clearTimeout(t);
   }
+}
+
+/* Several components subscribe to /ws/events; when the backend stops, all their sockets close and retry. One shared
+   health answer (reused for 15 s while it says "down") keeps them from each polling /api/health. */
+let pingMemo: { at: number; up: boolean; p: Promise<boolean> | null } = { at: 0, up: false, p: null };
+function sharedPing(): Promise<boolean> {
+  if (pingMemo.p) return pingMemo.p;
+  if (Date.now() - pingMemo.at < (pingMemo.up ? 2000 : 15000)) return Promise.resolve(pingMemo.up);
+  pingMemo.p = pingBackend(3000).then((up) => {
+    pingMemo = { at: Date.now(), up, p: null };
+    return up;
+  });
+  return pingMemo.p;
+}
+
+/* Every open /ws/events subscription, so a recovered backend can be reconnected at once instead of after the backoff. */
+const reconnectors = new Set<() => void>();
+/** Reconnect every live-update socket that is waiting to retry (called when the backend answers again). */
+export function reconnectLiveUpdates() {
+  pingMemo = { at: 0, up: true, p: null }; // the backend answered: do not reuse a stale "down"
+  reconnectors.forEach((r) => r());
 }
 
 /** Subscribes to /ws/events with automatic reconnect. Returns an unsubscribe function. */
@@ -363,16 +389,25 @@ export function subscribeEvents(onEvent: (e: EventDto) => void, onState: (connec
     ws.onclose = async () => {
       // Socket closed: is the backend down, or only live updates (e.g. the websockets package missing)?
       // Only a backend that does not answer counts as offline; otherwise the pages keep loading over HTTP.
-      const up = await pingBackend(3000);
+      const up = await sharedPing();
       if (closed) return;
       setLive(false);
       report(up);
       timer = window.setTimeout(connect, Math.min(10000, 1000 * 2 ** retry++));
     };
   };
+  const now = () => {
+    // waiting to retry (socket closed): connect immediately
+    if (closed || (ws && ws.readyState !== WebSocket.CLOSED)) return;
+    window.clearTimeout(timer);
+    retry = 0;
+    connect();
+  };
+  reconnectors.add(now);
   connect();
   return () => {
     closed = true;
+    reconnectors.delete(now);
     window.clearTimeout(timer);
     if (ws) ws.onclose = ws.onmessage = ws.onopen = null; // no state changes from a socket this subscriber has dropped
     ws?.close();

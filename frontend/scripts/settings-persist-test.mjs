@@ -56,7 +56,7 @@ page.on("pageerror", (e) => errors.push(String(e).slice(0, 200)));
 await page.goto(`${base}/#/settings`, { waitUntil: "load" });
 await page.waitForTimeout(3500);
 const header = () => page.locator('[data-testid="backend-status"]').innerText();
-check("Header says System Online", (await header()) === "System Online", await header());
+check("Header says System Online", (await header()).replace(" · recognition off", "") === "System Online", await header());
 check("Settings load from the backend", /Saved settings loaded from the backend/.test(await page.locator('[data-testid="st-basis"]').innerText()));
 check("No admin token prompt on this laptop", (await page.locator("#am-token").count()) === 0);
 
@@ -142,7 +142,7 @@ await page.screenshot({ path: `${out}/2-backend-stopped.png` });
 be = startBackend();
 check("Backend restarts", await waitUp());
 await page.waitForTimeout(14000);
-check("Page reconnects by itself: System Online", (await header()) === "System Online", await header());
+check("Page reconnects by itself: System Online", (await header()).replace(" · recognition off", "") === "System Online", await header());
 check("After the backend restart every setting is unchanged", snapshot(await api("/api/settings")) === want);
 check("After the backend restart the page shows the saved values", (await uiState()) === uiBefore, `${uiBefore} vs ${await uiState()}`);
 const after = { members: (await api("/api/members")).items.length, events: (await api("/api/events?limit=500")).items.length };
