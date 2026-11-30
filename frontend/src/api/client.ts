@@ -1,5 +1,8 @@
 import type {
   AccessDecisionRow,
+  AnalyticsFilters,
+  LlmConfigDto,
+  ProfileDto,
   SystemSettingKey,
   MemberSchedule,
   DashboardRange,
@@ -276,10 +279,16 @@ export const api = {
 
   // Page 5: Analytics (read-only)
   dashboardSummary: (range: DashboardRange, signal?: AbortSignal) => get<DashboardSummaryDto>(`/api/dashboard/summary?range=${range}`, signal),
-  analytics: (range: SecurityRange, signal?: AbortSignal, win?: TimeWindow | null) => get<AnalyticsDto>(`/api/analytics?${windowParams(range, win)}`, signal),
-  analyticsPdf: (range: SecurityRange, win?: TimeWindow | null) => download(`/api/analytics/report.pdf?${windowParams(range, win)}`, "analytics.pdf"),
+  analytics: (range: SecurityRange, signal?: AbortSignal, win?: TimeWindow | null, f?: AnalyticsFilters) =>
+    get<AnalyticsDto>(`/api/analytics?${windowParams(range, win)}${filterParams(f)}`, signal),
+  analyticsPdf: (range: SecurityRange, win?: TimeWindow | null, f?: AnalyticsFilters) => download(`/api/analytics/report.pdf?${windowParams(range, win)}${filterParams(f)}`, "analytics.pdf"),
+  profile: (signal?: AbortSignal) => get<ProfileDto>("/api/profile", signal),
+  updateProfile: (p: Partial<ProfileDto>) => admin<ProfileDto>("PATCH", "/api/profile", p),
+  llmConfig: () => admin<LlmConfigDto>("GET", "/api/intel/config"),
+  /** api_key: undefined = keep the saved key, "" = remove it */
+  setLlmConfig: (c: { base_url?: string; model?: string; embed_model?: string; api_key?: string }) => admin<LlmConfigDto>("PUT", "/api/intel/config", c),
   incidentPdf: (eventId: number) => download(`/api/security/events/${eventId}/report.pdf`, `incident-${eventId}.pdf`),
-  analyticsExport: (range: SecurityRange, win?: TimeWindow | null) => download(`/api/analytics/export.csv?${windowParams(range, win)}`, "analytics.csv"),
+  analyticsExport: (range: SecurityRange, win?: TimeWindow | null, f?: AnalyticsFilters) => download(`/api/analytics/export.csv?${windowParams(range, win)}${filterParams(f)}`, "analytics.csv"),
 
   // Page 6: Settings. Every change goes through admin() (admin token) and returns the saved values.
   settings: (signal?: AbortSignal) => get<SettingsDto>("/api/settings", signal),
@@ -449,6 +458,16 @@ export interface SecurityQuery {
 export interface TimeWindow {
   from: number;
   to?: number | null;
+}
+
+function filterParams(f?: AnalyticsFilters): string {
+  if (!f) return "";
+  const p = new URLSearchParams();
+  if (f.member) p.set("member", f.member);
+  if (f.outcome) p.set("outcome", f.outcome);
+  if (f.q?.trim()) p.set("q", f.q.trim());
+  const s = p.toString();
+  return s ? `&${s}` : "";
 }
 
 function windowParams(range: SecurityRange, w?: TimeWindow | null): string {

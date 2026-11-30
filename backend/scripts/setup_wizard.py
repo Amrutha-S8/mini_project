@@ -16,6 +16,9 @@ import sys
 from pathlib import Path
 
 BACKEND = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(BACKEND))
+from app.envfile import update_env_file  # noqa: E402
+
 ENV = BACKEND / ".env"
 EXAMPLE = BACKEND / ".env.example"
 DONE = "SHS_SETUP_DONE"
@@ -34,17 +37,7 @@ def read_env(path: Path) -> dict[str, str]:
 
 def update_env(path: Path, values: dict[str, str]) -> None:
     """Set KEY=value lines in place (keeping comments and other lines); append keys that are not there yet."""
-    lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else (EXAMPLE.read_text(encoding="utf-8").splitlines() if EXAMPLE.is_file() else [])
-    left = dict(values)
-    for i, line in enumerate(lines):
-        stripped = line.lstrip("# ").strip()
-        key = stripped.split("=", 1)[0].strip() if "=" in stripped else None
-        if key in left and (not line.lstrip().startswith("#") or "=" in line and line.lstrip("# ").startswith(f"{key}=")):
-            lines[i] = f"{key}={left.pop(key)}"
-    lines += [f"{k}={v}" for k, v in left.items()]
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    update_env_file(path, values)
 
 
 def ask(prompt: str, current: str = "", secret: bool = False, check=None) -> str:

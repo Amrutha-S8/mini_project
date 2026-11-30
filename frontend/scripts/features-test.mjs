@@ -96,6 +96,31 @@ try {
   await pdf.saveAs(pdfPath);
   const head = (await import("node:fs")).readFileSync(pdfPath).subarray(0, 8).toString();
   check("PDF button downloads a real PDF report", head.startsWith("%PDF-1.4") && /analytics-7d-.*\.pdf/.test(pdf.suggestedFilename()), pdf.suggestedFilename());
+  // unknown visitors and filters: every figure is compared with the API called with the same parameters
+  check("Unknown visitors figure matches the backend", (await page.locator('[data-testid="an-unknown-visits"]').innerText()) === String(a7.unknown_visitors.visits)
+    && a7.unknown_visitors.visits <= a7.unknown_visitors.attempts, JSON.stringify(a7.unknown_visitors));
+  const kpiTotal = async () => (await page.locator('[data-testid="an-basis"]').innerText()).match(/^(\d+) recorded/)?.[1] ?? "0";
+  await page.locator('[data-testid="an-f-outcome"]').selectOption("suspicious");
+  await sleep(2000);
+  const aS = await api("/api/analytics?range=7d&outcome=suspicious");
+  check("Outcome filter: the page shows the backend's filtered count", (await kpiTotal()) === String(aS.totals.total) && aS.totals.total === aS.totals.suspicious && aS.totals.total < a7.totals.total,
+    `${await kpiTotal()} vs ${aS.totals.total}/${a7.totals.total}`);
+  await page.locator('[data-testid="an-f-outcome"]').selectOption("");
+  const fm = a7.members.find((x) => x.member_id);
+  await page.locator('[data-testid="an-f-member"]').selectOption(String(fm.member_id));
+  await sleep(2000);
+  const aM = await api(`/api/analytics?range=7d&member=${fm.member_id}`);
+  check("Member filter: only that member's attempts", (await kpiTotal()) === String(aM.totals.total) && aM.members.length === 1 && aM.members[0].member_id === fm.member_id,
+    `${await kpiTotal()} vs ${aM.totals.total} · ${aM.members.length} rows`);
+  await page.locator('[data-testid="an-f-member"]').selectOption("");
+  await page.locator('[data-testid="an-f-q"]').fill("zz-no-such-text");
+  await sleep(2500);
+  check("Search filter: no match shows the empty state, not stale data", (await kpiTotal()) === "0" && (await api("/api/analytics?range=7d&q=zz-no-such-text")).totals.total === 0,
+    await page.locator('[data-testid="an-basis"]').innerText());
+  await page.screenshot({ path: `${out}/p5-filters.png` });
+  await page.getByRole("button", { name: "Clear", exact: true }).click();
+  await sleep(2000);
+  check("Clear restores the full report", (await kpiTotal()) === String((await api("/api/analytics?range=7d")).totals.total));
   await page.locator('[data-testid="an-custom"]').click();
   await sleep(600);
   await page.screenshot({ path: `${out}/p5-custom-dialog.png` });
@@ -138,6 +163,38 @@ try {
   await sleep(1500);
   check("A non-database file is refused with a message", /Restore refused: not a SQLite database/.test((await page.locator(".am-toast").allInnerTexts()).join(" | ")));
   await page.screenshot({ path: `${out}/p6-settings.png` });
+  // homeowner profile: saved in the database and shown in the sidebar at once
+  await page.locator('[data-testid="st-profile-edit"]').scrollIntoViewIfNeeded();
+  await page.locator('[data-testid="st-profile-edit"]').click();
+  await sleep(800);
+  await page.getByLabel("Your name (shown in the sidebar)").fill("Test Homeowner");
+  await page.getByLabel("Home name or address").fill("12 Lake Road");
+  await page.getByRole("button", { name: "Save profile" }).click();
+  await sleep(1500);
+  const prof = await api("/api/profile");
+  check("Profile saved in the database", prof.name === "Test Homeowner" && prof.home === "12 Lake Road", JSON.stringify(prof));
+  check("Sidebar and Settings show the new name", /Test Homeowner/.test(await page.locator('[data-testid="sidebar-profile"]').innerText())
+    && /Test Homeowner · 12 Lake Road/.test(await page.locator('[data-testid="st-profile"]').innerText()), await page.locator('[data-testid="sidebar-profile"]').innerText());
+  await page.reload({ waitUntil: "load" });
+  await sleep(3000);
+  check("Profile name still shown after a reload", /Test Homeowner/.test(await page.locator('[data-testid="sidebar-profile"]').innerText()));
+  // AI settings: status from the backend; a bad address is refused with a message and nothing changes
+  await page.locator('[data-testid="st-ai-configure"]').scrollIntoViewIfNeeded();
+  await page.locator('[data-testid="st-ai-configure"]').click();
+  await sleep(1200);
+  const llm = await api("/api/intel/config");
+  check("AI dialog shows the backend's state (off, no key)", llm.status.configured === false && llm.api_key_set === false
+    && /off \(rule-based summaries\)/.test(await page.locator('[data-testid="ai-status"]').innerText()), await page.locator('[data-testid="ai-status"]').innerText());
+  await page.getByLabel("Address (base URL)").fill("ftp://example.invalid");
+  await page.getByLabel("Model", { exact: true }).fill("llama3.1");
+  await page.getByRole("button", { name: "Save and test" }).click();
+  await sleep(1200);
+  check("An invalid AI address is refused with a message and nothing is saved", /must start with http/.test(await dlg().locator('[role="alert"]').innerText())
+    && (await api("/api/intel/config")).status.configured === false);
+  await page.screenshot({ path: `${out}/p6-ai-dialog.png` });
+  await dlg().locator("button.am-btn", { hasText: "Close" }).click();
+  await sleep(500);
+  check("AI dialog closes", (await page.locator('[data-testid="ai-dialog"]').count()) === 0);
   check("No 5xx and no page errors", bad.length === 0 && errors.length === 0, [...bad, ...errors].join(" | "));
 } catch (e) {
   check("test run completed", false, String(e).slice(0, 300));

@@ -1,6 +1,6 @@
 /** Small UI building blocks for Access Management (modal, toggle switch, toasts, admin token prompt). */
-import type { ComponentChildren } from "preact";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { render, type ComponentChildren } from "preact";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { Icon, type IconName } from "../components/Icon";
 import { onTokenRequest, type TokenRequest } from "../api/admin";
 
@@ -43,6 +43,7 @@ export function Modal({ title, icon, onClose, children, wide = false, busy = fal
     };
   }, []);
   return (
+    <BodyPortal>
     <div class="am-overlay fixed inset-0 z-50 grid place-items-center p-16" onMouseDown={(e) => e.target === e.currentTarget && !busy && onClose()}>
       <div ref={ref} role="dialog" aria-modal="true" aria-label={title} class={`am-dialog pop glass-card w-full rounded-14 p-18 ${wide ? "max-w-640" : "max-w-460"}`}>
         <div class="mb-14 flex items-center justify-between">
@@ -57,7 +58,22 @@ export function Modal({ title, icon, onClose, children, wide = false, busy = fal
         {children}
       </div>
     </div>
+    </BodyPortal>
   );
+}
+
+/** Renders its children in a <div> on <body>. Cards use the `rise-in` animation, whose kept transform makes
+ * `position: fixed` relative to the card; a dialog opened inside a card was squeezed into it (Settings). */
+function BodyPortal({ children }: { children: ComponentChildren }) {
+  const host = useRef<HTMLDivElement | null>(null);
+  if (!host.current && typeof document !== "undefined") host.current = document.createElement("div");
+  useLayoutEffect(() => {
+    const h = host.current!;
+    document.body.appendChild(h);
+    return () => { render(null, h); h.remove(); };
+  }, []);
+  useLayoutEffect(() => { render(<>{children}</>, host.current!); });
+  return null;
 }
 
 export function Toggle({ checked, onChange, label, disabled, busy }: { checked: boolean; onChange: (v: boolean) => void; label: string; disabled?: boolean; busy?: boolean }) {

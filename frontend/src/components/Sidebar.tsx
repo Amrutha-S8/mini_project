@@ -5,6 +5,7 @@ import { useEffect, useState } from "preact/hooks";
 import { api, subscribeEvents } from "../api/client";
 import type { MemberDto } from "../api/types";
 import { AuthedImg } from "./AuthedImg";
+import { useProfile } from "../settings/ProfileAndAi";
 
 /** The member registered as "Self (Homeowner)" in Access Management, from the backend. */
 function useHomeowner(): { member: MemberDto | null; state: "loading" | "ok" | "none" | "offline" } {
@@ -38,6 +39,8 @@ const navIcons: Record<RouteId, IconName> = {
 export function Sidebar({ active }: { active: RouteId }) {
   const owner = useHomeowner();
   const m = owner.member;
+  const profile = useProfile(); // Settings > Homeowner profile; falls back to the member registered as yourself
+  const shownName = profile?.name || m?.name;
   return (
     <aside class="sidebar panel flex flex-col px-9 pt-18 pb-20" aria-label="Main navigation">
       <div class="brand flex flex-col items-center">
@@ -76,9 +79,9 @@ export function Sidebar({ active }: { active: RouteId }) {
             : <Portrait class="h-full w-full" />}
         </div>
         <div class="min-w-0 leading-tight" data-testid="sidebar-profile" data-state={owner.state}>
-          <div class="truncate text-12 font-semibold">{m ? m.name : "Homeowner"}</div>
+          <div class="truncate text-12 font-semibold" title={profile?.home || undefined}>{shownName || "Homeowner"}</div>
           <div class="mt-2 text-10 text-(color:--text-muted)">
-            {m ? "Admin" : owner.state === "none" ? <a class="am-link" href="#/access-management">Register yourself</a> : owner.state === "offline" ? "Backend offline" : "Admin"}
+            {shownName ? "Admin" : owner.state === "none" ? <a class="am-link" href="#/access-management">Register yourself</a> : owner.state === "offline" ? "Backend offline" : "Admin"}
           </div>
         </div>
       </div>

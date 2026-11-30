@@ -307,7 +307,23 @@ export interface MonitoringStats {
     avg_match_similarity: number | null; min_match_similarity: number | null };
 }
 
+export interface ProfileDto { name: string; home: string; email: string; note: string }
+
+export interface LlmConfigDto {
+  base_url: string | null;
+  model: string | null;
+  embed_model: string | null;
+  api_key_set: boolean;
+  /** ".env" when changes are saved there; null = only until the backend restarts */
+  persisted_to: string | null;
+  status: IntelStatusDto["llm"];
+}
+
+export interface AnalyticsFilters { member?: string; outcome?: "allowed" | "denied" | "suspicious" | "hold"; q?: string }
+
 export interface AnalyticsDto extends MonitoringStats {
+  filters: { member: string | null; outcome: string | null; q: string | null };
+  unknown_visitors: { attempts: number; visits: number; visit_gap_s: number; largest_visit_attempts: number; by_bucket: { start: number; visits: number }[] };
   range: SecurityRange | "custom";
   since: number;
   until: number;

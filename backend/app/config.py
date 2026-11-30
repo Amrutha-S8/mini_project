@@ -98,6 +98,8 @@ class Settings:
     llm_api_key: str | None = None
     llm_timeout_s: float = 25.0
     llm_share_names: str = "auto"  # auto: real names only to a provider on this computer; yes / no
+    # where in-app changes to secrets (AI key) are saved: backend/.env (git-ignored). None = do not persist (tests)
+    env_file: Path | None = None
     embed_model: str | None = None  # optional provider embedding model for the knowledge base (same base URL)
     ai_auto_investigate: bool = True
     ai_daily_report_hour: int = 21  # local hour after which the day's report is generated (-1 = off)
@@ -164,6 +166,7 @@ def load_settings() -> Settings:
         twilio_sms_from=os.environ.get("TWILIO_SMS_FROM") or None,
         homeowner_phone=os.environ.get("HOMEOWNER_PHONE") or None,
         twilio_whatsapp_content_sid=(os.environ.get("TWILIO_WHATSAPP_CONTENT_SID") or "").strip() or None,
+        env_file=BACKEND_ROOT / ".env",
         llm_base_url=(os.environ.get("SHS_LLM_BASE_URL") or "").strip().rstrip("/") or None,
         llm_model=(os.environ.get("SHS_LLM_MODEL") or "").strip() or None,
         llm_api_key=os.environ.get("SHS_LLM_API_KEY") or None,

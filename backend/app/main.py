@@ -17,6 +17,7 @@ import threading
 import time
 from urllib.parse import urlparse
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from typing import Callable, List, Optional
 
 from datetime import datetime, timedelta
@@ -41,6 +42,7 @@ from .security.analysis import SecurityAnalyzer, attempt_counts
 from .security.monitor import SecurityMonitor
 from .config import Settings, load_settings
 from .db import SCHEMA_VERSION, Database, audit, member_photo_file
+from .envfile import update_env_file
 from .intel import llm as intel_llm
 from .intel.routes import register as register_intel
 from .intel.service import IntelService
@@ -218,7 +220,8 @@ def create_app(
     events.add_listener(analyzer.on_event)
     # AI Security Intelligence: explains findings with retrieved knowledge and an optional language model. Advisory only:
     # its tools read through a read-only SQLite connection and it has no reference to AccessEngine or the door.
-    llm, llm_reason = (llm_factory or intel_llm.from_settings)(settings)
+    make_llm = llm_factory or intel_llm.from_settings
+    llm, llm_reason = make_llm(settings)
     intel = IntelService(settings, db, events, notifier, llm=llm, llm_reason=llm_reason, clock=clock)
     events.add_listener(intel.on_event)
     camera = CameraService(vision, gallery, engine, events, db, settings.snapshots_dir, clock=clock)
@@ -971,6 +974,84 @@ def create_app(
         _setting_events("System", diff)
         return _settings_view()["system"]
 
+    # ------------------------------------------------------------ homeowner profile (Page 6, shown in the sidebar)
+    PROFILE_FIELDS = {"name": 80, "home": 80, "email": 120, "note": 200}
+
+    def _profile() -> dict:
+        saved = db.get_settings()
+        return {k: saved.get(f"profile.{k}") or "" for k in PROFILE_FIELDS}
+
+    @app.get("/api/profile", dependencies=[Depends(require_reader)])
+    def get_profile():
+        return _profile()
+
+    @app.patch("/api/profile", dependencies=[Depends(require_admin)])
+    def update_profile(body: dict):
+        unknown = set(body) - set(PROFILE_FIELDS)
+        if unknown:
+            raise HTTPException(422, f"unknown profile field(s): {', '.join(sorted(unknown))}")
+        clean = {}
+        for k, v in body.items():
+            if not isinstance(v, str):
+                raise HTTPException(422, f"{k} must be text")
+            clean[k] = _clean_text(v, k, PROFILE_FIELDS[k], False)
+        if clean.get("email") and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", clean["email"]):
+            raise HTTPException(422, "email is not a valid address")
+        old = _profile()
+        db.put_settings({f"profile.{k}": v for k, v in clean.items()})
+        changed = sorted(k for k in clean if clean[k] != old[k])
+        if changed:  # values are personal: the event names the fields only
+            events.emit("settings", "info", f"Homeowner profile updated: {', '.join(changed)}", data={"key": "profile", "fields": changed})
+        return _profile()
+
+    # ------------------------------------------------------------ AI model (optional; access control never needs it)
+    def _llm_view() -> dict:
+        return {"base_url": settings.llm_base_url, "model": settings.llm_model, "embed_model": settings.embed_model,
+                "api_key_set": bool(settings.llm_api_key), "persisted_to": ".env" if settings.env_file else None,
+                "status": intel.status()["llm"]}
+
+    @app.get("/api/intel/config", dependencies=[Depends(require_admin)])
+    def get_llm_config():
+        return _llm_view()
+
+    @app.put("/api/intel/config", dependencies=[Depends(require_admin)])
+    def set_llm_config(body: dict):
+        """Endpoint, model and key for AI reports. The key is written only to backend/.env and never returned.
+        An empty base_url turns AI off (rule-based summaries). Applied at once; AccessEngine is not affected."""
+        nonlocal settings
+        unknown = set(body) - {"base_url", "model", "api_key", "embed_model"}
+        if unknown:
+            raise HTTPException(422, f"unknown field(s): {', '.join(sorted(unknown))}")
+        for k, v in body.items():
+            if v is not None and not isinstance(v, str):
+                raise HTTPException(422, f"{k} must be text")
+        url = (body.get("base_url", settings.llm_base_url) or "").strip().rstrip("/") or None
+        model = (body.get("model", settings.llm_model) or "").strip() or None
+        embed = (body.get("embed_model", settings.embed_model) or "").strip() or None
+        key = settings.llm_api_key if body.get("api_key") is None else (body["api_key"].strip() or None)  # None = keep, "" = remove
+        if url and not re.match(r"^https?://[^\s/]+", url):
+            raise HTTPException(422, "base_url must start with http:// or https://")
+        if url and not model:
+            raise HTTPException(422, "a model name is needed when an address is set")
+        if (model and len(model) > 120) or (embed and len(embed) > 120) or (key and len(key) > 400) or (url and len(url) > 300):
+            raise HTTPException(422, "value too long")
+        if any(c in (x or "") for x in (url, model, embed, key) for c in "\r\n"):
+            raise HTTPException(422, "values must be on one line")
+        new = replace(settings, llm_base_url=url, llm_model=model if url else None, embed_model=embed if url else None, llm_api_key=key if url else None)
+        client, reason = make_llm(new)
+        if url and client is None:
+            raise HTTPException(422, f"AI settings not usable: {reason}")
+        if settings.env_file:
+            update_env_file(settings.env_file, {"SHS_LLM_BASE_URL": url or "", "SHS_LLM_MODEL": new.llm_model or "",
+                                                "SHS_EMBED_MODEL": new.embed_model or "", "SHS_LLM_API_KEY": new.llm_api_key or ""})
+        settings = new
+        app.state.settings = new
+        intel.s = new
+        intel.llm, intel.llm_reason = client, reason
+        events.emit("settings", "info", "AI model settings changed: " + (f"{new.llm_model} at {urlparse(url).hostname}" if url else "off (rule-based summaries)"),
+                    data={"key": "ai.model", "configured": bool(url), "key_set": bool(new.llm_api_key)})  # no key or full URL in the log
+        return _llm_view()
+
     @app.get("/api/system/backup", dependencies=[Depends(require_admin)])
     def system_backup():
         """A consistent copy of the whole database (members, face data, decisions, events, settings). Admin only."""
@@ -1171,36 +1252,49 @@ def create_app(
 
     # ------------------------------------------------------------ analytics (read-only)
     @app.get("/api/analytics", dependencies=[Depends(require_reader)])
-    def analytics_report(range: str = Query("7d", pattern=ANALYTICS_RANGE), from_ts: Optional[float] = None, to_ts: Optional[float] = None):  # noqa: A002
-        return _analytics(range, from_ts, to_ts)
+    def analytics_report(range: str = Query("7d", pattern=ANALYTICS_RANGE), from_ts: Optional[float] = None, to_ts: Optional[float] = None,  # noqa: A002
+                         member: Optional[str] = Query(None, pattern=r"^(unknown|manual|\d{1,12})$"),
+                         outcome: Optional[str] = Query(None, pattern="^(allowed|denied|suspicious|hold)$"),
+                         q: Optional[str] = Query(None, max_length=100)):
+        return _analytics(range, from_ts, to_ts, member, outcome, q)
 
-    def _analytics(rng: str, from_ts: Optional[float], to_ts: Optional[float]) -> dict:
+    def _analytics(rng: str, from_ts: Optional[float], to_ts: Optional[float], member: Optional[str] = None,
+                   outcome: Optional[str] = None, q: Optional[str] = None) -> dict:
+        f = {"member": member, "outcome": outcome, "q": q}
         if rng != "custom":
             if from_ts is not None or to_ts is not None:
                 raise HTTPException(422, "from_ts/to_ts need range=custom")
-            return analytics.report(db, rng, clock())
+            return analytics.report(db, rng, clock(), **f)
         since, until = _window("custom", from_ts, to_ts)  # same checks as Security Events (order, at most 400 days)
-        return analytics.report(db, "custom", clock(), window=(since, min(until, clock())))
+        return analytics.report(db, "custom", clock(), window=(since, min(until, clock())), **f)
 
     @app.get("/api/analytics/export.csv", dependencies=[Depends(require_reader)])
-    def analytics_export(range: str = Query("7d", pattern=ANALYTICS_RANGE), from_ts: Optional[float] = None, to_ts: Optional[float] = None):  # noqa: A002
-        body = analytics.report_csv(_analytics(range, from_ts, to_ts))
+    def analytics_export(range: str = Query("7d", pattern=ANALYTICS_RANGE), from_ts: Optional[float] = None, to_ts: Optional[float] = None,  # noqa: A002
+                         member: Optional[str] = Query(None, pattern=r"^(unknown|manual|\d{1,12})$"),
+                     outcome: Optional[str] = Query(None, pattern="^(allowed|denied|suspicious|hold)$"), q: Optional[str] = Query(None, max_length=100)):
+        body = analytics.report_csv(_analytics(range, from_ts, to_ts, member, outcome, q))
         name = f"analytics-{range}-{datetime.fromtimestamp(clock()).strftime('%Y%m%d-%H%M')}.csv"
         return Response(body, media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
     @app.get("/api/analytics/report.pdf", dependencies=[Depends(require_reader)])
-    def analytics_pdf(range: str = Query("7d", pattern=ANALYTICS_RANGE), from_ts: Optional[float] = None, to_ts: Optional[float] = None):  # noqa: A002
-        r = _analytics(range, from_ts, to_ts)
+    def analytics_pdf(range: str = Query("7d", pattern=ANALYTICS_RANGE), from_ts: Optional[float] = None, to_ts: Optional[float] = None,  # noqa: A002
+                      member: Optional[str] = Query(None, pattern=r"^(unknown|manual|\d{1,12})$"),
+                     outcome: Optional[str] = Query(None, pattern="^(allowed|denied|suspicious|hold)$"), q: Optional[str] = Query(None, max_length=100)):
+        r = _analytics(range, from_ts, to_ts, member, outcome, q)
         fmt = lambda t: datetime.fromtimestamp(t).strftime("%d %b %Y %H:%M") if t else "-"  # noqa: E731
         t, ho, tm, cam, rec = r["totals"], r["hold_outcomes"], r["tamper"], r["camera"], r["recognition"]
         lines: list = [f"Period: {fmt(r['since'])} to {fmt(r['until'])}   Generated: {fmt(clock())}",
                        "Counts come from AccessEngine's recorded decisions (one attempt = one decision that does not resolve an earlier HOLD).",
+                       *([f"Filters: " + ", ".join(f"{k} = {v}" for k, v in r["filters"].items() if v)] if any(r["filters"].values()) else []),
                        ("h", "Access attempts"),
                        f"Total {t['total']}   Allowed {t['authorized']}   Denied (registered member) {t['denied']}   Unknown face denied {t['suspicious']}   On hold {t['hold']}"]
         if r["previous"]:
             p = r["previous"]
             lines.append(f"Previous period of the same length: total {p['total']}, allowed {p['authorized']}, denied {p['denied']}, unknown {p['suspicious']}, hold {p['hold']}")
-        lines += [("h", "HOLD outcomes"), ", ".join(f"{k} {v}" for k, v in ho.items()),
+        u = r["unknown_visitors"]
+        lines += [("h", "Unknown visitors"),
+                  f"{u['visits']} visits ({u['attempts']} denied attempts; attempts less than {u['visit_gap_s'] // 60} minutes apart count as one visit)",
+                  ("h", "HOLD outcomes"), ", ".join(f"{k} {v}" for k, v in ho.items()),
                   ("h", "Security alerts and tampering"),
                   f"Alerts {r['alerts']['total']} (high {r['alerts']['high']}, medium {r['alerts']['medium']})   Tampering {tm['total']} "
                   f"(camera {tm['camera']}, liveness failed {tm['liveness_failed']}, wrong admin tokens {tm['wrong_admin_tokens']})",

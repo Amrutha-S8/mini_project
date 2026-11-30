@@ -18,6 +18,7 @@ import type { AlertLevel, AlertPrefsDto, IntelStatusDto, SettingsDto, SystemHeal
 import { Card, CardTitle, errText } from "../access/shared";
 import { Modal, Toasts, Toggle, useToasts } from "../access/ui";
 import { OverrideDialog } from "../access/sections";
+import { AiSettingsDialog, ProfileDialog, useProfile } from "../settings/ProfileAndAi";
 import { fmtEventTime, fmtFull } from "../events/logic";
 import { formatClock, useClock, type Theme } from "../lib/hooks";
 import { getCameraDevice, setCameraDevice } from "../live/cameraDevice";
@@ -95,7 +96,7 @@ export function Settings({ theme, onThemeChange }: { theme: Theme; onThemeChange
   const saveAlerts = (key: string, label: string, changes: Partial<AlertPrefsDto>) =>
     save(key, label, () => api.updateAlertPrefs(changes), (r) => d.setData((x) => (x ? { ...x, alerts: r } : x)));
 
-  const ctx: Ctx = { s, error: d.error, busy, locked, local };
+  const ctx: Ctx = { s, error: d.error, busy, locked, local, toast: (t) => toasts.push("ok", t, 8000) };
   return (
     <>
       <div class="st-toolbar rise-in flex items-center justify-between gap-10" style={{ "--d": "40ms" }}>
@@ -181,6 +182,7 @@ interface Ctx {
   locked: boolean;
   /** this laptop's browser: changes need no token */
   local: boolean;
+  toast?: (text: string) => void;
 }
 
 /* ------------------------------------------------------------------ building blocks */
@@ -451,6 +453,7 @@ function AdminCard({ ctx, onVerify, onForget }: { ctx: Ctx; onVerify: () => void
       </Row>}
       <Row title="Other devices" testid="st-remote"
         sub={!a ? <Unknown ctx={ctx} /> : <span title={a.allowed_origins.join("\n")}>Need the token · {a.allowed_origins.length} web origin{a.allowed_origins.length === 1 ? "" : "s"} allowed</span>} />
+      <ProfileRow ctx={ctx} />
       <Row title="Access decisions" testid="st-authority"
         sub={ctx.s ? `${ctx.s.system.decision_authority} only. AI and the ${ctx.s.system.security_analysis.split(",")[0]} analysis can't change them` : <Unknown ctx={ctx} />} />
     </SCard>
@@ -529,7 +532,21 @@ function SystemCard({ ctx, theme, onThemeChange, onSystem, onBackup, onRestore }
 
 /* ------------------------------------------------------------------ AI, knowledge base, network, health, logs (read-only) */
 
+function ProfileRow({ ctx }: { ctx: Ctx }) {
+  const p = useProfile();
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <Row title="Homeowner profile" testid="st-profile" sub={p ? (p.name ? `${p.name}${p.home ? ` · ${p.home}` : ""}` : "Not set: the sidebar shows the member registered as yourself") : <Unknown ctx={ctx} />}>
+        <button type="button" class="am-btn am-btn-sm shrink-0" disabled={!p || ctx.locked} onClick={() => setOpen(true)} data-testid="st-profile-edit">Edit…</button>
+      </Row>
+      {open && <ProfileDialog onClose={() => setOpen(false)} onSaved={(t) => ctx.toast?.(t)} />}
+    </>
+  );
+}
+
 function StatusRows({ ctx }: { ctx: Ctx }) {
+  const [aiOpen, setAiOpen] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testMsg, setTestMsg] = useState<string | null>(null);
   const runTest = async () => {
@@ -546,6 +563,7 @@ function StatusRows({ ctx }: { ctx: Ctx }) {
     setTesting(false);
   };
   const [ai, setAi] = useState<IntelStatusDto | null>(null);
+  const reloadAi = () => api.intelStatus().then(setAi, () => setAi(null));
   const [health, setHealth] = useState<SystemHealthDto | null>(null);
   const [logs, setLogs] = useState<SystemLogsDto | null | "open">(null);
   const [logErr, setLogErr] = useState<string | null>(null);
@@ -574,6 +592,7 @@ function StatusRows({ ctx }: { ctx: Ctx }) {
   const net = health?.network;
   return (
     <>
+      {aiOpen && <AiSettingsDialog onClose={() => { setAiOpen(false); reloadAi(); }} onSaved={(t) => ctx.toast?.(t)} />}
       <Row title="AI model" testid="st-ai-model"
         sub={!ai ? "Loading…" : llm?.configured
           ? <>{llm.model} · {llm.kind}{llm.sends_names ? "" : " · names replaced by labels"}
@@ -584,6 +603,7 @@ function StatusRows({ ctx }: { ctx: Ctx }) {
         {ai && llm?.configured && <button type="button" class="am-btn am-btn-sm shrink-0" disabled={testing || ctx.locked} onClick={runTest}
           title="Sends one fixed test sentence (no recorded data) to the provider">{testing ? "Testing…" : "Test"}</button>}
         {ai && !llm?.configured && <State ok={null}>Off</State>}
+        <button type="button" class="am-btn am-btn-sm shrink-0" disabled={ctx.locked} onClick={() => setAiOpen(true)} data-testid="st-ai-configure">Configure…</button>
       </Row>
       <Row title="Knowledge base (RAG)" testid="st-kb"
         sub={!kb ? "Loading…" : <>{`${kb.documents} documents · ${kb.chunks} chunks · ${kb.embedder ?? "not indexed"}${ai?.retrieval_eval ? ` · retrieval hit@3 ${Math.round(ai.retrieval_eval.hit_at_3 * 100)}%` : ""}`}

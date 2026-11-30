@@ -12,7 +12,7 @@ import { DonutChart, type AccessBreakdown } from "../components/DonutChart";
 import { MemberAvatar } from "../components/Avatar";
 import { api, saveFile, subscribeEvents, type TimeWindow } from "../api/client";
 import { WindowDialog } from "./SecurityEvents";
-import type { AnalyticsDto, SecurityRange } from "../api/types";
+import type { AnalyticsDto, AnalyticsFilters, MemberDto, SecurityRange } from "../api/types";
 import { Card, CardTitle, errText } from "../access/shared";
 import { Toasts, useToasts } from "../access/ui";
 import { fmtEventTime, fmtFull } from "../events/logic";
@@ -28,32 +28,38 @@ const RANGES: { id: SecurityRange; label: string; long: string }[] = [
 ];
 const LIVE = new Set(["access_decision", "security_alert"]);
 
-function useAnalytics(range: SecurityRange, win: TimeWindow | null) {
+function useAnalytics(range: SecurityRange, win: TimeWindow | null, f: AnalyticsFilters) {
   const [data, setData] = useState<AnalyticsDto | null>(null);
   const [error, setError] = useState<string | null>(null);
   const r = useRef(range);
   r.current = range;
   const w = useRef(win);
   w.current = win;
+  const fk = JSON.stringify(f);
+  const fr = useRef(f);
+  fr.current = f;
+  const fkr = useRef(fk);
+  fkr.current = fk;
   const load = useCallback(() => {
     const want = r.current;
     const wantWin = w.current;
-    return api.analytics(want, undefined, wantWin).then(
+    const wantF = fkr.current;
+    return api.analytics(want, undefined, wantWin, fr.current).then(
       (d) => {
-        if (r.current === want && w.current === wantWin) {
+        if (r.current === want && w.current === wantWin && fkr.current === wantF) {
           setData(d);
           setError(null);
         }
       },
       (e) => {
-        if (r.current === want && w.current === wantWin) setError(errText(e)); // a failure for a range the user already left must not hide the new one
+        if (r.current === want && w.current === wantWin && fkr.current === wantF) setError(errText(e)); // a failure for a range the user already left must not hide the new one
       },
     );
   }, []);
   useEffect(() => {
     setData(null);
     load();
-  }, [range, win]);
+  }, [range, win, fk]);
   useEffect(() => {
     let timer = 0;
     const unsub = subscribeEvents(
@@ -80,14 +86,23 @@ export function Analytics() {
   const [range, setRange] = useState<SecurityRange>("7d");
   const [win, setWin] = useState<TimeWindow | null>(null);
   const [pick, setPick] = useState(false);
-  const { data, error, loading } = useAnalytics(range, win);
+  const [filters, setFilters] = useState<AnalyticsFilters>({});
+  const [qText, setQText] = useState("");
+  useEffect(() => {
+    const t = window.setTimeout(() => setFilters((f) => (f.q === qText ? f : { ...f, q: qText || undefined })), 400); // search after typing stops
+    return () => window.clearTimeout(t);
+  }, [qText]);
+  const { data, error, loading } = useAnalytics(range, win, filters);
+  const [members, setMembers] = useState<MemberDto[]>([]);
+  useEffect(() => { api.members().then(setMembers, () => {}); }, []);
+  const filtered = !!(filters.member || filters.outcome || filters.q);
   const toasts = useToasts();
   const empty = !!data && data.totals.total === 0;
   const long = win ? "selected period" : RANGES.find((x) => x.id === range)!.long;
 
   const exportPdf = async () => {
     try {
-      const f = await api.analyticsPdf(range, win);
+      const f = await api.analyticsPdf(range, win, filters);
       saveFile(f);
       toasts.push("ok", `Saved ${f.filename}`);
     } catch (e) {
@@ -97,7 +112,7 @@ export function Analytics() {
 
   const exportCsv = async () => {
     try {
-      const f = await api.analyticsExport(range, win);
+      const f = await api.analyticsExport(range, win, filters);
       saveFile(f);
       toasts.push("ok", `Exported ${f.filename}`);
     } catch (e) {
@@ -134,6 +149,28 @@ export function Analytics() {
             <Icon name="download" size="0.85rem" /> PDF
           </button>
         </div>
+        <div class="an-filters flex items-center gap-8 text-11" data-testid="an-filters">
+          <span class="font-semibold">Filter</span>
+          <select class="st-select" aria-label="Person" data-testid="an-f-member" value={filters.member ?? ""}
+            onChange={(e) => setFilters((f) => ({ ...f, member: (e.target as HTMLSelectElement).value || undefined }))}>
+            <option value="">Everyone</option>
+            {members.map((m) => <option key={m.id} value={String(m.id)}>{m.name}</option>)}
+            <option value="unknown">Unknown visitors</option>
+            <option value="manual">Manual overrides</option>
+          </select>
+          <select class="st-select" aria-label="Outcome" data-testid="an-f-outcome" value={filters.outcome ?? ""}
+            onChange={(e) => setFilters((f) => ({ ...f, outcome: ((e.target as HTMLSelectElement).value || undefined) as AnalyticsFilters["outcome"] }))}>
+            <option value="">All outcomes</option>
+            <option value="allowed">Allowed</option>
+            <option value="denied">Denied (member)</option>
+            <option value="suspicious">Unknown face denied</option>
+            <option value="hold">On hold</option>
+          </select>
+          <input class="am-input" type="search" aria-label="Search reasons and names" placeholder="Search reasons, names…" maxLength={100}
+            data-testid="an-f-q" value={qText} onInput={(e) => setQText((e.target as HTMLInputElement).value)} />
+          {filtered && <button type="button" class="am-btn am-btn-sm" onClick={() => { setFilters({}); setQText(""); }}>Clear</button>}
+          <span class="an-f-hint text-(color:--text-muted)" title="Counts come from AccessEngine's recorded decisions">{filtered ? "Showing matching attempts only (charts, counts, exports)" : "From AccessEngine decisions"}</span>
+        </div>
       </div>
 
       <Kpis data={data} error={error} range={range} />
@@ -166,10 +203,13 @@ export function Analytics() {
 
 /** Tampering, camera and recognition figures for the same period (from recorded events and decisions). */
 function MonitoringStrip({ data }: { data: AnalyticsDto }) {
-  const { tamper: t, camera: c, recognition: r } = data;
+  const { tamper: t, camera: c, recognition: r, unknown_visitors: u } = data;
   const pct = r.recognized_share === null ? "–" : `${Math.round(r.recognized_share * 100)}%`;
   return (
     <div class="an-monitor glass-card rise-in flex flex-wrap items-center gap-x-18 gap-y-4 px-14 py-8 text-11" data-testid="an-monitor" style={{ "--d": "290ms" }}>
+      <span title={`Unknown faces denied by AccessEngine. Attempts less than ${u.visit_gap_s / 60} minutes apart count as one visit, so retries are not counted twice.`}>
+        <b>Unknown visitors</b> <span data-testid="an-unknown-visits">{u.visits}</span> visits · {u.attempts} attempts
+      </span>
       <span title="Camera tampering (frozen, covered, interrupted), untrusted camera text, liveness failures, wrong-token bursts">
         <b>Tampering</b> <span data-testid="an-tamper">{t.total}</span> · camera {t.camera} · liveness {t.liveness_failed} · tokens {t.wrong_admin_tokens}
       </span>

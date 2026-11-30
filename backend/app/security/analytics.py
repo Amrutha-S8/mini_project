@@ -45,9 +45,27 @@ def _buckets(since: float, until: float, unit: str, local: Callable[[float], dat
     return out or [since]
 
 
+VISIT_GAP_S = 300  # unknown-face attempts less than 5 minutes apart are one visit (the same person trying again)
+
+
+def unknown_visits(times: list[float], gap: float = VISIT_GAP_S) -> int:
+    """Number of visits in a sorted list of unknown-face attempt times."""
+    visits, last = 0, None
+    for t in times:
+        if last is None or t - last > gap:
+            visits += 1
+        last = t
+    return visits
+
+
 def report(db: Database, rng: str, now: float, local: Callable[[float], datetime] = datetime.fromtimestamp,
-           window: tuple[float, float] | None = None) -> dict:
-    """rng: 24h | 7d | 30d | all | custom (then window = (since, until), checked by the caller)."""
+           window: tuple[float, float] | None = None, member: str | None = None, outcome: str | None = None, q: str | None = None) -> dict:
+    """rng: 24h | 7d | 30d | all | custom (then window = (since, until), checked by the caller).
+
+    Filters (all optional, applied to the attempts; alerts and monitoring figures stay period-wide):
+    member: a member id, "unknown" (unknown faces) or "manual" (manual overrides);
+    outcome: allowed | denied | suspicious | hold (the final outcome categories); q: text in the reason or name.
+    """
     first = db.one("SELECT MIN(created_at) AS t FROM access_decisions")["t"]
     if rng == "custom":
         since = count_since = window[0]
@@ -66,6 +84,26 @@ def report(db: Database, rng: str, now: float, local: Callable[[float], datetime
     rows = attempts(db, count_since, now)
     reasons = {r["id"]: r for r in db.query(
         "SELECT id, reason, hold_state FROM access_decisions WHERE parent_id IS NULL AND created_at >= ? AND created_at <= ?", (count_since, now))}
+    if member or outcome or q:
+        cat_key = {"allowed": "authorized", "denied": "denied", "suspicious": "suspicious", "hold": "hold"}
+        needle = (q or "").strip().lower()
+
+        def keep(r: dict) -> bool:
+            if superseded(r):
+                return False
+            if member == "unknown" and not unknown_face(r):
+                return False
+            if member == "manual" and r["kind"] != "MANUAL":
+                return False
+            if member and member not in ("unknown", "manual") and str(r["member_id"]) != member:
+                return False
+            if outcome and classify(r) != cat_key[outcome]:
+                return False
+            if needle and needle not in f"{r['member_name'] or ''} {reasons.get(r['id'], {}).get('reason', '')}".lower():
+                return False
+            return True
+
+        rows = [r for r in rows if keep(r)]
 
     starts = _buckets(since, now, unit, local)
     trend = [{"start": s, "end": (starts[i + 1] if i + 1 < len(starts) else now), **_zero(), "alerts": 0, "alerts_high": 0}
@@ -140,8 +178,27 @@ def report(db: Database, rng: str, now: float, local: Callable[[float], datetime
         "members": members, "pending_holds_now": pending_now,
         "alerts": {"total": len(alerts), "high": sum(1 for a in alerts if a["severity"] == "critical"),
                    "medium": sum(1 for a in alerts if a["severity"] == "warning")},
+        "filters": {"member": member, "outcome": outcome, "q": q or None},
+        "unknown_visitors": _unknown_summary(rows, trend, starts),
         **monitoring_stats(db, count_since, now),
     }
+
+
+def _unknown_summary(rows: list[dict], trend: list[dict], starts: list[float]) -> dict:
+    """Unknown faces: attempts (one per AccessEngine decision) and visits (attempts < 5 min apart grouped)."""
+    times = sorted(r["created_at"] for r in rows if not superseded(r) and unknown_face(r))
+    per = [0] * len(trend)
+    groups: list[list[float]] = []
+    for t in times:
+        if groups and t - groups[-1][-1] <= VISIT_GAP_S:
+            groups[-1].append(t)
+        else:
+            groups.append([t])
+    for g in groups:  # a visit belongs to the bucket where it started
+        per[max(0, bisect.bisect_right(starts, g[0]) - 1)] += 1
+    return {"attempts": len(times), "visits": len(groups), "visit_gap_s": VISIT_GAP_S,
+            "largest_visit_attempts": max((len(g) for g in groups), default=0),
+            "by_bucket": [{"start": trend[i]["start"], "visits": n} for i, n in enumerate(per)]}
 
 
 def monitoring_stats(db: Database, since: float, until: float) -> dict:
