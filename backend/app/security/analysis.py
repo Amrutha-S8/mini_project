@@ -58,7 +58,7 @@ def attempt_counts(db: Database, since: float, until: float | None = None) -> di
     return {"total": sum(counts.values()), **counts}
 
 
-ATTEMPT_SQL = """SELECT a.id, a.created_at, a.outcome, a.kind, a.member_id, a.member_name, a.hold_state,
+ATTEMPT_SQL = """SELECT a.id, a.created_at, a.outcome, a.kind, a.member_id, a.member_name, a.hold_state, a.guest_id, a.guest_name, a.evidence,
                         (SELECT c.outcome FROM access_decisions c WHERE c.parent_id = a.id ORDER BY c.id DESC LIMIT 1) AS final,
                         (SELECT c.kind FROM access_decisions c WHERE c.parent_id = a.id ORDER BY c.id DESC LIMIT 1) AS final_kind
                  FROM access_decisions a WHERE a.parent_id IS NULL AND a.created_at >= ?"""
@@ -80,8 +80,9 @@ def superseded(r: dict) -> bool:
 
 
 def unknown_face(r: dict) -> bool:
-    """An unrecognised face. A member who was deleted later also has member_id NULL, but keeps member_name."""
-    return r["member_id"] is None and not r.get("member_name")
+    """An unrecognised face. A member who was deleted later also has member_id NULL, but keeps member_name.
+    A registered guest is not unknown (guest_id / guest_name)."""
+    return r["member_id"] is None and not r.get("member_name") and r.get("guest_id") is None and not r.get("guest_name")
 
 
 def classify(r: dict) -> str:

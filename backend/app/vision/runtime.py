@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from ..photos import PhotoError, check_dimensions, sniff
+from . import models as model_files
 
 log = logging.getLogger("shs.vision")
 
@@ -91,16 +92,16 @@ class InvalidImage(ValueError):
 
 
 class FaceAnalyzer:
-    def __init__(self, models_dir: Path, det_size: int = 640, min_det_score: float = 0.6, min_face_px: int = 60, min_sharpness: float = 40.0):
+    def __init__(self, models_dir: Path, det_size: int = 640, min_det_score: float = 0.6, min_face_px: int = 60, min_sharpness: float = 40.0,
+                 verify_hash: bool = True):
         import cv2
         import numpy as np
         import onnxruntime as ort
 
         self.cv2, self.np = cv2, np
         det_path, rec_path = models_dir / "det_10g.onnx", models_dir / "w600k_r50.onnx"
-        for p in (det_path, rec_path):
-            if not p.is_file():
-                raise FileNotFoundError(f"model file missing: {p} (run: python scripts/download_models.py)")
+        # missing, truncated or different files are named before ONNX Runtime tries to parse them
+        model_files.check(models_dir, verify_hash)
         opts = ort.SessionOptions()
         opts.log_severity_level = 3
         providers = ["CPUExecutionProvider"]
@@ -119,6 +120,17 @@ class FaceAnalyzer:
         self._centers: dict[tuple[int, int, int], Any] = {}
         self._lock = threading.Lock()  # ONNX sessions are thread-safe, but keep CPU use predictable
         self.dst = np.array(ARCFACE_DST, dtype=np.float32)
+        self.self_test()
+
+    def self_test(self) -> None:
+        """Run both models once. Recognition is reported available only after real inference has worked."""
+        np = self.np
+        dets, _ = self._detect(np.full((360, 640, 3), 40, np.uint8))
+        if len(dets):
+            raise RuntimeError("SCRFD self-test failed: a blank image produced a face")
+        out = self.rec.run(None, {self.rec_input: np.zeros((1, 3, 112, 112), np.float32)})[0]
+        if out.size != 512 or not np.isfinite(out).all():
+            raise RuntimeError(f"ArcFace self-test failed: expected 512 finite values, got {out.size}")
 
     # ---------------------------------------------------------------- public
     def decode(self, jpeg: bytes):
@@ -252,6 +264,10 @@ class FaceAnalyzer:
 
 
 def load_analyzer(settings) -> tuple[FaceAnalyzer | None, str | None]:
+    """(analyzer, None) only after both models passed the integrity check, loaded in ONNX Runtime and ran once."""
+    found = model_files.problems(settings.models_dir, verify_hash=False)  # cheap first: missing or wrong size (hash checked below)
+    if found:
+        return None, "face models could not be loaded: " + "; ".join(found) + " (run: python scripts/download_models.py)"
     try:
         analyzer = FaceAnalyzer(
             settings.models_dir,
@@ -262,6 +278,8 @@ def load_analyzer(settings) -> tuple[FaceAnalyzer | None, str | None]:
         )
     except ModuleNotFoundError as e:
         return None, f"vision dependency not installed: {e.name} (pip install -r requirements.txt)"
+    except ImportError as e:  # installed but broken, e.g. a NumPy 2 build mixed with packages built for NumPy 1
+        return None, f"vision dependency could not be loaded: {e} (pip install --force-reinstall -r requirements.txt)"
     except Exception as e:
         return None, f"face models could not be loaded: {e}"
     log.info("face models loaded from %s", settings.models_dir)

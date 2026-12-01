@@ -17,14 +17,24 @@ import { MemberDialog } from "../access/MemberDialog";
 import { ConfirmDialog, Toasts, useToasts } from "../access/ui";
 import { MemberAccessDialog, PendingApprovalsDialog, describeSchedule } from "../access/MemberAccessDialog";
 import { Card, CardTitle, useAccessData } from "../access/shared";
+import { GuestsDialog } from "../guests/GuestsDialog";
 
 /* ------------------------------------------------------------------ page */
 
 export function AccessManagement() {
   const d = useAccessData();
   const toasts = useToasts();
-  const [dialog, setDialog] = useState<{ kind: "add" } | { kind: "pending" } | { kind: "edit" | "access" | "remove"; member: MemberDto } | null>(null);
+  const [dialog, setDialog] = useState<{ kind: "add" } | { kind: "pending" } | { kind: "guests" } | { kind: "edit" | "access" | "remove"; member: MemberDto } | null>(null);
   const close = () => setDialog(null);
+  // visitors who verified their phone and wait for the homeowner (the button shows the count)
+  const [waiting, setWaiting] = useState<number | null>(null);
+  useEffect(() => {
+    const ctl = new AbortController();
+    const load = () => api.visitorRequests("pending", ctl.signal).then((r) => setWaiting(r.length), () => setWaiting(null));
+    load();
+    const t = window.setInterval(load, 5000);
+    return () => { ctl.abort(); window.clearInterval(t); };
+  }, [dialog]);
 
   return (
     <>
@@ -32,6 +42,7 @@ export function AccessManagement() {
         onEdit={(m) => setDialog({ kind: "edit", member: m })}
         onAccess={(m) => setDialog({ kind: "access", member: m })}
         onPending={() => setDialog({ kind: "pending" })}
+        onGuests={() => setDialog({ kind: "guests" })} waiting={waiting}
         onRemove={(m) => setDialog({ kind: "remove", member: m })}
         onRetry={async (m) => {
           try {
@@ -49,6 +60,7 @@ export function AccessManagement() {
       {dialog?.kind === "edit" && <MemberDialog member={dialog.member} onClose={close} onSaved={(r) => { toasts.push(r.tone, r.text, 9000); d.loadMembers(); }} />}
       {dialog?.kind === "access" && <MemberAccessDialog member={dialog.member} onClose={close} onSaved={(t, tone) => { toasts.push(tone, t, 9000); d.loadMembers(); }} />}
       {dialog?.kind === "pending" && <PendingApprovalsDialog onClose={close} onChanged={(t, tone) => toasts.push(tone, t, 9000)} />}
+      {dialog?.kind === "guests" && <GuestsDialog onClose={close} initialTab={waiting ? "requests" : "guests"} onChanged={(t, tone) => toasts.push(tone, t, 9000)} />}
       {dialog?.kind === "remove" && (
         <ConfirmDialog
           title={`Remove ${dialog.member.name}?`}
@@ -70,9 +82,11 @@ export function AccessManagement() {
 
 /* ------------------------------------------------------------------ family members */
 
-function FamilyCard({ members, error, onAdd, onEdit, onAccess, onPending, onRemove, onRetry }: {
+function FamilyCard({ members, error, onAdd, onEdit, onAccess, onPending, onGuests, waiting, onRemove, onRetry }: {
   onAccess: (m: MemberDto) => void;
   onPending: () => void;
+  onGuests: () => void;
+  waiting: number | null;
   members: MemberDto[] | null;
   error: string | null;
   onAdd: () => void;
@@ -82,11 +96,16 @@ function FamilyCard({ members, error, onAdd, onEdit, onAccess, onPending, onRemo
 }) {
   return (
     <Card label="Family members" class="family-card flex min-h-0 flex-col px-16 pt-14 pb-14" delay={60}>
-      <div class="flex items-center justify-between">
+      <div class="am-head flex items-center justify-between gap-8">
         <CardTitle icon="users">Family Members</CardTitle>
-        <span class="flex gap-8">
-          <button type="button" class="am-btn am-btn-sm inline-flex items-center gap-6" onClick={onPending} data-testid="am-pending">
-            <Icon name="circlePause" size="0.85rem" /> Pending approvals
+        <span class="flex flex-wrap gap-8">
+          <button type="button" class={`am-btn am-btn-sm inline-flex items-center gap-6 ${waiting ? "visitor-chip-alert" : ""}`} onClick={onGuests} data-testid="am-guests"
+            title="Visitor requests waiting for approval, and registered guests">
+            <Icon name="userPlus" size="0.85rem" /> Guests{waiting ? ` · ${waiting} waiting` : ""}
+          </button>
+          <button type="button" class="am-btn am-btn-sm inline-flex items-center gap-6" onClick={onPending} data-testid="am-pending"
+            title="Pending approvals: faces AccessEngine put on HOLD" aria-label="Pending approvals">
+            <Icon name="circlePause" size="0.85rem" /> HOLDs
           </button>
           <button type="button" class="neon-button am-add inline-flex h-28 cursor-pointer items-center gap-6 rounded-8 px-12 text-12 font-medium" onClick={onAdd}>
             <Icon name="plus" size="0.875rem" strokeWidth={2.6} /> Add Member

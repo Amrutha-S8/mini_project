@@ -103,7 +103,7 @@ export function stageStatus(online: boolean | null, s: DashboardSummaryDto | nul
 
 /* ------------------------------------------------------------------ hook */
 
-const RELOAD_ON = new Set(["access_decision", "security_alert", "unknown_person", "door_state", "recognition_uncertain", "enrollment",
+const RELOAD_ON = new Set(["access_decision", "security_alert", "unknown_person", "door_state", "recognition_uncertain", "enrollment", "visitor", "guest",
   "camera_connected", "camera_disconnected", "system", "settings"]);
 const POLL_MS = 10000; // camera streaming state and relative times
 

@@ -969,6 +969,14 @@ button {
 [data-theme="light"] .am-error {
   color: #b0102e;
 }
+.am-ok {
+  color: #9ff5d0;
+  background: rgba(32, 245, 160, 0.12);
+  border: 0.0625rem solid rgba(32, 245, 160, 0.55);
+}
+[data-theme="light"] .am-ok {
+  color: #0b6b45;
+}
 .am-warn-text {
   color: #ffc53d;
 }
@@ -1723,3 +1731,32 @@ button.se-ai-alert:hover {
 .an-filters .st-select { width: 10rem; flex: 0 1 auto; min-width: 0; }
 .an-filters input { width: 13rem; flex: 0 1 auto; min-width: 6rem; }
 .an-filters .an-f-hint { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Live Monitoring: visitor check-in button on the camera view */
+.visitor-chip {
+  background: rgba(0, 4, 16, 0.78);
+  border: 0.0625rem solid rgba(74, 168, 255, 0.6);
+  color: #cfe6ff;
+}
+.visitor-chip-alert {
+  border-color: rgba(255, 61, 94, 0.85);
+  box-shadow: 0 0 0.7rem rgba(255, 61, 94, 0.45);
+}
+
+/* Security Events: six tabs; shorter visible labels when the toolbar is narrow (the full name stays the accessible name) */
+.se-tab-short { display: none; }
+@media (max-width: 1999px) {
+  .se-tab-long { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  .se-tab-short { display: inline; }
+}
+@media not ((min-width: 900px) and (min-aspect-ratio: 5/4)) {
+  /* narrow screens: all six category tabs stay visible (two rows) instead of scrolling out of view */
+  .se-toolbar > .se-tabs { flex-wrap: wrap; overflow: visible; }
+}
+/* Family Members header: small buttons keep the small size (an unlayered base rule enlarged them); one row on wide screens */
+.family-card .am-head .am-btn-sm { font-size: 0.6875rem; line-height: 1; }
+.family-card .am-head, .family-card .am-head > span { flex-wrap: nowrap; }
+.family-card .am-head > h2, .family-card .am-head button { white-space: nowrap; }
+@media not ((min-width: 900px) and (min-aspect-ratio: 5/4)) {
+  .family-card .am-head, .family-card .am-head > span { flex-wrap: wrap; }
+}

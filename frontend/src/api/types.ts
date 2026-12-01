@@ -19,6 +19,11 @@ export interface DecisionDto {
   track_id: number | null;
   parent_id: number | null;
   actor: string;
+  /** registered guest (member_id is then null) */
+  guest_id?: number | null;
+  guest_name?: string | null;
+  /** guests: how AccessEngine got the identity: face (camera), otp (one-time code), homeowner (approved a visitor) */
+  evidence?: "face" | "otp" | "homeowner" | null;
 }
 
 export interface FaceDto {
@@ -27,6 +32,8 @@ export interface FaceDto {
   status: FaceStatus;
   reason: string;
   member: { id: number; name: string; relation: string } | null;
+  /** a recognised registered guest (the decision says whether they may enter) */
+  guest?: { id: number; name: string } | null;
   similarity: number | null;
   det_score: number;
   quality: { ok: boolean; reason: string | null };
@@ -69,6 +76,8 @@ export interface ErrorMsg {
 export type CameraServerMsg = DetectionsMsg | ReadyMsg | ErrorMsg;
 
 export type EventType =
+  | "visitor"
+  | "guest"
   | "camera_connected"
   | "camera_disconnected"
   | "camera_error"
@@ -203,7 +212,7 @@ export interface AccessSettingsDto {
 /* ---------- Page 4: Security Events ---------- */
 
 export type SecurityRange = "24h" | "7d" | "30d" | "all";
-export type SecurityCategory = "all" | "access" | "suspicious" | "alerts" | "notifications";
+export type SecurityCategory = "all" | "access" | "suspicious" | "alerts" | "notifications" | "guests";
 
 /** An event from /api/security/events (an EventDto plus the decision's current HOLD state). */
 export interface SecurityEventDto extends EventDto {
@@ -294,8 +303,9 @@ export interface AnalyticsBucket extends AttemptCounts {
 
 export interface AnalyticsPerson extends AttemptCounts {
   key: string;
-  kind: "member" | "unknown" | "uncertain" | "manual";
+  kind: "member" | "guest" | "unknown" | "uncertain" | "manual";
   member_id: number | null;
+  guest_id?: number | null;
   name: string;
   last_at: number | null;
 }
@@ -324,6 +334,8 @@ export interface AnalyticsFilters { member?: string; outcome?: "allowed" | "deni
 export interface AnalyticsDto extends MonitoringStats {
   filters: { member: string | null; outcome: string | null; q: string | null };
   unknown_visitors: { attempts: number; visits: number; visit_gap_s: number; largest_visit_attempts: number; by_bucket: { start: number; visits: number }[] };
+  /** first-time visitors (requests) vs returning registered guests, and guest access attempts */
+  guests: GuestAnalytics;
   range: SecurityRange | "custom";
   since: number;
   until: number;
@@ -526,7 +538,93 @@ export interface DashboardSummaryDto {
   tamper: { total: number; liveness_failed: number; wrong_admin_tokens: number };
   pending_holds: { count: number; oldest_at: number | null };
   members: { total: number; active: number; enrolled: number };
+  guests: { total: number; active: number; with_face: number; attempts: number; allowed: number; by_face: number; by_code: number;
+            last_at: number | null; awaiting_approval: number; new_requests: number };
   camera: { connected: boolean; sessions: number; streaming: boolean; last_frame_at: number | null; label: string | null };
   recognition: { ready: boolean; reason: string | null; test_double: boolean; enrolled_faces: number };
   door: DoorDto;
+}
+
+/* ---------------------------------------------------------------- guests and visitor requests */
+
+export interface GuestAnalytics {
+  first_time_visitors: number;
+  approved: number;
+  rejected: number;
+  awaiting_approval: number;
+  returning_guests: number;
+  attempts: number;
+  allowed: number;
+  denied: number;
+  hold: number;
+  by_face: number;
+  by_code: number;
+}
+
+export type GuestPermissionState = "active" | "scheduled" | "expired" | "used" | "revoked" | "deactivated" | "outside_hours";
+
+export interface GuestDto {
+  id: number;
+  name: string;
+  purpose: string | null;
+  status: "active" | "deactivated" | "revoked";
+  access_mode: "once" | "recurring";
+  valid_from: number;
+  valid_until: number | null;
+  schedule: MemberSchedule | null;
+  uses: number;
+  face_consent: "pending" | "given" | "declined";
+  face_registered: boolean;
+  face_registered_at: number | null;
+  face_count: number;
+  approved_by: string | null;
+  approved_at: number | null;
+  revoked_at: number | null;
+  revoke_reason: string | null;
+  last_visit_at: number | null;
+  created_at: number;
+  phone_masked: string;
+  permission: GuestPermissionState;
+  describe: string;
+  visits?: { id: number; created_at: number; outcome: Outcome; kind: string; reason: string; evidence: string | null; similarity: number | null }[];
+}
+
+export type VisitorState = "otp_sent" | "otp_failed" | "verified" | "approved" | "rejected" | "expired" | "cancelled" | "admitted" | "denied";
+
+export interface VisitorRequestDto {
+  id: number;
+  created_at: number;
+  updated_at: number;
+  kind: "register" | "access";
+  name: string | null;
+  purpose: string | null;
+  state: VisitorState;
+  camera_id: string | null;
+  guest_id: number | null;
+  verified_at: number | null;
+  decided_at: number | null;
+  decided_by: string | null;
+  decision_note: string | null;
+  entry_decision_id: number | null;
+  otp_sends: number;
+  last_otp_at: number | null;
+  phone_masked: string;
+  code: { expires_at: number; attempts_left: number; resend_after: number; sends_left: number } | null;
+  guest: GuestDto | null;
+  face_registration: { available: boolean; consent?: GuestDto["face_consent"]; reason: string | null };
+  entry: { id: number; outcome: Outcome; reason: string; created_at: number } | null;
+}
+
+export interface GuestPermissionInput {
+  access_mode: "once" | "recurring";
+  valid_from: number;
+  valid_until: number | null;
+  schedule: MemberSchedule | null;
+}
+
+export interface ApproveResult {
+  request: VisitorRequestDto;
+  guest: GuestDto;
+  entry: DecisionDto | null;
+  entry_error: string | null;
 }

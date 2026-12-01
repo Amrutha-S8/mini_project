@@ -68,10 +68,13 @@ def check(s: Settings, env: dict | None = None) -> list[Item]:
         "installed: photo uploads and the face scan work" if mp else "not installed: the backend cannot start. Run: pip install -r requirements.txt")
 
     # face models
-    for f in ("det_10g.onnx", "w600k_r50.onnx"):
-        p = Path(s.models_dir) / f
-        add("Face models", f, "OK" if p.is_file() and p.stat().st_size > 1_000_000 else "ERROR",
-            f"found ({p.stat().st_size // 1_000_000} MB)" if p.is_file() else f"missing in {s.models_dir}: run python scripts/download_models.py")
+    from .vision.models import MODEL_FILES, problems  # noqa: PLC0415
+
+    found = problems(Path(s.models_dir))  # missing, wrong size or wrong SHA-256
+    for f, (purpose, size, _) in MODEL_FILES.items():
+        bad = next((m for m in found if f in m), None)
+        add("Face models", f, "OK" if not bad else "ERROR",
+            f"{purpose}, {size // 1_000_000} MB, SHA-256 verified" if not bad else f"{bad}: run python scripts/download_models.py")
 
     # Twilio
     sid, tok = s.twilio_account_sid, s.twilio_auth_token

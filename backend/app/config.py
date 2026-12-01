@@ -107,6 +107,15 @@ class Settings:
     # https address Twilio can reach (e.g. a tunnel). Set = WhatsApp alerts attach the snapshot via a signed,
     # 15-minute link. Unset (default) = no snapshot leaves the laptop.
     public_base_url: str | None = None
+    # first-time visitors: one-time code (SMS through the same Twilio account) and request limits
+    otp_ttl_s: float = 300.0  # a code expires after 5 minutes
+    otp_max_attempts: int = 5  # wrong tries per code, then the code is locked
+    otp_resend_cooldown_s: float = 60.0
+    otp_max_sends: int = 3  # codes per visitor request
+    otp_phone_hourly_limit: int = 5  # codes per phone number per hour
+    visitor_host_hourly_limit: int = 10  # new visitor requests per device per hour
+    visitor_approval_timeout_s: float = 1800.0  # a verified request waits this long for the homeowner, then expires
+    guest_face_window_s: float = 1800.0  # after approval or entry, the visitor's screen may register the face for this long
 
     @property
     def snapshots_dir(self) -> Path:
@@ -177,7 +186,21 @@ def load_settings() -> Settings:
         ai_daily_report_hour=_i("SHS_AI_DAILY_REPORT_HOUR", 21),
         knowledge_dir=_path("SHS_KNOWLEDGE_DIR", BACKEND_ROOT / "knowledge"),
         public_base_url=_https_or_none(os.environ.get("SHS_PUBLIC_BASE_URL")),
+        otp_ttl_s=_bounded("SHS_OTP_TTL_S", 300.0, 60.0, 900.0),
+        otp_max_attempts=int(_bounded("SHS_OTP_MAX_ATTEMPTS", 5, 1, 10)),
+        otp_resend_cooldown_s=_bounded("SHS_OTP_RESEND_COOLDOWN_S", 60.0, 15.0, 600.0),
+        otp_max_sends=int(_bounded("SHS_OTP_MAX_SENDS", 3, 1, 5)),
+        otp_phone_hourly_limit=int(_bounded("SHS_OTP_PHONE_HOURLY_LIMIT", 5, 1, 20)),
+        visitor_host_hourly_limit=int(_bounded("SHS_VISITOR_HOST_HOURLY_LIMIT", 10, 1, 100)),
+        visitor_approval_timeout_s=_bounded("SHS_VISITOR_APPROVAL_TIMEOUT_S", 1800.0, 60.0, 86400.0),
     )
+
+
+def _bounded(name: str, default: float, lo: float, hi: float) -> float:
+    v = _f(name, default)
+    if not lo <= v <= hi:
+        raise ValueError(f"{name} must be between {lo:g} and {hi:g}")
+    return v
 
 
 def _https_or_none(v: str | None) -> str | None:

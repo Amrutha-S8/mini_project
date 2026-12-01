@@ -39,11 +39,11 @@ const STYLE: Record<FaceStatus, Omit<FaceStyle, "label">> = {
   analyzing: { tone: "scan", color: "#00D9FF" },
 };
 
-export function faceStyle(face: Pick<FaceDto, "status" | "member" | "quality">): FaceStyle {
+export function faceStyle(face: Pick<FaceDto, "status" | "member" | "quality"> & { guest?: FaceDto["guest"] }): FaceStyle {
   const s = STYLE[face.status];
   switch (face.status) {
     case "recognized":
-      return { ...s, label: face.member?.name ?? "Recognized" };
+      return { ...s, label: face.member?.name ?? (face.guest ? `${face.guest.name} (Guest)` : "Recognized") };
     case "unknown":
       return { ...s, label: "Unknown Person" };
     case "uncertain":
@@ -75,7 +75,8 @@ export function eventToActivity(e: EventDto): ActivityItem | null {
       return item("Recognition uncertain", "hold");
     case "access_decision": {
       const outcome = d.outcome as string;
-      const who = (d.member_name as string) || (outcome === "DENY" && !d.member_id ? "unknown person" : "");
+      const guest = d.guest_name ? `${d.guest_name as string} (guest${d.evidence === "otp" ? ", one-time code" : d.evidence === "face" ? ", face" : ""})` : "";
+      const who = (d.member_name as string) || guest || (outcome === "DENY" && !d.member_id ? "unknown person" : "");
       const label = outcome === "ALLOW" ? "Access Granted" : outcome === "DENY" ? "Access Denied" : "Access On Hold";
       return item(`${label}${who ? ` · ${who}` : ""} (AccessEngine)`, outcome === "ALLOW" ? "ok" : outcome === "DENY" ? "bad" : "hold");
     }
@@ -91,6 +92,10 @@ export function eventToActivity(e: EventDto): ActivityItem | null {
       return item("Homeowner notification failed", "hold");
     case "notification_not_configured":
       return item("Alert not sent: notifications not configured", "hold");
+    case "visitor":
+      return item(e.message, e.severity === "info" ? "info" : "hold");
+    case "guest":
+      return item(e.message, d.step === "revoked" || d.step === "rejected" ? "bad" : d.step === "recognized" || d.step === "approved" ? "ok" : "info");
     default:
       return null;
   }
@@ -108,6 +113,8 @@ export const ACTIVITY_TYPES = [
   "notification_sent",
   "notification_failed",
   "notification_not_configured",
+  "visitor",
+  "guest",
 ];
 
 /** Binary frame for /ws/camera: <uint32 seq><uint32 client ms> + JPEG bytes (big-endian). */

@@ -43,19 +43,26 @@ def main() -> int:
     except ImportError as e:
         return fail(f"{e.name} is not installed: run  .venv\\Scripts\\python -m pip install -r requirements.txt")
     print(f"OK    opencv {cv2.__version__}, numpy {np.__version__}, onnxruntime {ort.__version__}")
-    for f in ("det_10g.onnx", "w600k_r50.onnx"):
-        p = Path(s.models_dir) / f
-        if not p.is_file():
-            return fail(f"{f} missing in {s.models_dir}: run  python scripts\\download_models.py")
+    from app.vision.models import MODEL_FILES, problems
+
+    bad = problems(Path(s.models_dir))
+    if bad:
+        for b in bad:
+            print(f"FAIL  {b}")
+        return fail("run  .venv\\Scripts\\python scripts\\download_models.py  (it replaces missing or damaged files)")
+    print("OK    " + ", ".join(f"{n} ({MODEL_FILES[n][0]}, SHA-256 verified)" for n in MODEL_FILES))
     from app.vision.matcher import Gallery
     from app.vision.pose import classify, estimate
     from app.vision.runtime import FaceAnalyzer
 
+    import time
+
+    t0 = time.perf_counter()
     try:
-        fa = FaceAnalyzer(Path(s.models_dir))
+        fa = FaceAnalyzer(Path(s.models_dir), verify_hash=False)  # hashes were checked just above
     except Exception as e:  # noqa: BLE001
         return fail(f"the models could not be loaded: {e}")
-    print("OK    SCRFD det_10g and ArcFace w600k_r50 loaded")
+    print(f"OK    SCRFD det_10g and ArcFace w600k_r50 loaded and ran once ({time.perf_counter() - t0:.1f} s)")
 
     blank = np.full((360, 640, 3), 40, np.uint8)
     if fa.analyze(cv2.imencode(".jpg", blank)[1].tobytes()).faces:

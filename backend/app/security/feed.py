@@ -6,6 +6,7 @@ Categories (tabs on the Security Events page):
   suspicious     security alerts, unknown persons, uncertain recognition, unknown faces denied
   alerts         warning/critical events the homeowner should look at (also feeds the header bell)
   notifications  WhatsApp/SMS delivery history
+  guests         visitor requests, one-time codes, approvals, guest face registration, returning guests, revocation, expiry
 """
 
 from __future__ import annotations
@@ -18,11 +19,13 @@ from typing import Optional
 from ..db import Database
 from ..events import event_row
 
-CATEGORIES = ("all", "access", "suspicious", "alerts", "notifications")
+CATEGORIES = ("all", "access", "suspicious", "alerts", "notifications", "guests")
 RANGES = {"24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400}
 NOISE = ("face_detected", "member_recognized")  # one per camera track; the decision row says the same thing
 NOTIFICATION_TYPES = ("notification_sent", "notification_failed", "notification_not_configured", "notification_accepted", "notification_unconfirmed")
-UNKNOWN_DENY = "(type = 'access_decision' AND member_id IS NULL AND json_extract(data_json, '$.outcome') = 'DENY' AND json_extract(data_json, '$.kind') = 'AUTO')"
+UNKNOWN_DENY = ("(type = 'access_decision' AND member_id IS NULL AND json_extract(data_json, '$.guest_id') IS NULL "
+                "AND json_extract(data_json, '$.outcome') = 'DENY' AND json_extract(data_json, '$.kind') = 'AUTO')")
+GUEST_SQL = "(type IN ('visitor','guest') OR (type = 'access_decision' AND json_extract(data_json, '$.guest_id') IS NOT NULL))"
 
 CATEGORY_SQL = {
     "all": f"type NOT IN ({','.join(repr(t) for t in NOISE)})",
@@ -30,11 +33,14 @@ CATEGORY_SQL = {
     "suspicious": f"(type IN ('security_alert','unknown_person','recognition_uncertain') OR {UNKNOWN_DENY})",
     "alerts": "(severity IN ('warning','critical') AND type NOT IN ('notification_not_configured','notification_sent','notification_accepted','camera_disconnected'))",
     "notifications": f"type IN ({','.join(repr(t) for t in NOTIFICATION_TYPES)})",
+    # visitor requests, one-time codes, approvals, face registration, returning guests, guest decisions, revocation, expiry
+    "guests": GUEST_SQL,
 }
 
 
 SEARCH_MAX = 100
 SEARCH_FIELDS = ("message", "type", "IFNULL(camera_id, '')", "IFNULL(json_extract(data_json, '$.member_name'), '')",
+                 "IFNULL(json_extract(data_json, '$.guest_name'), '')",
                  "IFNULL(json_extract(data_json, '$.reason'), '')", "IFNULL(json_extract(data_json, '$.outcome'), '')")
 
 

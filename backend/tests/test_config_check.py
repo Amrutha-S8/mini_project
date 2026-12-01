@@ -24,11 +24,19 @@ def levels(items):
     return {(i.name, i.level) for i in items}
 
 
-def test_complete_configuration_has_no_errors_and_hides_secrets(settings, tmp_path):
+def test_complete_configuration_has_no_errors_and_hides_secrets(settings, tmp_path, monkeypatch):
+    import hashlib
+
+    from app.vision import models as model_files
+
     models = tmp_path / "models"
     models.mkdir()
-    for f in ("det_10g.onnx", "w600k_r50.onnx"):
-        (models / f).write_bytes(b"0" * 2_000_000)
+    expected = {}
+    for f, (purpose, _, _) in model_files.MODEL_FILES.items():  # small stand-ins registered as the expected files
+        data = f.encode() * 1000
+        (models / f).write_bytes(data)
+        expected[f] = (purpose, len(data), hashlib.sha256(data).hexdigest())
+    monkeypatch.setattr(model_files, "MODEL_FILES", expected)
     s = replace(settings, models_dir=models, **GOOD)
     items = check(s, {})
     assert not [i for i in items if i.level == "ERROR"], [i for i in items if i.level == "ERROR"]

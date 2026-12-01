@@ -45,6 +45,10 @@ EMB = {
     "stranger": unit(2),
     "amrutha_uncertain": mix(0, 0.42, 3),  # between uncertain (0.35) and match (0.50)
     "amrutha_close": mix(0, 0.62, 4),  # a clear match at a realistic similarity
+    "guest": unit(5),  # a visitor who becomes a registered guest
+    "guest_close": mix(5, 0.66, 8),  # the same guest on a later visit (realistic similarity)
+    "guest_uncertain": mix(5, 0.42, 6),  # the guest, but only an uncertain match
+    "guest2": unit(7),  # another visitor
 }
 
 

@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS members (
@@ -182,6 +182,78 @@ CREATE TABLE IF NOT EXISTS notification_jobs (
 CREATE UNIQUE INDEX IF NOT EXISTS ux_jobs_dedupe ON notification_jobs(dedupe) WHERE dedupe IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ix_jobs_state ON notification_jobs(state, next_at);
 CREATE INDEX IF NOT EXISTS ix_jobs_sid ON notification_jobs(sid);
+-- v5: guests. A visitor becomes a guest only after a verified one-time code AND the homeowner's approval.
+-- Face data is stored only with the guest's consent. AccessEngine reads `guests` to check the permission.
+CREATE TABLE IF NOT EXISTS guests (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  phone TEXT NOT NULL UNIQUE,         -- E.164, verified by a one-time code
+  purpose TEXT,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','deactivated','revoked')),
+  access_mode TEXT NOT NULL CHECK (access_mode IN ('once','recurring')),
+  valid_from REAL NOT NULL,
+  valid_until REAL,                   -- NULL = no end date (recurring only)
+  schedule_json TEXT,                 -- same format as members: {"days":[0..6],"start":"HH:MM","end":"HH:MM"}
+  uses INTEGER NOT NULL DEFAULT 0,    -- ALLOW decisions recorded for this guest
+  face_consent TEXT NOT NULL DEFAULT 'pending' CHECK (face_consent IN ('pending','given','declined')),
+  face_consent_at REAL,
+  face_registered_at REAL,
+  approved_by TEXT,
+  approved_at REAL,
+  revoked_at REAL,
+  revoked_by TEXT,
+  revoke_reason TEXT,
+  expired_notified_at REAL,
+  last_visit_at REAL,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS guest_faces (
+  id INTEGER PRIMARY KEY,
+  guest_id INTEGER NOT NULL REFERENCES guests(id) ON DELETE CASCADE,
+  embedding BLOB NOT NULL,
+  dim INTEGER NOT NULL,
+  det_score REAL,
+  source TEXT NOT NULL,               -- 'scan-front' | 'scan-left' | 'scan-right' | 'scan-up' | 'scan-down'
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_guest_faces ON guest_faces(guest_id);
+CREATE TABLE IF NOT EXISTS visitor_requests (
+  id INTEGER PRIMARY KEY,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('register','access')),  -- first visit, or one-time-code entry of a registered guest
+  name TEXT,
+  phone TEXT NOT NULL,
+  purpose TEXT,
+  state TEXT NOT NULL CHECK (state IN ('otp_sent','otp_failed','verified','approved','rejected','expired','cancelled','admitted','denied')),
+  camera_id TEXT,
+  guest_id INTEGER REFERENCES guests(id) ON DELETE SET NULL,
+  client_hash TEXT NOT NULL,          -- SHA-256 of the token only the visitor's screen holds
+  otp_sends INTEGER NOT NULL DEFAULT 0,
+  last_otp_at REAL,
+  verified_at REAL,
+  decided_at REAL,
+  decided_by TEXT,
+  decision_note TEXT,
+  entry_decision_id INTEGER REFERENCES access_decisions(id) ON DELETE SET NULL,
+  host TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_visitor_state ON visitor_requests(state, created_at);
+CREATE INDEX IF NOT EXISTS ix_visitor_phone ON visitor_requests(phone, created_at);
+CREATE TABLE IF NOT EXISTS otp_codes (
+  id INTEGER PRIMARY KEY,
+  request_id INTEGER NOT NULL REFERENCES visitor_requests(id) ON DELETE CASCADE,
+  created_at REAL NOT NULL,
+  code_hash TEXT NOT NULL,            -- HMAC-SHA256(server key, salt + code); the code itself is never stored
+  salt TEXT NOT NULL,
+  expires_at REAL NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('active','used','expired','locked','superseded')),
+  used_at REAL
+);
+CREATE INDEX IF NOT EXISTS ix_otp_request ON otp_codes(request_id, state);
 """
 
 
@@ -217,6 +289,12 @@ class Database:
         for col, decl in (("photo", "TEXT"), ("photo_updated_at", "REAL"), ("enroll_error", "TEXT")):
             if col not in have:
                 self._conn.execute(f"ALTER TABLE members ADD COLUMN {col} {decl}")
+        # v5: guest decisions. evidence: 'face' (camera), 'otp' (one-time code), 'homeowner' (approved a visitor request)
+        have = {r["name"] for r in self._conn.execute("PRAGMA table_info(access_decisions)").fetchall()}
+        for col, decl in (("guest_id", "INTEGER REFERENCES guests(id) ON DELETE SET NULL"), ("guest_name", "TEXT"), ("evidence", "TEXT")):
+            if col not in have:
+                self._conn.execute(f"ALTER TABLE access_decisions ADD COLUMN {col} {decl}")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS ix_decisions_guest ON access_decisions(guest_id)")
 
     def close(self) -> None:
         with self._lock:

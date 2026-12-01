@@ -1,7 +1,7 @@
 @echo off
 rem Smart Home Security - start the backend on Windows (double-click this file).
-rem It uses Python 3.11, the existing backend\.venv (created once if missing), installs packages only when
-rem they are missing, creates backend\.env from .env.example once, starts the backend and opens the app.
+rem It uses Python 3.11, the existing backend\.venv (created once if missing), installs packages (including the
+rem face recognition packages) and downloads the face models when they are missing or damaged, creates backend\.env from .env.example once, starts the backend and opens the app.
 rem Keep this window open while you use the app: closing it stops the backend.
 setlocal EnableExtensions
 title Smart Home Security - backend
@@ -53,7 +53,32 @@ if errorlevel 1 goto :nopackages
 echo  The app will open, but face recognition stays unavailable until this works:
 echo      backend\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
 :corepkgs
-echo  [3/5] Packages: OK
+echo  [3/5] App packages: OK
+
+rem face recognition packages (numpy, OpenCV, ONNX Runtime): checked on every start, installed when missing or broken
+"%VPY%" -c "import numpy, cv2, onnxruntime" >nul 2>&1
+if not errorlevel 1 goto :visionok
+echo  [3/5] Installing the face recognition packages (numpy, OpenCV, ONNX Runtime; needs internet) ...
+"%VPY%" -m pip install --disable-pip-version-check -r requirements.txt
+"%VPY%" -c "import numpy, cv2, onnxruntime" >nul 2>&1
+if not errorlevel 1 goto :visionok
+rem installed but ONNX Runtime cannot load: usually the Microsoft Visual C++ Redistributable (x64) is missing
+"%VPY%" -c "import onnxruntime" 2>&1 | findstr /I /C:"DLL load failed" >nul
+if errorlevel 1 goto :visionfail
+where winget >nul 2>&1
+if errorlevel 1 goto :visionfail
+echo  ONNX Runtime needs the Microsoft Visual C++ Redistributable. Installing it with winget ...
+winget install -e --id Microsoft.VCRedist.2015+.x64 --accept-package-agreements --accept-source-agreements
+"%VPY%" -c "import numpy, cv2, onnxruntime" >nul 2>&1
+if not errorlevel 1 goto :visionok
+:visionfail
+echo  WARNING: the face recognition packages do not work yet. This is the error:
+"%VPY%" -c "import numpy, cv2, onnxruntime"
+echo  The app opens, but recognition stays unavailable. Fix: backend\.venv\Scripts\python.exe -m pip install --force-reinstall -r backend\requirements.txt
+goto :visiondone
+:visionok
+echo  [3/5] Face recognition packages: OK
+:visiondone
 
 rem ---------------------------------------------------------------- 4. settings file
 if exist ".env" goto :envok
@@ -68,14 +93,19 @@ rem first start: a few questions instead of editing backend\.env (all optional)
 "%VPY%" scripts\setup_wizard.py --check >nul 2>&1
 if errorlevel 1 "%VPY%" scripts\setup_wizard.py
 
-rem face models (about 280 MB, once). Without them the app runs but cannot recognise faces.
-if exist "models\buffalo_l\det_10g.onnx" if exist "models\buffalo_l\w600k_r50.onnx" goto :modelsok
+rem face models (about 280 MB, once): checked in the folder the app uses (SHS_MODELS_DIR, default models\buffalo_l)
+rem against the official sizes and SHA-256. Missing, incomplete or damaged files are downloaded again.
+"%VPY%" scripts\download_models.py --check >nul 2>&1
+if not errorlevel 1 goto :modelsok
 echo.
-set "DL=Y"
-set /p "DL=  Face models are not installed. Download them now (about 280 MB)? [Y/n]: "
-if /I "%DL%"=="n" goto :modelsdone
+echo  Face models are missing or damaged. Downloading the official InsightFace buffalo_l models (about 280 MB) ...
 "%VPY%" scripts\download_models.py
+if not errorlevel 1 goto :modelsok
+echo  The model download did not work. Recognition stays unavailable until it does; the rest of the app works.
+echo  Download buffalo_l.zip in a browser and run:  backend\.venv\Scripts\python.exe scripts\download_models.py --zip ^<path^>
+goto :modelsdone
 :modelsok
+rem loads both models and runs them once: recognition shows as available only when this passes
 "%VPY%" scripts\verify_models.py
 if errorlevel 1 echo  Face recognition will show as unavailable until the problem above is fixed. The rest of the app works.
 :modelsdone

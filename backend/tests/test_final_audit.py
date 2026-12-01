@@ -7,6 +7,7 @@ import re
 import sqlite3
 from pathlib import Path
 
+from app.db import SCHEMA_VERSION
 from app.db import Database
 
 APP = Path(__file__).resolve().parent.parent / "app"
@@ -29,7 +30,7 @@ def test_v2_database_with_data_upgrades_to_v3(tmp_path):
     con.commit()
     con.close()
     db = Database(path)
-    assert db.one("PRAGMA user_version")["user_version"] == 4
+    assert db.one("PRAGMA user_version")["user_version"] == SCHEMA_VERSION
     assert db.list_members()[0]["name"] == "Asha"
     assert db.one("SELECT COUNT(*) AS n FROM access_decisions")["n"] == 1 and db.one("SELECT message FROM events")["message"] == "kept"
     assert db.one("SELECT COUNT(*) AS n FROM ai_investigations")["n"] == 0

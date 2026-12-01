@@ -260,8 +260,8 @@ function Toolbar({ category, onCategory, range, onRange, win, canExport, onExpor
         {TABS.map((t) => (
           <button key={t.id} type="button" role="tab" aria-selected={category === t.id}
             class={`se-tab inline-flex h-28 shrink-0 cursor-pointer items-center gap-6 rounded-8 px-10 text-11 font-medium ${category === t.id ? "se-tab-on" : ""}`}
-            onClick={() => onCategory(t.id)}>
-            <Icon name={t.icon} size="0.9rem" strokeWidth={2.2} /> {t.label}
+            onClick={() => onCategory(t.id)} title={t.label}>
+            <Icon name={t.icon} size="0.9rem" strokeWidth={2.2} /> <span class="se-tab-long">{t.label}</span><span class="se-tab-short" aria-hidden="true">{t.short}</span>
           </button>
         ))}
       </div>
@@ -354,6 +354,7 @@ const EMPTY_TEXT: Record<SecurityCategory, string> = {
   suspicious: "No suspicious activity recorded in this period.",
   alerts: "No alerts in this period.",
   notifications: "No WhatsApp/SMS notifications in this period.",
+  guests: "No visitor requests or guest activity in this period.",
 };
 
 function EventsTable({ list, error, page, onPage, onOpen, category, member, members, onMember, search, onSearch }: {

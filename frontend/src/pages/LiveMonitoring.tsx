@@ -10,6 +10,7 @@ import { eventToActivity, faceStyle, fmtStamp, fmtTime, mapBoxToView, ACTIVITY_T
 import { useBackendFeed } from "../live/useBackendFeed";
 import { useCamera } from "../live/useCamera";
 import { useRecognition } from "../live/useRecognition";
+import { VisitorDialog } from "../guests/VisitorDialog";
 
 const ALERT_WINDOW_S = 10 * 60;
 
@@ -35,7 +36,9 @@ export function LiveMonitoring() {
   const stageRef = useRef<HTMLDivElement>(null);
   const cam = useCamera(videoRef);
   const live = cam.state.status === "live";
-  const rec = useRecognition(videoRef, live, { label: cam.state.label, width: cam.state.width, height: cam.state.height });
+  const [visitor, setVisitor] = useState(false);
+  // paused while a visitor registers: their own frames would only add repeated "unknown person" decisions
+  const rec = useRecognition(videoRef, live && !visitor, { label: cam.state.label, width: cam.state.width, height: cam.state.height });
   const feed = useBackendFeed();
   const now = useClock();
 
@@ -56,7 +59,7 @@ export function LiveMonitoring() {
   return (
     <>
       <div class="live-left flex min-h-0 flex-col gap-12">
-        <CameraCard cam={cam} rec={rec} videoRef={videoRef} stageRef={stageRef} now={now.getTime()} />
+        <CameraCard cam={cam} rec={rec} videoRef={videoRef} stageRef={stageRef} now={now.getTime()} onVisitor={() => setVisitor(true)} />
         <ActivityCard events={feed.events} reachable={feed.reachable} />
       </div>
       <div class="live-right flex min-h-0 flex-col gap-12">
@@ -71,18 +74,20 @@ export function LiveMonitoring() {
         />
         <AlertCard event={latestUnknown} reachable={feed.reachable} />
       </div>
+      {visitor && <VisitorDialog onClose={() => setVisitor(false)} />}
     </>
   );
 }
 
 /* ------------------------------------------------------------------ camera */
 
-function CameraCard({ cam, rec, videoRef, stageRef, now }: {
+function CameraCard({ cam, rec, videoRef, stageRef, now, onVisitor }: {
   cam: ReturnType<typeof useCamera>;
   rec: ReturnType<typeof useRecognition>;
   videoRef: { current: HTMLVideoElement | null };
   stageRef: { current: HTMLDivElement | null };
   now: number;
+  onVisitor: () => void;
 }) {
   const live = cam.state.status === "live";
   const [view, setView] = useState({ w: 0, h: 0 });
@@ -157,6 +162,15 @@ function CameraCard({ cam, rec, videoRef, stageRef, now }: {
           <div class="absolute bottom-8 left-8 rounded-6 bg-[rgba(0,4,16,0.72)] px-8 py-3 text-11 font-medium tabular-nums">
             {fmtStamp(now)}
           </div>
+        )}
+        {live && (
+          // the door screen's way in for visitors who were not recognised (first visit, or a guest using a one-time code)
+          <button type="button" data-testid="visitor-open" onClick={onVisitor}
+            class={`visitor-chip absolute right-8 bottom-8 flex h-26 cursor-pointer items-center gap-6 rounded-6 px-10 text-11 font-semibold ${
+              faces.some((f) => f.status === "unknown" || f.status === "uncertain") ? "visitor-chip-alert" : ""}`}>
+            <Icon name="userPlus" size="0.9rem" strokeWidth={2.2} />
+            {faces.some((f) => f.status === "unknown" || f.status === "uncertain") ? "Not recognised? Visitor check-in" : "Visitor check-in"}
+          </button>
         )}
       </div>
 

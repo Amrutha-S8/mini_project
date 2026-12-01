@@ -16,6 +16,7 @@ from .events import EventLog
 from .vision.matcher import Gallery
 from .vision.tracker import IouTracker
 from .access.liveness import landmarks
+from .guests.store import get_guest
 
 log = logging.getLogger("shs.camera")
 
@@ -105,7 +106,7 @@ class CameraSession:
         for face, track in zip(analysis.faces, tracks):
             if face.embedding is not None:
                 m = svc.gallery.match(face.embedding)
-                obs = Observation(now, m.member_id, m.similarity, m.second_similarity, True, landmarks=landmarks(face.kps))
+                obs = Observation(now, m.member_id, m.similarity, m.second_similarity, True, landmarks=landmarks(face.kps), guest_id=m.guest_id)
             else:
                 obs = Observation(now, None, -1.0, -1.0, False, face.quality_reason)
             track.history.append(obs)
@@ -120,18 +121,23 @@ class CameraSession:
                 track.state["last_decision"] = decision.to_dict()
             self._status_events(track, assessment, analysis, face)
 
-            member = None
+            member = guest = None
             if assessment.status is FaceStatus.RECOGNIZED and assessment.member_id is not None:
                 row = svc.db.get_member(assessment.member_id)
                 if row:
                     member = {"id": row["id"], "name": row["name"], "relation": row["relation"]}
+            if assessment.status is FaceStatus.RECOGNIZED and assessment.guest_id is not None:
+                g = get_guest(svc.db, assessment.guest_id)
+                if g:
+                    guest = {"id": g["id"], "name": g["name"]}  # returning guest; the decision says whether they may enter
             faces_out.append({
                 "track_id": track.id,
                 "box": list(face.box),
                 "status": assessment.status.value,
                 "reason": assessment.reason,
                 "member": member,
-                "similarity": round(obs.similarity, 3) if obs.quality_ok and obs.member_id is not None else None,
+                "guest": guest,
+                "similarity": round(obs.similarity, 3) if obs.quality_ok and (obs.member_id is not None or obs.guest_id is not None) else None,
                 "det_score": round(face.det_score, 3),
                 "quality": {"ok": face.quality_ok, "reason": face.quality_reason},
                 "decision": decision.to_dict() if decision is not None else None,
@@ -149,12 +155,17 @@ class CameraSession:
 
     def _status_events(self, track, assessment, analysis, face) -> None:
         svc, st = self.svc, assessment.status
-        key = f"status_event:{st.value}:{assessment.member_id}"
+        key = f"status_event:{st.value}:{assessment.member_id}:{assessment.guest_id}"
         if st is FaceStatus.ANALYZING or track.state.get(key):
             return
         track.state[key] = True
         data = {"track_id": track.id, "similarity": assessment.similarity, "reason": assessment.reason}
-        if st is FaceStatus.RECOGNIZED:
+        if st is FaceStatus.RECOGNIZED and assessment.guest_id is not None:
+            g = get_guest(svc.db, assessment.guest_id)
+            name = g["name"] if g else f"guest #{assessment.guest_id}"
+            svc.events.emit("guest", "info", f"Returning guest recognized: {name}", camera_id=self.camera_id,
+                            data={**data, "guest_id": assessment.guest_id, "guest_name": name, "step": "recognized"})
+        elif st is FaceStatus.RECOGNIZED:
             row = svc.db.get_member(assessment.member_id) if assessment.member_id else None
             name = row["name"] if row else f"member #{assessment.member_id}"
             svc.events.emit("member_recognized", "info", f"Recognized: {name}", camera_id=self.camera_id,

@@ -10,6 +10,7 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
+from app.db import SCHEMA_VERSION
 from app.main import create_app
 from conftest import FakeAnalyzer, frame, photo, remote
 from test_api import ADMIN, stream
@@ -257,7 +258,7 @@ def test_existing_v1_database_is_upgraded_in_place(tmp_path):
     db = Database(path)
     m = db.list_members()[0]
     assert m["name"] == "Old Member" and m["has_photo"] is False and m["enroll_error"] is None and m["enrolled"] is False
-    assert db.one("PRAGMA user_version")["user_version"] == 4
+    assert db.one("PRAGMA user_version")["user_version"] == SCHEMA_VERSION
     tables = {r["name"] for r in db.query("SELECT name FROM sqlite_master WHERE type = 'table'")}
     assert {"audit_log", "kb_documents", "kb_chunks", "ai_investigations", "ai_reports"} <= tables  # v3 added, old rows kept
     db.put_settings({"access.relock_seconds": 12.0})

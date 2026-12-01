@@ -37,12 +37,13 @@ export const BADGE_ICON: Record<StatusBadge, IconName> = {
   INFO: "info",
 };
 
-export const TABS: { id: SecurityCategory; label: string; icon: IconName }[] = [
-  { id: "all", label: "All Events", icon: "layoutGrid" },
-  { id: "access", label: "Access Decisions", icon: "circleCheck" },
-  { id: "suspicious", label: "Suspicious Activity", icon: "triangleAlert" },
-  { id: "alerts", label: "Alerts", icon: "bell" },
-  { id: "notifications", label: "Notifications", icon: "mail" },
+export const TABS: { id: SecurityCategory; label: string; short: string; icon: IconName }[] = [
+  { id: "all", label: "All Events", short: "All", icon: "layoutGrid" },
+  { id: "access", label: "Access Decisions", short: "Access", icon: "circleCheck" },
+  { id: "suspicious", label: "Suspicious Activity", short: "Suspicious", icon: "triangleAlert" },
+  { id: "alerts", label: "Alerts", short: "Alerts", icon: "bell" },
+  { id: "notifications", label: "Notifications", short: "Notifications", icon: "mail" },
+  { id: "guests", label: "Guests", short: "Guests", icon: "users" },
 ];
 
 interface DecisionData {
@@ -53,6 +54,9 @@ interface DecisionData {
   member_name?: string | null;
   similarity?: number | null;
   parent_id?: number | null;
+  guest_id?: number | null;
+  guest_name?: string | null;
+  evidence?: "face" | "otp" | "homeowner" | null;
 }
 
 const cap = (s: string) => (s ? s[0].toUpperCase() + s.slice(1) : s);
@@ -61,6 +65,21 @@ function decisionRow(e: SecurityEventDto, d: DecisionData) {
   const reason = d.reason ?? e.message;
   const sim = typeof d.similarity === "number" ? ` (${d.similarity.toFixed(2)})` : "";
   const name = d.member_name ?? (d.member_id ? `Member #${d.member_id}` : null);
+  if (d.guest_id || d.guest_name) {
+    const who = `${d.guest_name ?? `Guest #${d.guest_id}`} (guest)`;
+    if (d.outcome === "ALLOW") {
+      if (d.evidence === "otp") return { title: "Guest Entered (One-Time Code)", who, details: "Code verified · permission valid", badge: "ALLOW" as const };
+      if (d.evidence === "homeowner") return { title: "Visitor Approved and Admitted", who, details: "Let in by the homeowner", badge: "ALLOW" as const };
+      if (d.kind === "MANUAL") return { title: "HOLD Approved", who, details: "Approved by homeowner", badge: "ALLOW" as const };
+      return { title: "Returning Guest Recognized", who, details: `Face recognized${sim} · permission valid`, badge: "ALLOW" as const };
+    }
+    if (d.outcome === "DENY") {
+      if (d.kind === "TIMEOUT") return { title: "HOLD Expired", who, details: "Not answered in time", badge: "DENY" as const };
+      if (d.kind === "MANUAL") return { title: "HOLD Denied", who, details: "Denied by homeowner", badge: "DENY" as const };
+      return { title: "Guest Access Denied", who, details: cap(reason.replace(/^.*?\(guest\)[:\s]*/, "")), badge: "DENY" as const };
+    }
+    return { title: "Access On Hold", who: `Possibly ${who}`, details: `Recognition uncertain${sim} · one-time code fallback`, badge: "HOLD" as const };
+  }
   if (d.outcome === "ALLOW") {
     if (d.kind === "MANUAL" && d.parent_id) return { title: "HOLD Approved", who: name ?? "Visitor", details: "Approved by homeowner", badge: "ALLOW" as const };
     if (d.kind === "MANUAL") return { title: "Manual Override Unlock", who: "Homeowner", details: reason.replace(/^manual override by [^:]+:\s*/, "Reason: "), badge: "ALLOW" as const };
@@ -135,6 +154,26 @@ export function eventRow(e: SecurityEventDto): EventRowView {
       return row(e.type === "camera_connected" ? "Camera Connected" : e.type === "camera_error" ? "Camera Error" : "Camera Disconnected", e.camera_id ?? "Camera", e.message, sevBadge, "camera");
     case "settings":
       return row("Setting Changed", "Homeowner", `${String(d.key ?? "setting")}: ${String(d.old)} → ${String(d.new)}`, sevBadge, "settings");
+    case "visitor":
+    case "guest": {
+      const step = String(d.step ?? "");
+      const who = (d.guest_name as string | undefined) ?? (e.message.match(/(?:visitor|request: |approved: |rejected: )([^(:]+)/i)?.[1]?.trim() || "Visitor");
+      const titles: Record<string, [string, StatusBadge, IconName]> = {
+        requested: ["New Visitor Request", "WARN", "userPlus"], code_requested: ["Guest Asked for a Code", "INFO", "keyRound"],
+        code_sent: ["One-Time Code Sent", "INFO", "keyRound"], code_failed: ["One-Time Code Not Sent", "WARN", "keyRound"],
+        code_rejected: ["Wrong One-Time Code", "WARN", "keyRound"], verified: ["Phone Verified", "INFO", "keyRound"],
+        approved: ["Guest Approved", "ALLOW", "userCheck"], rejected: ["Visitor Rejected", "DENY", "userX"],
+        consent_given: ["Face Registration Consent", "INFO", "scanFace"], consent_declined: ["Face Registration Declined", "INFO", "scanFace"],
+        face_registered: ["Guest Face Registered", "INFO", "scanFace"], face_deleted: ["Guest Face Data Deleted", "INFO", "scanFace"],
+        recognized: ["Returning Guest Recognized", "INFO", "scanFace"], revoked: ["Guest Access Revoked", "DENY", "userX"],
+        deactivated: ["Guest Deactivated", "WARN", "userX"], reactivated: ["Guest Re-enabled", "INFO", "userCheck"],
+        expired: [e.type === "guest" ? "Guest Permission Expired" : "Visitor Request Expired", "INFO", "clock"],
+        permission_changed: ["Guest Permission Changed", "INFO", "settings"], cancelled: ["Visitor Request Cancelled", "INFO", "x"],
+        refused_revoked: ["Visitor Refused (Revoked)", "WARN", "userX"], refused_deactivated: ["Visitor Refused (Deactivated)", "WARN", "userX"],
+      };
+      const [title, badge, icon] = titles[step] ?? [e.type === "guest" ? "Guest" : "Visitor", sevBadge, "users" as IconName];
+      return row(title, who, e.message, badge, icon);
+    }
     case "enrollment":
       return row("Enrollment", e.member_id ? `Member #${e.member_id}` : "–", e.message, sevBadge, "scanFace");
     default:

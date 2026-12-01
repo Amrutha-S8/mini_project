@@ -155,6 +155,7 @@ export function Analytics() {
             onChange={(e) => setFilters((f) => ({ ...f, member: (e.target as HTMLSelectElement).value || undefined }))}>
             <option value="">Everyone</option>
             {members.map((m) => <option key={m.id} value={String(m.id)}>{m.name}</option>)}
+            <option value="guests">Guests</option>
             <option value="unknown">Unknown visitors</option>
             <option value="manual">Manual overrides</option>
           </select>
@@ -203,13 +204,19 @@ export function Analytics() {
 
 /** Tampering, camera and recognition figures for the same period (from recorded events and decisions). */
 function MonitoringStrip({ data }: { data: AnalyticsDto }) {
-  const { tamper: t, camera: c, recognition: r, unknown_visitors: u } = data;
+  const { tamper: t, camera: c, recognition: r, unknown_visitors: u, guests: g } = data;
   const pct = r.recognized_share === null ? "–" : `${Math.round(r.recognized_share * 100)}%`;
   return (
     <div class="an-monitor glass-card rise-in flex flex-wrap items-center gap-x-18 gap-y-4 px-14 py-8 text-11" data-testid="an-monitor" style={{ "--d": "290ms" }}>
       <span title={`Unknown faces denied by AccessEngine. Attempts less than ${u.visit_gap_s / 60} minutes apart count as one visit, so retries are not counted twice.`}>
         <b>Unknown visitors</b> <span data-testid="an-unknown-visits">{u.visits}</span> visits · {u.attempts} attempts
       </span>
+      {g && (
+        <span title="First-time visitors: phone numbers that asked to register. Returning guests: registered guests who came back and were checked by AccessEngine (face or one-time code). Guest attempts: every decision for a guest.">
+          <b>Guests</b> <span data-testid="an-first-time">{g.first_time_visitors}</span> first-time · <span data-testid="an-returning">{g.returning_guests}</span> returning ·{" "}
+          <span data-testid="an-guest-attempts">{g.attempts}</span> attempts ({g.by_face} by face, {g.by_code} by code)
+        </span>
+      )}
       <span title="Camera tampering (frozen, covered, interrupted), untrusted camera text, liveness failures, wrong-token bursts">
         <b>Tampering</b> <span data-testid="an-tamper">{t.total}</span> · camera {t.camera} · liveness {t.liveness_failed} · tokens {t.wrong_admin_tokens}
       </span>
@@ -375,7 +382,7 @@ function SuspiciousLegend() {
 
 /* ------------------------------------------------------------------ members */
 
-const KIND_ICON: Record<string, IconName> = { unknown: "triangleAlert", uncertain: "circlePause", manual: "tabletDoor" };
+const KIND_ICON: Record<string, IconName> = { unknown: "triangleAlert", uncertain: "circlePause", manual: "tabletDoor", guest: "userCheck" };
 
 function Members({ data }: { data: AnalyticsDto }) {
   const now = useClock().getTime();
@@ -389,7 +396,7 @@ function Members({ data }: { data: AnalyticsDto }) {
             {m.kind === "member" && m.member_id !== null ? (
               <span class="an-ava grid h-24 w-24 shrink-0 place-items-center overflow-hidden rounded-full"><MemberAvatar seed={m.member_id} class="h-24 w-24" /></span>
             ) : (
-              <span class="an-ava grid h-24 w-24 shrink-0 place-items-center rounded-full" style={{ color: m.kind === "unknown" ? SERIES.suspicious.color : m.kind === "uncertain" ? SERIES.hold.color : "#4aa8ff" }}>
+              <span class="an-ava grid h-24 w-24 shrink-0 place-items-center rounded-full" style={{ color: m.kind === "unknown" ? SERIES.suspicious.color : m.kind === "uncertain" ? SERIES.hold.color : m.kind === "guest" ? "#b18cff" : "#4aa8ff" }}>
                 <Icon name={KIND_ICON[m.kind]} size="0.85rem" strokeWidth={2.3} />
               </span>
             )}

@@ -31,6 +31,10 @@ import type {
   IntelStatusDto,
   SystemLogsDto,
   SystemHealthDto,
+  VisitorRequestDto,
+  GuestDto,
+  GuestPermissionInput,
+  ApproveResult,
 } from "./types";
 import { declineReadPrompt, getAdminToken, readPromptDeclined, requestAdminToken, setAdminToken } from "./admin";
 
@@ -168,6 +172,7 @@ async function errorDetail(res: Response): Promise<string> {
     const body = await res.json();
     const d = body.detail;
     if (Array.isArray(d)) return d.map((x: { msg?: string }) => x.msg ?? String(x)).join("; ");
+    if (d && typeof d === "object" && typeof d.message === "string") return d.message; // {message, ...details}
     return String(d ?? res.statusText);
   } catch {
     return res.statusText;
@@ -178,12 +183,12 @@ async function errorDetail(res: Response): Promise<string> {
  * Change request with the admin token. Asks for the token when it is missing or rejected (401), then retries.
  * Throws ApiError(401, "cancelled") if the user cancels the prompt.
  */
-async function admin<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function admin<T>(method: string, path: string, body?: unknown, extra?: Record<string, string>): Promise<T> {
   // On the laptop running the backend no token is needed: send the change without one and ask only when the
   // backend answers 401 (another device, or SHS_LOOPBACK_TRUSTED=0). A 401 is returned before anything changes.
   let token = getAdminToken();
   for (let attempt = 0; attempt < 4; attempt++) {
-    const headers: Record<string, string> = token ? { Accept: "application/json", Authorization: `Bearer ${token}` } : { Accept: "application/json" };
+    const headers: Record<string, string> = { ...(token ? { Accept: "application/json", Authorization: `Bearer ${token}` } : { Accept: "application/json" }), ...extra };
     let payload: BodyInit | undefined;
     if (body instanceof FormData) payload = body;
     else if (body !== undefined) {
@@ -328,6 +333,32 @@ export const api = {
   reviewInvestigation: (id: number, review_state: AiInvestigation["review_state"]) => admin<AiInvestigation>("PATCH", `/api/intel/investigations/${id}`, { review_state }),
   reports: (signal?: AbortSignal) => get<{ items: AiReport[] }>("/api/intel/reports?limit=10", signal).then((r) => r.items),
   makeReport: (period: AiReport["period"]) => admin<AiReport>("POST", "/api/intel/reports", { period }),
+
+  /* ---- Visitors at the door. The token comes back once from visitorStart and is sent as X-Visitor-Token;
+     the one-time code itself only ever goes to the visitor's phone. ---- */
+  visitorStart: (b: { name: string; phone: string; purpose: string; camera_id?: string }) =>
+    admin<{ request: VisitorRequestDto; token: string }>("POST", "/api/visitors", b),
+  visitorStatus: (id: number, token: string) => admin<VisitorRequestDto>("GET", `/api/visitors/${id}`, undefined, { "X-Visitor-Token": token }),
+  visitorVerify: (id: number, token: string, code: string) => admin<VisitorRequestDto>("POST", `/api/visitors/${id}/verify`, { code }, { "X-Visitor-Token": token }),
+  visitorResend: (id: number, token: string) => admin<VisitorRequestDto>("POST", `/api/visitors/${id}/resend`, undefined, { "X-Visitor-Token": token }),
+  visitorCancel: (id: number, token: string) => admin<VisitorRequestDto>("POST", `/api/visitors/${id}/cancel`, undefined, { "X-Visitor-Token": token }),
+  visitorConsent: (id: number, token: string, consent: boolean) => admin<VisitorRequestDto>("POST", `/api/visitors/${id}/consent`, { consent }, { "X-Visitor-Token": token }),
+  visitorFaceScan: (id: number, token: string, front: Blob, scan: FaceScanAngles) => {
+    const fd = new FormData();
+    fd.append("front", front, "front.jpg");
+    for (const [a, b] of Object.entries(scan)) fd.append(a, b, `${a}.jpg`);
+    return admin<VisitorRequestDto>("PUT", `/api/visitors/${id}/face-scan`, fd, { "X-Visitor-Token": token });
+  },
+  /* ---- Guests (homeowner) ---- */
+  guests: (signal?: AbortSignal) => get<{ items: GuestDto[] }>("/api/guests", signal).then((r) => r.items),
+  guest: (id: number, signal?: AbortSignal) => get<GuestDto>(`/api/guests/${id}`, signal),
+  visitorRequests: (state: "pending" | "open" | "all" = "pending", signal?: AbortSignal) =>
+    get<{ items: VisitorRequestDto[] }>(`/api/guests/requests?state=${state}`, signal).then((r) => r.items),
+  approveVisitor: (id: number, p: GuestPermissionInput & { admit_now: boolean; note?: string }) => admin<ApproveResult>("POST", `/api/guests/requests/${id}/approve`, p),
+  rejectVisitor: (id: number, note?: string) => admin<VisitorRequestDto>("POST", `/api/guests/requests/${id}/reject`, { note: note ?? "" }),
+  updateGuest: (id: number, p: Partial<GuestPermissionInput> & { name?: string; purpose?: string }) => admin<GuestDto>("PATCH", `/api/guests/${id}`, p),
+  guestAction: (id: number, action: "deactivate" | "reactivate" | "revoke", reason?: string) => admin<GuestDto>("POST", `/api/guests/${id}/${action}`, { reason: reason ?? "" }),
+  deleteGuestFaces: (id: number) => admin<GuestDto>("DELETE", `/api/guests/${id}/faces`),
 };
 
 /**

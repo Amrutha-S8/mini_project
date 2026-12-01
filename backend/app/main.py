@@ -54,6 +54,8 @@ from .prefs import (ALERT_LEVELS, COOLDOWN_MAX_S, COOLDOWN_MIN_S, FRAME_RATE_MAX
 from .schemas import (AccessSettingsUpdate, AlertPrefsUpdate, CameraPrefsUpdate, HoldResolve, LockRequest, ManualUnlock, MemberCreate,
                       MemberUpdate, Schedule, TestNotification)
 from .vision.matcher import Gallery
+from .guests.service import VisitorError, VisitorService
+from .guests.store import all_guest_embeddings, store_guest_faces
 
 log = logging.getLogger("shs")
 if not log.handlers:
@@ -208,7 +210,12 @@ def create_app(
     door = VirtualDoor(db, cur.relock_seconds, events=events, clock=clock, auto_relock=cur.auto_relock_enabled)
     engine = AccessEngine(db, door, settings.policy, events=events, clock=clock, settings=access_settings.get)
     gallery = Gallery()
-    gallery.load(db.all_embeddings())
+
+    def reload_gallery() -> None:
+        """Members' and registered guests' face embeddings (one search space for the camera)."""
+        gallery.load(db.all_embeddings(), all_guest_embeddings(db))
+
+    reload_gallery()
     vision = VisionState()
     # Settings page preferences. .env values are the defaults; saved choices override them. None of them decide access.
     alert_prefs = PrefsStore(db, "alerts.", AlertPrefs(cooldown_seconds=min(COOLDOWN_MAX_S, max(COOLDOWN_MIN_S, settings.notify_cooldown_s))))
@@ -225,6 +232,9 @@ def create_app(
     intel = IntelService(settings, db, events, notifier, llm=llm, llm_reason=llm_reason, clock=clock)
     events.add_listener(intel.on_event)
     camera = CameraService(vision, gallery, engine, events, db, settings.snapshots_dir, clock=clock)
+    # visitor requests and guests: one-time codes, homeowner approval, consent. It hands evidence to AccessEngine,
+    # which decides; it has no reference to the door.
+    visitors = VisitorService(settings, db, events, notifier, engine, reload_gallery, clock=clock)
     monitor = SecurityMonitor(events, clock=clock)  # tampering and untrusted-context indicators; no access to the door
     camera.monitor = monitor
 
@@ -297,6 +307,7 @@ def create_app(
             try:
                 door.tick()
                 await run_in_threadpool(engine.expire_holds)
+                await run_in_threadpool(visitors.tick)
                 await run_in_threadpool(intel.tick)
                 if time.time() - last_cleanup > 3600:  # snapshot retention also applies to a long-running backend
                     last_cleanup = time.time()
@@ -311,10 +322,11 @@ def create_app(
     app.state.load_vision = load_vision
     app.state.analyzer = analyzer
     app.state.intel = intel
+    app.state.visitors = visitors
     app.state.alert_prefs, app.state.camera_prefs = alert_prefs, camera_prefs
     app.add_middleware(
         CORSMiddleware, allow_origins=list(settings.allowed_origins), allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-        allow_headers=["Authorization", "Content-Type"],
+        allow_headers=["Authorization", "Content-Type", "X-Visitor-Token"],
     )
     # Bodies: one photo (5 MB) plus form overhead; the multi-photo enrolment route allows up to 10 photos.
     one_photo = settings.max_photo_bytes + 1_000_000
@@ -530,7 +542,7 @@ def create_app(
             raise
         if old and old != name:
             photos.remove(settings.photos_dir, old)
-        gallery.load(db.all_embeddings())
+        reload_gallery()
         if face is not None:
             events.emit("enrollment", "info", f"Profile photo enrolled for {member['name']}", member_id=member["id"],
                         data={"det_score": round(face.det_score, 3)})
@@ -560,7 +572,7 @@ def create_app(
         na, nb = math.sqrt(sum(x * x for x in a)), math.sqrt(sum(x * x for x in b))
         return sum(x * y for x, y in zip(a, b)) / (na * nb) if na and nb else -1.0
 
-    async def _check_scan(front: bytes, angles: dict[str, bytes], member_id: Optional[int]):
+    async def _check_scan(front: bytes, angles: dict[str, bytes], member_id: Optional[int], guest_id: Optional[int] = None):
         """Check a five-angle scan before anything is saved. Raises 4xx with the failing angle; returns (kind, front_face, faces).
 
         Every image must show exactly one clear face, turned the way its angle says (checked from the landmarks), and
@@ -598,16 +610,19 @@ def create_app(
                 raise HTTPException(422, f"{a}: this does not look like the same person as the front photo (similarity {sim:.2f})")
             faces[a] = face
         other = gallery.match(front_face.embedding)
-        if other.member_id is not None and other.member_id != member_id and other.similarity >= settings.policy.match_threshold:
-            who = db.get_member(other.member_id)
-            raise HTTPException(409, f"this face is already enrolled as {who['name'] if who else 'another member'}; remove it there first")
+        if other.similarity >= settings.policy.match_threshold:
+            if other.member_id is not None and (guest_id is not None or other.member_id != member_id):
+                who = db.get_member(other.member_id)
+                raise HTTPException(409, f"this face is already enrolled as {who['name'] if who else 'another member'}; remove it there first")
+            if other.guest_id is not None and other.guest_id != guest_id:
+                raise HTTPException(409, "this face is already registered for another guest; the homeowner can delete that face data first")
         return kind, front_face, faces
 
     def _apply_scan(member: dict, front: bytes, kind: str, front_face, faces: dict) -> dict:
         """Save the front photo as the profile photo and store the five angles; replaces any earlier scan."""
         result = _apply_photo(member, front, kind, front_face, None)
         db.replace_scan_faces(member["id"], [(a, faces[a].embedding, faces[a].det_score) for a in SCAN_ANGLES])
-        gallery.load(db.all_embeddings())
+        reload_gallery()
         events.emit("enrollment", "info", f"Face scan enrolled for {member['name']}: front, {', '.join(SCAN_ANGLES)}",
                     member_id=member["id"], data={"angles": ["front", *SCAN_ANGLES]})
         result["member"] = db.get_member(member["id"])
@@ -712,7 +727,7 @@ def create_app(
             db.delete_faces_from(member_id, f"scan-{a}")
         db.set_photo(member_id, None, None)
         photos.remove(settings.photos_dir, old)
-        gallery.load(db.all_embeddings())
+        reload_gallery()
         events.emit("enrollment", "warning", f"Profile photo and its face data removed for {member['name']}", member_id=member_id)
         return db.get_member(member_id)
 
@@ -734,7 +749,7 @@ def create_app(
             raise HTTPException(422, f"photo not enrolled: {err}. Use a clear, front-facing photo with only one face.")
         db.add_face(member_id, face.embedding, face.det_score, "profile", replace_source=True)
         db.set_enroll_error(member_id, None)
-        gallery.load(db.all_embeddings())
+        reload_gallery()
         events.emit("enrollment", "info", f"Profile photo enrolled for {member['name']}", member_id=member_id)
         return {"member": db.get_member(member_id), "enrollment": {"enrolled": True, "reason": None, "det_score": round(face.det_score, 3)}}
 
@@ -787,7 +802,7 @@ def create_app(
         if not db.delete_member(member_id):
             raise HTTPException(404, "member not found")
         photos.remove(settings.photos_dir, photo)
-        gallery.load(db.all_embeddings())
+        reload_gallery()
         events.emit("enrollment", "warning", f"Member #{member_id} and their face data deleted", data={"member_id": member_id})
 
     @app.post("/api/members/{member_id}/faces", dependencies=[Depends(require_admin)])
@@ -815,7 +830,7 @@ def create_app(
                 continue
             fid = db.add_face(member_id, face.embedding, face.det_score, "upload")
             results.append({"file": f.filename, "enrolled": True, "face_id": fid, "det_score": round(face.det_score, 3)})
-        gallery.load(db.all_embeddings())
+        reload_gallery()
         n = sum(r["enrolled"] for r in results)
         events.emit("enrollment", "info", f"{n} face image(s) enrolled for {member['name']}", member_id=member_id)
         return {"member_id": member_id, "results": results, "enrolled": n}
@@ -824,16 +839,120 @@ def create_app(
     def delete_face(member_id: int, face_id: int):
         if not db.delete_face(member_id, face_id):
             raise HTTPException(404, "face not found")
-        gallery.load(db.all_embeddings())
+        reload_gallery()
+
+    # ------------------------------------------------------------ visitors (the screen at the door)
+    # Same rule as every change: this laptop's own page, or a device with the admin token. On top of that, each request
+    # carries a random token that only the screen that started it holds (X-Visitor-Token), so one visitor's request
+    # cannot be continued, read or used for face registration from anywhere else.
+    def _visitor_call(fn, *args):
+        try:
+            return fn(*args)
+        except VisitorError as e:
+            raise HTTPException(e.status, {"message": e.message, **e.extra} if e.extra else e.message)
+
+    def _vtoken(request: Request) -> str:
+        return (request.headers.get("x-visitor-token") or "")[:100]
+
+    @app.post("/api/visitors", status_code=201, dependencies=[Depends(require_admin)])
+    def visitor_start(body: dict, request: Request):
+        """A visitor who was not recognised: name, mobile number, optional purpose. Sends a one-time code by SMS.
+        The door stays locked; nothing here can open it."""
+        if not isinstance(body, dict) or set(body) - {"name", "phone", "purpose", "camera_id"}:
+            raise HTTPException(422, "fields: name, phone, purpose, camera_id")
+        req, token = _visitor_call(visitors.start, body.get("name"), body.get("phone"), body.get("purpose"), body.get("camera_id"), _client(request))
+        return {"request": req, "token": token}
+
+    @app.get("/api/visitors/{rid}", dependencies=[Depends(require_admin)])
+    def visitor_status(rid: int, request: Request):
+        _visitor_call(visitors._own, rid, _vtoken(request))
+        return _visitor_call(visitors.view, rid)
+
+    @app.post("/api/visitors/{rid}/verify", dependencies=[Depends(require_admin)])
+    def visitor_verify(rid: int, body: dict, request: Request):
+        return _visitor_call(visitors.verify, rid, _vtoken(request), str((body or {}).get("code") or "")[:12])
+
+    @app.post("/api/visitors/{rid}/resend", dependencies=[Depends(require_admin)])
+    def visitor_resend(rid: int, request: Request):
+        return _visitor_call(visitors.resend, rid, _vtoken(request))
+
+    @app.post("/api/visitors/{rid}/cancel", dependencies=[Depends(require_admin)])
+    def visitor_cancel(rid: int, request: Request):
+        return _visitor_call(visitors.cancel, rid, _vtoken(request))
+
+    @app.post("/api/visitors/{rid}/consent", dependencies=[Depends(require_admin)])
+    def visitor_consent(rid: int, body: dict, request: Request):
+        if not isinstance((body or {}).get("consent"), bool):
+            raise HTTPException(422, "consent must be true or false")
+        return _visitor_call(visitors.consent, rid, _vtoken(request), body["consent"])
+
+    @app.put("/api/visitors/{rid}/face-scan", dependencies=[Depends(require_admin)])
+    async def visitor_face_scan(rid: int, request: Request, front: UploadFile = File(...), left: UploadFile = File(...),
+                                right: UploadFile = File(...), up: UploadFile = File(...), down: UploadFile = File(...)):
+        """Register an approved guest's face, only after they agreed (consent), with the same five-angle scan and quality
+        checks as members. Never from Live Monitoring frames; nothing is stored if any angle fails."""
+        guest = _visitor_call(visitors.face_guest_for_scan, rid, _vtoken(request))  # approved + consent given + time window
+        lim = settings.max_photo_bytes + 1
+        front_b = await front.read(lim)
+        angles = {"left": await left.read(lim), "right": await right.read(lim), "up": await up.read(lim), "down": await down.read(lim)}
+        _, front_face, faces = await _check_scan(front_b, angles, None, guest_id=guest["id"])
+        items = [("front", front_face.embedding, front_face.det_score)] + [(a, faces[a].embedding, faces[a].det_score) for a in SCAN_ANGLES]
+        store_guest_faces(db, guest["id"], items, clock())
+        return _visitor_call(visitors.face_registered, rid, guest, ["front", *SCAN_ANGLES])
+
+    # ------------------------------------------------------------ guests (homeowner)
+    @app.get("/api/guests", dependencies=[Depends(require_reader)])
+    def list_guests_route():
+        return {"items": visitors.guests()}
+
+    @app.get("/api/guests/requests", dependencies=[Depends(require_reader)])
+    def list_visitor_requests(state: str = Query("pending", pattern="^(pending|open|all)$"), limit: int = Query(50, ge=1, le=200)):
+        states = {"pending": ("verified",), "open": ("otp_sent", "otp_failed", "verified", "approved"), "all": None}[state]
+        items = [r for r in visitors.requests(states, limit) if state != "pending" or r["kind"] == "register"]
+        return {"items": items}
+
+    @app.post("/api/guests/requests/{rid}/approve", dependencies=[Depends(require_admin)])
+    def approve_visitor(rid: int, body: dict):
+        """Approve a verified first-time visitor: creates the guest with the chosen permission. With admit_now, AccessEngine
+        records a MANUAL ALLOW (needs Manual Override on) and opens the door through the normal path."""
+        if not isinstance(body, dict) or set(body) - {"access_mode", "valid_from", "valid_until", "schedule", "admit_now", "note"}:
+            raise HTTPException(422, "fields: access_mode, valid_from, valid_until, schedule, admit_now, note")
+        return _visitor_call(visitors.approve, rid, "homeowner", body)
+
+    @app.post("/api/guests/requests/{rid}/reject", dependencies=[Depends(require_admin)])
+    def reject_visitor(rid: int, body: Optional[dict] = None):
+        return _visitor_call(visitors.reject, rid, "homeowner", (body or {}).get("note"))
+
+    @app.get("/api/guests/{gid}", dependencies=[Depends(require_reader)])
+    def get_guest_route(gid: int):
+        return _visitor_call(visitors.guest_view, gid)
+
+    @app.patch("/api/guests/{gid}", dependencies=[Depends(require_admin)])
+    def update_guest_route(gid: int, body: dict):
+        return _visitor_call(visitors.update_permission, gid, "homeowner", body or {})
+
+    @app.post("/api/guests/{gid}/{action}", dependencies=[Depends(require_admin)])
+    def guest_status_route(gid: int, action: str, body: Optional[dict] = None):
+        if action not in ("deactivate", "reactivate", "revoke"):
+            raise HTTPException(404, "not found")
+        return _visitor_call(visitors.set_status, gid, "homeowner", action, (body or {}).get("reason"))
+
+    @app.delete("/api/guests/{gid}/faces", dependencies=[Depends(require_admin)])
+    def delete_guest_faces_route(gid: int):
+        return _visitor_call(visitors.delete_faces, gid, "homeowner")
 
     # ------------------------------------------------------------ access decisions
     @app.get("/api/access/decisions", dependencies=[Depends(require_reader)])
     def list_decisions(limit: int = Query(50, ge=1, le=500), outcome: Optional[str] = None, pending_holds: bool = False,
-                       before_id: Optional[int] = None, since: Optional[float] = None, member_id: Optional[int] = None):
+                       before_id: Optional[int] = None, since: Optional[float] = None, member_id: Optional[int] = None,
+                       guest_id: Optional[int] = None):
         sql, params = "SELECT * FROM access_decisions WHERE 1=1", []
         if member_id is not None:  # one member's access history (Access Management)
             sql += " AND member_id = ?"
             params.append(member_id)
+        if guest_id is not None:  # one guest's visits
+            sql += " AND guest_id = ?"
+            params.append(guest_id)
         if outcome:
             if outcome.upper() not in ("ALLOW", "DENY", "HOLD"):
                 raise HTTPException(422, "outcome must be ALLOW, DENY or HOLD")
@@ -1253,7 +1372,7 @@ def create_app(
     # ------------------------------------------------------------ analytics (read-only)
     @app.get("/api/analytics", dependencies=[Depends(require_reader)])
     def analytics_report(range: str = Query("7d", pattern=ANALYTICS_RANGE), from_ts: Optional[float] = None, to_ts: Optional[float] = None,  # noqa: A002
-                         member: Optional[str] = Query(None, pattern=r"^(unknown|manual|\d{1,12})$"),
+                         member: Optional[str] = Query(None, pattern=r"^(unknown|manual|guests|g?\d{1,12})$"),
                          outcome: Optional[str] = Query(None, pattern="^(allowed|denied|suspicious|hold)$"),
                          q: Optional[str] = Query(None, max_length=100)):
         return _analytics(range, from_ts, to_ts, member, outcome, q)
@@ -1270,7 +1389,7 @@ def create_app(
 
     @app.get("/api/analytics/export.csv", dependencies=[Depends(require_reader)])
     def analytics_export(range: str = Query("7d", pattern=ANALYTICS_RANGE), from_ts: Optional[float] = None, to_ts: Optional[float] = None,  # noqa: A002
-                         member: Optional[str] = Query(None, pattern=r"^(unknown|manual|\d{1,12})$"),
+                         member: Optional[str] = Query(None, pattern=r"^(unknown|manual|guests|g?\d{1,12})$"),
                      outcome: Optional[str] = Query(None, pattern="^(allowed|denied|suspicious|hold)$"), q: Optional[str] = Query(None, max_length=100)):
         body = analytics.report_csv(_analytics(range, from_ts, to_ts, member, outcome, q))
         name = f"analytics-{range}-{datetime.fromtimestamp(clock()).strftime('%Y%m%d-%H%M')}.csv"
@@ -1278,7 +1397,7 @@ def create_app(
 
     @app.get("/api/analytics/report.pdf", dependencies=[Depends(require_reader)])
     def analytics_pdf(range: str = Query("7d", pattern=ANALYTICS_RANGE), from_ts: Optional[float] = None, to_ts: Optional[float] = None,  # noqa: A002
-                      member: Optional[str] = Query(None, pattern=r"^(unknown|manual|\d{1,12})$"),
+                      member: Optional[str] = Query(None, pattern=r"^(unknown|manual|guests|g?\d{1,12})$"),
                      outcome: Optional[str] = Query(None, pattern="^(allowed|denied|suspicious|hold)$"), q: Optional[str] = Query(None, max_length=100)):
         r = _analytics(range, from_ts, to_ts, member, outcome, q)
         fmt = lambda t: datetime.fromtimestamp(t).strftime("%d %b %Y %H:%M") if t else "-"  # noqa: E731
@@ -1340,6 +1459,13 @@ def create_app(
                            "WHERE hold_state = 'pending' AND created_at > ?", (now - settings.policy.hold_timeout_s,))
             mem = db.one("SELECT COUNT(*) AS total, COALESCE(SUM(active), 0) AS active, "
                          "COALESCE(SUM(EXISTS (SELECT 1 FROM face_embeddings f WHERE f.member_id = m.id)), 0) AS enrolled FROM members m")
+            gst = db.one("SELECT COUNT(*) AS total, COALESCE(SUM(status = 'active'), 0) AS active, "
+                         "COALESCE(SUM(EXISTS (SELECT 1 FROM guest_faces f WHERE f.guest_id = g.id)), 0) AS with_face FROM guests g")
+            gvis = db.one("SELECT COUNT(*) AS attempts, COALESCE(SUM(outcome = 'ALLOW'), 0) AS allowed, "
+                          "COALESCE(SUM(outcome = 'ALLOW' AND evidence = 'face'), 0) AS by_face, COALESCE(SUM(outcome = 'ALLOW' AND evidence = 'otp'), 0) AS by_code, "
+                          "MAX(created_at) AS last_at FROM access_decisions WHERE guest_id IS NOT NULL AND parent_id IS NULL AND created_at >= ?", (since,))
+            greq = db.one("SELECT COALESCE(SUM(state = 'verified' AND kind = 'register'), 0) AS awaiting, "
+                          "COALESCE(SUM(kind = 'register' AND created_at >= ?), 0) AS new_requests FROM visitor_requests", (since,))
         except Exception:
             log.exception("dashboard summary: database query failed")
             raise HTTPException(503, "database unavailable")
@@ -1354,6 +1480,10 @@ def create_app(
                        "camera": sum(v for k, v in mon.items() if str(k).startswith("tamper_")), "untrusted_context": mon.get("untrusted_context", 0)},
             "pending_holds": {"count": holds["n"], "oldest_at": holds["oldest"]},
             "members": {"total": mem["total"], "active": mem["active"], "enrolled": mem["enrolled"]},
+            # guests: registered, with face data, entries in the range (automatic by face / by one-time code), waiting for approval
+            "guests": {"total": gst["total"], "active": gst["active"], "with_face": gst["with_face"], "attempts": gvis["attempts"],
+                       "allowed": gvis["allowed"], "by_face": gvis["by_face"], "by_code": gvis["by_code"], "last_at": gvis["last_at"],
+                       "awaiting_approval": greq["awaiting"], "new_requests": greq["new_requests"]},
             "camera": {"connected": bool(sessions), "sessions": len(sessions),
                        "streaming": bool(last_frame and now - last_frame < LIVE_FRAME_S), "last_frame_at": last_frame,
                        "label": sessions[0]["label"] if sessions else None},

@@ -63,7 +63,7 @@ def report(db: Database, rng: str, now: float, local: Callable[[float], datetime
     """rng: 24h | 7d | 30d | all | custom (then window = (since, until), checked by the caller).
 
     Filters (all optional, applied to the attempts; alerts and monitoring figures stay period-wide):
-    member: a member id, "unknown" (unknown faces) or "manual" (manual overrides);
+    member: a member id, "g<guest id>", "guests" (all guests), "unknown" (unknown faces) or "manual" (manual overrides);
     outcome: allowed | denied | suspicious | hold (the final outcome categories); q: text in the reason or name.
     """
     first = db.one("SELECT MIN(created_at) AS t FROM access_decisions")["t"]
@@ -93,13 +93,18 @@ def report(db: Database, rng: str, now: float, local: Callable[[float], datetime
                 return False
             if member == "unknown" and not unknown_face(r):
                 return False
+            if member == "guests" and r.get("guest_id") is None and not r.get("guest_name"):
+                return False
             if member == "manual" and r["kind"] != "MANUAL":
                 return False
-            if member and member not in ("unknown", "manual") and str(r["member_id"]) != member:
+            if member and member.startswith("g") and member[1:].isdigit():
+                if str(r.get("guest_id")) != member[1:]:
+                    return False
+            elif member and member not in ("unknown", "manual", "guests") and str(r["member_id"]) != member:
                 return False
             if outcome and classify(r) != cat_key[outcome]:
                 return False
-            if needle and needle not in f"{r['member_name'] or ''} {reasons.get(r['id'], {}).get('reason', '')}".lower():
+            if needle and needle not in f"{r['member_name'] or ''} {r.get('guest_name') or ''} {reasons.get(r['id'], {}).get('reason', '')}".lower():
                 return False
             return True
 
@@ -113,6 +118,7 @@ def report(db: Database, rng: str, now: float, local: Callable[[float], datetime
     holds = {"raised": 0, "approved": 0, "denied": 0, "expired": 0, "superseded": 0, "pending": 0}
     people: dict[str, dict] = {}
     names = {m["id"]: m["name"] for m in db.query("SELECT id, name FROM members")}
+    gnames = {g["id"]: g["name"] for g in db.query("SELECT id, name FROM guests")}
 
     for r in rows:
         if superseded(r):  # replaced by newer evidence for the same face, which is counted as its own attempt
@@ -139,7 +145,11 @@ def report(db: Database, rng: str, now: float, local: Callable[[float], datetime
                 holds["superseded"] += 1  # a newer camera decision for the same face replaced it
         # who the attempt was by
         uncertain = r["outcome"] == "HOLD" and str(extra.get("reason", "")).startswith("recognition uncertain")
-        if r["kind"] == "MANUAL":
+        if r.get("guest_id") is not None or r.get("guest_name"):
+            gid = r.get("guest_id")
+            key, kind, mid = (f"g{gid}" if gid is not None else f"removed-guest:{r['guest_name']}"), "guest", None
+            name = f"{gnames.get(gid) or r.get('guest_name') or f'Guest #{gid}'} (guest)"
+        elif r["kind"] == "MANUAL":
             key, kind, mid, name = "manual", "manual", None, "Manual override"
         elif unknown_face(r):
             key, kind, mid, name = "unknown", "unknown", None, "Unknown visitors"
@@ -152,7 +162,8 @@ def report(db: Database, rng: str, now: float, local: Callable[[float], datetime
             mid = r["member_id"]
             key, kind = f"m{mid}", "member"
             name = names.get(mid) or (f"{r['member_name']} (removed)" if r["member_name"] else f"Member #{mid} (removed)")
-        p = people.setdefault(key, {"key": key, "kind": kind, "member_id": mid, "name": name, **_zero(), "last_at": None})
+        p = people.setdefault(key, {"key": key, "kind": kind, "member_id": mid, "guest_id": r.get("guest_id") if kind == "guest" else None,
+                                    "name": name, **_zero(), "last_at": None})
         p["total"] += 1
         p[cat] += 1
         p["last_at"] = r["created_at"]
@@ -165,7 +176,7 @@ def report(db: Database, rng: str, now: float, local: Callable[[float], datetime
         if a["severity"] == "critical":
             trend[i]["alerts_high"] += 1
 
-    order = {"member": 0, "uncertain": 1, "unknown": 2, "manual": 3}
+    order = {"member": 0, "guest": 1, "uncertain": 2, "unknown": 3, "manual": 4}
     members = sorted(people.values(), key=lambda p: (order[p["kind"]], -p["total"], p["name"]))
     previous = None
     if rng != "all":
@@ -180,6 +191,7 @@ def report(db: Database, rng: str, now: float, local: Callable[[float], datetime
                    "medium": sum(1 for a in alerts if a["severity"] == "warning")},
         "filters": {"member": member, "outcome": outcome, "q": q or None},
         "unknown_visitors": _unknown_summary(rows, trend, starts),
+        "guests": _guest_summary(db, rows, count_since, now),
         **monitoring_stats(db, count_since, now),
     }
 
@@ -201,6 +213,29 @@ def _unknown_summary(rows: list[dict], trend: list[dict], starts: list[float]) -
             "by_bucket": [{"start": trend[i]["start"], "visits": n} for i, n in enumerate(per)]}
 
 
+def _guest_summary(db: Database, rows: list[dict], since: float, until: float) -> dict:
+    """First-time visitors vs returning registered guests, from visitor requests and the guest decisions in the window.
+
+    first_time_visitors: phone numbers that started a first-visit request (each counted once).
+    returning_guests:    registered guests who had an AccessEngine decision in the window after the visit they were approved on
+                         (entries by face or one-time code; the homeowner's admit-on-approval entry is the first visit).
+    attempts / allowed / denied / hold: guest decisions (same counting as the other figures); by_face / by_code: ALLOWs by evidence.
+    """
+    req = db.one("SELECT COUNT(DISTINCT phone) AS first_time, COALESCE(SUM(state IN ('approved','admitted')), 0) AS approved, "
+                 "COALESCE(SUM(state = 'rejected'), 0) AS rejected, COALESCE(SUM(state = 'verified'), 0) AS awaiting "
+                 "FROM visitor_requests WHERE kind = 'register' AND created_at >= ? AND created_at <= ?", (since, until))
+    g = [r for r in rows if not superseded(r) and (r.get("guest_id") is not None or r.get("guest_name"))]
+    counts = {"authorized": 0, "denied": 0, "suspicious": 0, "hold": 0}
+    for r in g:
+        counts[classify(r)] += 1
+    returning = {r["guest_id"] for r in g if r.get("evidence") in ("face", "otp") and r.get("guest_id") is not None}
+    return {"first_time_visitors": req["first_time"] or 0, "approved": req["approved"], "rejected": req["rejected"],
+            "awaiting_approval": req["awaiting"], "returning_guests": len(returning), "attempts": len(g),
+            "allowed": counts["authorized"], "denied": counts["denied"], "hold": counts["hold"],
+            "by_face": sum(1 for r in g if classify(r) == "authorized" and r.get("evidence") == "face"),
+            "by_code": sum(1 for r in g if classify(r) == "authorized" and r.get("evidence") == "otp")}
+
+
 def monitoring_stats(db: Database, since: float, until: float) -> dict:
     """Tampering, camera and recognition figures for the same window, from recorded events and decisions."""
     w = (since, until)
@@ -214,11 +249,11 @@ def monitoring_stats(db: Database, since: float, until: float) -> dict:
     cam = db.one("SELECT SUM(type = 'camera_connected') AS sessions, SUM(type = 'camera_disconnected') AS disconnects, "
                  "COALESCE(SUM(CASE WHEN type = 'camera_disconnected' THEN json_extract(data_json, '$.frames') END), 0) AS frames "
                  "FROM events WHERE type IN ('camera_connected', 'camera_disconnected') AND created_at >= ? AND created_at <= ?", w)
-    rec = db.one("SELECT SUM(kind = 'AUTO' AND outcome = 'ALLOW') AS recognized, "
+    rec = db.one("SELECT SUM(kind = 'AUTO' AND outcome = 'ALLOW' AND IFNULL(evidence, 'face') = 'face') AS recognized, "
                  "SUM(kind = 'AUTO' AND outcome = 'HOLD' AND reason LIKE 'recognition uncertain%') AS uncertain, "
-                 "SUM(kind = 'AUTO' AND outcome = 'DENY' AND member_id IS NULL AND member_name IS NULL) AS unknown, "
-                 "AVG(CASE WHEN kind = 'AUTO' AND outcome = 'ALLOW' THEN similarity END) AS avg_match, "
-                 "MIN(CASE WHEN kind = 'AUTO' AND outcome = 'ALLOW' THEN similarity END) AS min_match "
+                 "SUM(kind = 'AUTO' AND outcome = 'DENY' AND member_id IS NULL AND member_name IS NULL AND guest_id IS NULL AND guest_name IS NULL) AS unknown, "
+                 "AVG(CASE WHEN kind = 'AUTO' AND outcome = 'ALLOW' AND IFNULL(evidence, 'face') = 'face' THEN similarity END) AS avg_match, "
+                 "MIN(CASE WHEN kind = 'AUTO' AND outcome = 'ALLOW' AND IFNULL(evidence, 'face') = 'face' THEN similarity END) AS min_match "
                  "FROM access_decisions WHERE parent_id IS NULL AND created_at >= ? AND created_at <= ?", w)
     faces = (rec["recognized"] or 0) + (rec["uncertain"] or 0) + (rec["unknown"] or 0)
     camera_tamper = sum(v for k, v in mon.items() if str(k).startswith("tamper_"))

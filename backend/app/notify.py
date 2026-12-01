@@ -282,6 +282,39 @@ class Notifier:
                 return {"status": "duplicate", "channel": None}  # this alert was already sent or is being sent
         return self._send(job_id, event_id, text, self._attempts(), [], attempt)
 
+    # --- one-time codes for visitors (SMS to the visitor's own number)
+    @property
+    def otp_configured(self) -> bool:
+        s = self.s
+        return bool(s.twilio_account_sid and s.twilio_auth_token and s.twilio_sms_from)
+
+    def send_otp(self, to: str, text: str, request_id: int) -> dict:
+        """Send a visitor's one-time code by SMS, now, on the calling thread.
+
+        Unlike alerts, nothing is queued, retried or stored: the text holds the code, so it is never written to
+        notification_jobs, the notification log or an event, and Twilio's reply (which echoes the body) is not kept.
+        Only the outcome is recorded, with the number masked. Returns {"ok": bool, "detail": str}.
+        """
+        masked = to[:3] + "•" * max(0, len(to) - 6) + to[-3:]
+        if not self.otp_configured:
+            self._record(None, "sms", "not_configured", f"visitor code for request #{request_id} to {masked} not sent: "
+                         "TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN and TWILIO_SMS_FROM are needed")
+            return {"ok": False, "detail": "SMS is not configured on this system (Twilio account, token and SMS number)"}
+        try:
+            status, body = self.transport(f"{self._base()}/Messages.json", {"From": self.s.twilio_sms_from, "To": to, "Body": text}, self._auth())
+        except Exception as e:  # network error: not retried (a retry could deliver two different codes)
+            self._record(None, "sms", "failed", f"visitor code for request #{request_id} to {masked}: network error {type(e).__name__}")
+            return {"ok": False, "detail": "the SMS service could not be reached"}
+        info = _json(body)
+        tw = str(info.get("status") or "").lower()
+        if not 200 <= status < 300 or tw in FAILED:
+            code = info.get("code")
+            self._record(None, "sms", "failed", f"visitor code for request #{request_id} to {masked}: HTTP {status}"
+                         + (f", Twilio error {code}" if isinstance(code, int) else ""))
+            return {"ok": False, "detail": f"the SMS was refused (HTTP {status}" + (f", Twilio error {code}" if isinstance(code, int) else "") + ")"}
+        self._record(None, "sms", "accepted", f"visitor code for request #{request_id} to {masked} accepted by Twilio ({tw or 'queued'})")
+        return {"ok": True, "detail": "sent"}
+
     def callback_url(self) -> str | None:
         """Where Twilio posts status updates (only with an https address Twilio can reach)."""
         return f"{self.s.public_base_url}/api/notifications/twilio-status" if self.s.public_base_url else None

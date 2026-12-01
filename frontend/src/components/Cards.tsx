@@ -306,8 +306,10 @@ export function SystemTiles({ s, err }: { s: DashboardSummaryDto | null; err: Lo
   const relock = s?.door.state === "UNLOCKED" && s.door.unlocked_until ? `Relocks at ${time(s.door.unlocked_until)}` : null;
   return (
     <div class="dash-tiles grid grid-cols-4 gap-8" data-testid="dash-tiles">
-      <Tile icon="users" label="Family members" testid="dash-members" to="access-management"
-        value={s ? String(s.members.total) : "–"} sub={s ? `${s.members.enrolled} enrolled · ${s.members.total - s.members.active} inactive` : none} />
+      <Tile icon="users" label="Family members & guests" testid="dash-members" to="access-management"
+        value={s ? String(s.members.total) : "–"} tone={s?.guests?.awaiting_approval ? "warn" : undefined}
+        sub={s ? (s.guests?.awaiting_approval ? `${s.guests.awaiting_approval} visitor${s.guests.awaiting_approval === 1 ? "" : "s"} waiting for approval`
+          : `${s.members.enrolled} enrolled · ${s.guests?.active ?? 0} guest${s.guests?.active === 1 ? "" : "s"}${s.guests?.allowed ? ` · ${s.guests.allowed} guest entr${s.guests.allowed === 1 ? "y" : "ies"}` : ""}`) : none} />
       <Tile icon={s?.camera.connected ? "video" : "cameraOff"} label="Camera" testid="dash-camera" to="live-monitoring"
         value={s ? (s.camera.connected ? (s.camera.streaming ? "Streaming" : "Connected") : "Disconnected") : "–"}
         tone={s ? (s.camera.streaming ? "ok" : "warn") : undefined}
