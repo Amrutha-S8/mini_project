@@ -1519,7 +1519,96 @@ def create_app(
             log.warning("rejected a Twilio status callback with a missing or invalid signature from %s", _client(request))
             raise HTTPException(403, "invalid signature")
         result = await run_in_threadpool(notifier.handle_status_callback, form)
+        if result == "unknown message":  # maybe a visitor's code SMS (not an alert job)
+            from .notify import explain as _explain
+
+            code = form.get("ErrorCode")
+            err = f"Twilio error {code}: {_explain(code) or 'see the Twilio error list'}" if code else None
+            if await run_in_threadpool(visitors.otp_callback, str(form.get("MessageSid") or ""),
+                                       str(form.get("MessageStatus") or form.get("SmsStatus") or "").lower(), err):
+                result = "visitor code"
         return {"ok": True, "result": result}
+
+    # ---- Twilio set-up from Settings. The Auth Token is write-only: never returned, logged or put in an event.
+    _SID, _TOKEN, _HX = re.compile(r"^AC[0-9a-f]{32}$"), re.compile(r"^[0-9a-f]{32}$"), re.compile(r"^HX[0-9a-f]{32}$")
+    _E164 = re.compile(r"^\+[1-9]\d{7,14}$")
+
+    def _notify_view() -> dict:
+        s = settings
+        return {
+            "account_sid": (s.twilio_account_sid[:2] + "…" + s.twilio_account_sid[-4:]) if s.twilio_account_sid else None,
+            "auth_token_set": bool(s.twilio_auth_token),
+            "sms_from": s.twilio_sms_from, "whatsapp_from": s.twilio_whatsapp_from,  # sender numbers are public
+            "homeowner_phone": mask_phone(s.homeowner_phone), "whatsapp_content_sid": s.twilio_whatsapp_content_sid,
+            "channel": s.notify_channel, "channels": notifier.channels(), "missing": notifier.missing(),
+            "callbacks": bool(s.public_base_url), "persisted_to": ".env" if s.env_file else None,
+            "alerts": alert_prefs.get().to_dict(),
+            "latest_error": notifier.latest_error(), "last_delivery": notifier.last_delivery(),
+        }
+
+    @app.get("/api/notifications/config", dependencies=[Depends(require_admin)])
+    def get_notify_config():
+        return _notify_view()
+
+    @app.put("/api/notifications/config", dependencies=[Depends(require_admin)])
+    def set_notify_config(body: dict):
+        """Twilio values from Settings, saved to backend/.env and applied at once. Omitted field = keep, "" = clear."""
+        nonlocal settings
+        fields = {"account_sid": "twilio_account_sid", "auth_token": "twilio_auth_token", "sms_from": "twilio_sms_from",
+                  "whatsapp_from": "twilio_whatsapp_from", "homeowner_phone": "homeowner_phone",
+                  "whatsapp_content_sid": "twilio_whatsapp_content_sid", "channel": "notify_channel"}
+        if not isinstance(body, dict) or set(body) - set(fields):
+            raise HTTPException(422, f"fields: {', '.join(fields)}")
+        new = {}
+        for k, v in body.items():
+            if v is None:
+                continue
+            if not isinstance(v, str) or len(v) > 80 or any(c in v for c in "\r\n"):
+                raise HTTPException(422, f"{k} must be one line of text")
+            v = re.sub(r"[\s().-]", "", v) if k in ("sms_from", "whatsapp_from", "homeowner_phone") else v.strip()
+            if k == "whatsapp_from" and v.lower().startswith("whatsapp:"):
+                v = v[len("whatsapp:"):]
+            if v and ((k == "account_sid" and not _SID.match(v)) or (k == "auth_token" and not _TOKEN.match(v))
+                      or (k in ("sms_from", "whatsapp_from", "homeowner_phone") and not _E164.match(v))
+                      or (k == "whatsapp_content_sid" and not _HX.match(v))):
+                raise HTTPException(422, {"account_sid": "Account SID must be AC followed by 32 hex characters",
+                                          "auth_token": "Auth Token must be 32 hex characters (Twilio Console > Account info)",
+                                          "whatsapp_content_sid": "template Content SID must be HX followed by 32 hex characters"}
+                                    .get(k, f"{k} must be an international number: + and country code, e.g. +919812345678"))
+            if k == "channel" and v not in ("whatsapp_then_sms", "whatsapp", "sms"):
+                raise HTTPException(422, "channel must be whatsapp_then_sms, whatsapp or sms")
+            new[fields[k]] = v or (None if k != "channel" else "whatsapp_then_sms")
+        updated = replace(settings, **new)
+        if settings.env_file and new:
+            env = {"twilio_account_sid": "TWILIO_ACCOUNT_SID", "twilio_auth_token": "TWILIO_AUTH_TOKEN", "twilio_sms_from": "TWILIO_SMS_FROM",
+                   "twilio_whatsapp_from": "TWILIO_WHATSAPP_FROM", "homeowner_phone": "HOMEOWNER_PHONE",
+                   "twilio_whatsapp_content_sid": "TWILIO_WHATSAPP_CONTENT_SID", "notify_channel": "SHS_NOTIFY_CHANNEL"}
+            update_env_file(settings.env_file, {env[f]: getattr(updated, f) or "" for f in new})
+        settings = updated
+        app.state.settings = updated
+        notifier.s = updated
+        visitors.s = updated
+        events.emit("settings", "info", "WhatsApp/SMS settings changed: " + ", ".join(sorted(k for k in body if body[k] is not None)),
+                    data={"key": "notifications", "fields": sorted(k for k in body if body[k] is not None)})  # names only, never values
+        return _notify_view()
+
+    @app.post("/api/notifications/diagnose", dependencies=[Depends(require_admin)])
+    def notify_diagnose():
+        """Read-only checks with the real Twilio API: credentials, trial limits, sender numbers, sandbox, recent errors."""
+        from .notify_diag import diagnose
+
+        return diagnose(settings, notifier.transport, db)
+
+    @app.post("/api/notifications/test/{channel}", dependencies=[Depends(require_admin)])
+    def notification_test_channel(channel: str):
+        if channel not in ("sms", "whatsapp"):
+            raise HTTPException(404, "channel must be sms or whatsapp")
+        text = f"Smart Home Security: test {'SMS' if channel == 'sms' else 'WhatsApp'} message ({datetime.fromtimestamp(clock()).strftime('%d %b %H:%M')})."
+        return notifier.send_test(channel, text)
+
+    @app.get("/api/notifications/history", dependencies=[Depends(require_admin)])
+    def notification_history(limit: int = Query(30, ge=1, le=200)):
+        return {"items": notifier.history(limit), "latest_error": notifier.latest_error()}
 
     @app.post("/api/notifications/test", dependencies=[Depends(require_admin)])
     def notification_test(body: Optional[TestNotification] = None):
@@ -1635,14 +1724,29 @@ def create_app(
             return
         await ws.accept()
         q = events.subscribe()
+        # wait for the next event OR the browser going away: waiting only on the queue never noticed a closed tab while no
+        # events came, which left the handler (and a backend shutdown) waiting forever
+        recv = asyncio.ensure_future(ws.receive())
+        get: Optional[asyncio.Future] = None
         try:
             await ws.send_json({"type": "hello", "version": API_VERSION})
             while True:
-                ev = await q.get()
-                await ws.send_json({"type": "event", "event": ev})
+                get = asyncio.ensure_future(q.get())
+                done, _ = await asyncio.wait({get, recv}, return_when=asyncio.FIRST_COMPLETED)
+                if recv in done:
+                    if recv.result().get("type") == "websocket.disconnect":
+                        break
+                    recv = asyncio.ensure_future(ws.receive())  # the client sent something: ignored
+                if get in done:
+                    await ws.send_json({"type": "event", "event": get.result()})
+                else:
+                    get.cancel()
         except (WebSocketDisconnect, RuntimeError):
             pass
         finally:
+            for t in (recv, get):
+                if t is not None and not t.done():
+                    t.cancel()
             events.unsubscribe(q)
 
     @app.websocket("/ws/camera")

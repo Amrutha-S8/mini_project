@@ -245,9 +245,14 @@ def test_wrong_visitor_token_cannot_read_or_continue_a_request(client, tw):
 def test_sms_failure_is_reported_and_the_code_withdrawn(client, tw):
     tw.refuse = True
     r = start(client)
-    assert r.status_code == 503 and "could not be sent" in msg(r)
-    rid = r.json()["detail"]["request"]["id"]
+    req, token = r.json()["request"], r.json()["token"]
+    assert r.status_code == 201 and req["state"] == "otp_failed" and "refused" in req["code_delivery"] and req["code"] is None
+    rid = req["id"]
     assert client.app_state.db.one("SELECT COUNT(*) AS n FROM otp_codes WHERE request_id = ? AND state = 'active'", (rid,))["n"] == 0
+    assert verify(client, rid, token, "123456").status_code == 409  # nothing to verify
+    tw.refuse = False
+    client.clock.advance(61)
+    assert client.post(f"/api/visitors/{rid}/resend", headers=vt(token)).json()["state"] == "otp_sent"  # safe resend after the cooldown
 
 
 def test_bad_input_is_refused(client):
@@ -316,7 +321,7 @@ def test_guest_consents_and_face_is_registered(client, tw):
     assert client.app_state.gallery.guest_faces() == 5
     assert client.get(f"/api/visitors/{rid}", headers=vt(token)).json()["face_registration"]["reason"] == "face already registered"
     steps = [(e["data"] or {}).get("step") for e in client.get("/api/security/events?category=guests&range=24h", headers=ADMIN).json()["items"]]
-    for s in ("requested", "code_sent", "verified", "approved", "consent_given", "face_registered"):
+    for s in ("requested", "code_sent", "approval_needed", "approved", "consent_given", "face_registered"):
         assert s in steps, s
 
 
@@ -380,7 +385,11 @@ def test_demo_first_visit_then_returning_guest_enters_by_face(client, tw):
     assert d["outcome"] == "ALLOW" and d["kind"] == "AUTO" and d["guest_id"] == gid and d["evidence"] == "face"
     assert d["actor"] == "access-engine" and "Priya Visitor (guest) recognized" in d["reason"]
     assert door(client) == "UNLOCKED"
-    assert len(tw.sent) == sms_before  # no one-time code sent
+    client.app_state.notifier.drain()
+    new = tw.sent[sms_before:]
+    assert not [m for m in new if m["To"] == PHONE]  # no one-time code sent to the guest
+    assert [m["Body"] for m in new if m["To"] == "+919800000001"] == [m["Body"] for m in new]  # only the homeowner's alert
+    assert any("access GRANTED to Priya Visitor (guest) by face" in m["Body"] for m in new)
     assert client.app_state.db.one("SELECT COUNT(*) AS n FROM visitor_requests")["n"] == requests_before  # no new request
     assert client.get("/api/guests/requests", headers=ADMIN).json()["items"] == []  # no approval asked
     # recorded before the door opened, and the door log points at that decision

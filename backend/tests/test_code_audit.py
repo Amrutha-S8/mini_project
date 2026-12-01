@@ -214,7 +214,7 @@ def test_sms_fallback_never_resends_whatsapp_after_an_ambiguous_whatsapp_error(s
     e = ev.emit("system", "warning", "test")
     assert n.send_now(e["id"], "alert")["status"] == "failed"
     assert [x[1]["To"] for x in t.calls] == ["whatsapp:+919800000000", "+919800000000"]  # was a second WhatsApp
-    assert db.one("SELECT tried FROM notification_jobs")["tried"] == "whatsapp,sms"
+    assert db.one("SELECT tried FROM notification_jobs ORDER BY id DESC LIMIT 1")["tried"] == "whatsapp,sms"  # the job send_now made
 
 
 def test_an_internal_error_while_sending_does_not_strand_the_job(settings, clock, monkeypatch):

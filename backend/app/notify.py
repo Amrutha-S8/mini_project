@@ -56,6 +56,66 @@ def twilio_transport(url: str, form: dict | None, auth: tuple[str, str]) -> tupl
 
 RETRY_DELAYS_S = (30.0, 120.0, 300.0)  # after a send that never reached Twilio
 
+# Twilio error codes seen when messages do not arrive, in words the homeowner can act on.
+# https://www.twilio.com/docs/api/errors
+TWILIO_ERRORS = {
+    20003: "Twilio rejected the Account SID / Auth Token (wrong or rotated credentials)",
+    20404: "Twilio could not find this resource: check the Account SID",
+    21211: "the destination number is not a valid phone number (use +country code, e.g. +919812345678)",
+    21212: "the sender number is not valid",
+    21408: "SMS to this country is not enabled: Twilio Console > Messaging > Settings > Geo permissions",
+    21606: "the SMS sender number is not an SMS-capable number in this Twilio account",
+    21608: "trial account: the destination number is not verified (Twilio Console > Phone Numbers > Verified Caller IDs), or upgrade the account",
+    21610: "the recipient replied STOP to this sender; they must reply START to receive messages again",
+    21614: "the destination is not a mobile number",
+    21659: "the sender is not a Twilio phone number in this account",
+    30003: "the phone is switched off or unreachable",
+    30004: "the message was blocked by the recipient or their carrier",
+    30005: "the destination number is unknown or no longer active",
+    30006: "the destination is a landline or the carrier cannot deliver SMS",
+    30007: "the carrier filtered the message (spam filtering; for India, SMS to +91 numbers may need DLT-registered senders)",
+    30008: "the carrier could not deliver the message (unknown error from the carrier)",
+    30034: "US A2P 10DLC: the sender number is not registered for sending SMS in the US",
+    63003: "WhatsApp could not reach this number (is WhatsApp installed for it?)",
+    63007: "the WhatsApp sender is not set up in this Twilio account (TWILIO_WHATSAPP_FROM)",
+    63015: "WhatsApp sandbox: the homeowner's phone has not joined the sandbox (send 'join <code>' to the sandbox number first)",
+    63016: "WhatsApp only delivers free text within 24 h of the recipient's last message: set an approved template "
+           "(TWILIO_WHATSAPP_CONTENT_SID), or send any message to the WhatsApp sender to reopen the window",
+    63018: "the WhatsApp rate limit was reached; try again later",
+    63024: "the recipient is not a valid WhatsApp user",
+}
+
+
+# system events that are important failures (others, e.g. "backup downloaded", only appear in the app)
+SYSTEM_ALERTS = ("Face recognition unavailable", "Too many wrong admin tokens", "Database restore", "Database unavailable")
+
+
+def explain(code) -> str | None:
+    try:
+        return TWILIO_ERRORS.get(int(code)) if code not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
+
+
+# notification_jobs.state -> what the homeowner sees (delivery is only claimed when Twilio confirms it)
+STATUS_LABEL = {
+    "pending": "Pending (waiting to be sent)",
+    "retrying": "Retrying (Twilio not reached; a new attempt is scheduled)",
+    "sending": "Sending to Twilio",
+    "queued": "Sent to Twilio: accepted and queued, delivery not confirmed yet",
+    "sent": "Sent by Twilio to the carrier / WhatsApp, delivery not confirmed",
+    "delivered": "Delivered (confirmed by Twilio)",
+    "failed": "Failed",
+    "interrupted": "Not confirmed: the backend stopped while sending (not resent)",
+}
+
+
+def job_status(j: dict) -> str:
+    st = j["state"]
+    if st == "pending":
+        return "retrying" if j.get("attempt") else "pending"
+    return {"awaiting": "queued"}.get(st, st)
+
 
 class SendError(Exception):
     """Transport failure with a safe-to-retry flag (True only when the request certainly did not reach Twilio)."""
@@ -108,6 +168,10 @@ class Notifier:
 
     def channels(self) -> dict:
         return {"whatsapp": self.whatsapp_configured, "sms": self.sms_configured}
+
+    def ready(self) -> bool:
+        """At least one channel that the chosen mode uses is configured."""
+        return bool(self._attempts())
 
     def missing(self) -> dict:
         """Names of the .env variables each channel still needs. Names only, never values."""
@@ -183,20 +247,62 @@ class Notifier:
             who = (event.get("data") or {}).get("member_name") or "a person"
             text = f"Smart Home Security: access ON HOLD for {who} ({_fmt(event['created_at'])}). Review it in the app."
         elif (etype == "access_decision" and (event.get("data") or {}).get("outcome") == "ALLOW"
-              and (event.get("data") or {}).get("kind") == "MANUAL" and not (event.get("data") or {}).get("parent_id")):
+              and (event.get("data") or {}).get("kind") == "MANUAL" and not (event.get("data") or {}).get("parent_id")
+              and not (event.get("data") or {}).get("guest_id")):
             # a manual-override unlock is security-relevant even when the homeowner did it
             if not prefs.notify_manual_override:
                 return
             key = f"override:{event.get('decision_id')}"
             text = f"Smart Home Security: door unlocked by MANUAL OVERRIDE ({_fmt(event['created_at'])})."
+        elif etype == "security_alert" and (event.get("data") or {}).get("source") == "security-monitor":
+            # camera covered / frozen / interrupted, untrusted text in view (tampering indicators)
+            if not prefs.notify_tampering:
+                return
+            key = f"tamper:{event.get('camera_id')}:{(event.get('data') or {}).get('kind')}"
+            text = f"Smart Home Security TAMPER ALERT: {event['message']} ({_fmt(event['created_at'])})."
         elif etype == "security_alert" and (event.get("severity") == "critical" and prefs.security_alert_level in ("high", "medium")
                                              or event.get("severity") == "warning" and prefs.security_alert_level == "medium"):
             # analysis finding (critical = high, warning = medium), e.g. repeated failed attempts. Advisory: it cannot change access
             key = f"alert:{(event.get('data') or {}).get('fingerprint')}"
             text = f"Smart Home Security alert: {event['message']} ({_fmt(event['created_at'])})."
         else:
-            return
+            found = self._more(event, prefs)
+            if found is None:
+                return
+            key, text = found
         self._enqueue(key, event["id"], text)
+
+    def _more(self, event: dict, prefs) -> tuple[str, str] | None:
+        """Guest steps, access granted / denied and system failures. None = this event sends nothing."""
+        etype, d, at = event["type"], event.get("data") or {}, _fmt(event["created_at"])
+        step = d.get("step")
+        if etype in ("visitor", "guest") and prefs.notify_guests:
+            texts = {
+                "requested": f"Smart Home Security: new visitor at the door. {event['message']}. They are verifying their phone with a one-time code.",
+                "approval_needed": f"Smart Home Security: {event['message']}. Approve or reject in Access Management ({at}).",
+                "approved": f"Smart Home Security: {event['message']} ({at}).",
+                "rejected": f"Smart Home Security: {event['message']} ({at}).",
+                "code_failed": f"Smart Home Security: a visitor's one-time code could not be delivered. {event['message']} ({at}).",
+                "revoked": f"Smart Home Security: {event['message']} ({at}).",
+            }
+            if step in texts:
+                return f"{etype}:{step}:{d.get('request_id') or d.get('guest_id')}", texts[step]
+            return None
+        if etype == "access_decision":
+            out, kind = d.get("outcome"), d.get("kind")
+            who = d.get("member_name") or (f"{d['guest_name']} (guest)" if d.get("guest_name") else None)
+            if out == "ALLOW" and kind == "AUTO" and who and prefs.notify_access_granted:
+                how = {"otp": "one-time code", "face": "face"}.get(d.get("evidence") or "face", "face")
+                return f"allow:{d.get('member_id')}:{d.get('guest_id')}", f"Smart Home Security: access GRANTED to {who} by {how} ({at}). The door relocks automatically."
+            if out == "ALLOW" and kind == "MANUAL" and d.get("guest_id") and not d.get("parent_id") and prefs.notify_access_granted:
+                return f"admit:{d.get('id')}", f"Smart Home Security: approved visitor {who} let in ({at})."
+            if out == "DENY" and kind == "AUTO" and who and prefs.notify_access_denied:
+                # a known member or guest who may not enter now: unauthorised access attempt (unknown faces have their own alert)
+                return f"deny:{d.get('member_id')}:{d.get('guest_id')}", f"Smart Home Security: access DENIED to {who}: {d.get('reason')} ({at})."
+            return None
+        if (etype == "camera_error" or etype == "system" and event["message"].startswith(SYSTEM_ALERTS)) and prefs.notify_system:
+            return f"system:{hashlib.sha256(event['message'].encode()).hexdigest()[:12]}", f"Smart Home Security system problem: {event['message'][:300]} ({at})."
+        return None
 
     def request(self, key: str, event_id: int | None, text: str) -> bool:
         """Queue one message for a caller outside the event stream (the AI agent). The repeat limit applies.
@@ -223,8 +329,9 @@ class Notifier:
         return True
 
     # --- jobs (notification_jobs)
-    def _new_job(self, event_id, text, state: str = "sending", next_at: float | None = None) -> int | None:
-        dedupe = f"{event_id}:{hashlib.sha256(text.encode()).hexdigest()[:16]}" if event_id is not None else None
+    def _new_job(self, event_id, text, state: str = "sending", next_at: float | None = None, dedupe: str | None = None) -> int | None:
+        if dedupe is None:
+            dedupe = f"{event_id}:{hashlib.sha256(text.encode()).hexdigest()[:16]}" if event_id is not None else None
         now = self.clock()
         try:
             with self.db.tx() as c:
@@ -254,15 +361,54 @@ class Notifier:
     def pending_retries(self) -> int:
         return self.db.one("SELECT COUNT(*) AS n FROM notification_jobs WHERE state = 'pending' AND attempt > 0")["n"]
 
-    def _attempts(self, skip: str = "") -> list:
+    def _attempts(self, skip: str = "", only: str | None = None) -> list:
+        """Channels for one alert, in order. SHS_NOTIFY_CHANNEL: whatsapp_then_sms (SMS when WhatsApp fails), whatsapp, sms."""
+        mode = getattr(self.s, "notify_channel", "whatsapp_then_sms")
+        want = (only,) if only else {"whatsapp": ("whatsapp",), "sms": ("sms",)}.get(mode, ("whatsapp", "sms"))
         out = []
-        if self.whatsapp_configured and "whatsapp" not in skip:
+        if "whatsapp" in want and self.whatsapp_configured and "whatsapp" not in skip:
             out.append(("whatsapp", f"whatsapp:{self.s.twilio_whatsapp_from}", f"whatsapp:{self.s.homeowner_phone}"))
-        if self.sms_configured and "sms" not in skip:
+        if "sms" in want and self.sms_configured and "sms" not in skip:
             out.append(("sms", self.s.twilio_sms_from, self.s.homeowner_phone))
         return out
 
     # --- sending
+    def send_test(self, channel: str, text: str) -> dict:
+        """Settings > Test SMS / Test WhatsApp: one message on exactly that channel, no fallback and no timed retry.
+        The answer says only what Twilio has confirmed so far; the job's status is then updated by polling or callback."""
+        if channel not in ("sms", "whatsapp"):
+            raise ValueError("channel must be sms or whatsapp")
+        attempts = self._attempts(only=channel)
+        if not attempts:
+            missing = self.missing()[channel]
+            self._record(None, channel, "not_configured", f"test {channel} not sent: missing {', '.join(missing)}")
+            return {"status": "not_configured", "channel": channel, "missing": missing}
+        job_id = self._new_job(None, text, dedupe=f"test:{channel}:{time.time_ns()}")
+        res = self._send(job_id, None, text, attempts, [], attempt=len(RETRY_DELAYS_S))
+        j = self.job(job_id) or {}
+        return {**res, "job_id": job_id, "state": job_status(j) if j else None}
+
+    def history(self, limit: int = 30) -> list[dict]:
+        """Recent alerts with their delivery state, the channel Twilio accepted, and the last error explained.
+        Bodies are alert texts (never codes or credentials); the recipient is not included."""
+        rows = self.db.query("SELECT j.*, e.type AS event_type FROM notification_jobs j LEFT JOIN events e ON e.id = j.event_id "
+                             "ORDER BY j.id DESC LIMIT ?", (limit,))
+        out = []
+        for j in rows:
+            st = job_status(j)
+            out.append({"id": j["id"], "created_at": j["created_at"], "updated_at": j["updated_at"], "event_id": j["event_id"],
+                        "event_type": "test" if (j["dedupe"] or "").startswith("test:") else j["event_type"], "text": j["body"][:200],
+                        "status": st, "label": STATUS_LABEL.get(st, st), "channel": j["channel"], "tried": j["tried"] or "",
+                        "attempt": j["attempt"], "next_at": j["next_at"] if st == "retrying" else None,
+                        "error": j["last_error"], "sid_tail": (j["sid"] or "")[-6:] or None})
+        return out
+
+    def latest_error(self) -> dict | None:
+        # the provider's reason (channel sms / whatsapp), not the summary note recorded after it (channel 'none')
+        r = self.db.one("SELECT created_at, channel, status, detail FROM notifications WHERE status IN ('failed','not_configured') "
+                        "AND channel != 'none' ORDER BY id DESC LIMIT 1")
+        return dict(r) if r else None
+
     def send_now(self, event_id: int | None, text: str, attempt: int = 0, job_id: int | None = None) -> dict:
         """Send now (used by the worker and by POST /api/notifications/test).
 
@@ -301,7 +447,10 @@ class Notifier:
                          "TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN and TWILIO_SMS_FROM are needed")
             return {"ok": False, "detail": "SMS is not configured on this system (Twilio account, token and SMS number)"}
         try:
-            status, body = self.transport(f"{self._base()}/Messages.json", {"From": self.s.twilio_sms_from, "To": to, "Body": text}, self._auth())
+            form = {"From": self.s.twilio_sms_from, "To": to, "Body": text}
+            if self.callback_url():
+                form["StatusCallback"] = self.callback_url()
+            status, body = self.transport(f"{self._base()}/Messages.json", form, self._auth())
         except Exception as e:  # network error: not retried (a retry could deliver two different codes)
             self._record(None, "sms", "failed", f"visitor code for request #{request_id} to {masked}: network error {type(e).__name__}")
             return {"ok": False, "detail": "the SMS service could not be reached"}
@@ -313,7 +462,21 @@ class Notifier:
                          + (f", Twilio error {code}" if isinstance(code, int) else ""))
             return {"ok": False, "detail": f"the SMS was refused (HTTP {status}" + (f", Twilio error {code}" if isinstance(code, int) else "") + ")"}
         self._record(None, "sms", "accepted", f"visitor code for request #{request_id} to {masked} accepted by Twilio ({tw or 'queued'})")
-        return {"ok": True, "detail": "sent"}
+        sid = info.get("sid") if isinstance(info.get("sid"), str) and re.fullmatch(r"[A-Z]{2}[0-9a-f]{32}", info.get("sid")) else None
+        return {"ok": True, "detail": "accepted by Twilio", "sid": sid, "status": tw or "queued"}
+
+    def message_status(self, sid: str) -> tuple[str, str | None] | None:
+        """Twilio's current status and error explanation for one message. Only these two fields are read: the reply also
+        holds the message body (for a visitor code, the code), which is discarded."""
+        try:
+            status, body = self.transport(f"{self._base()}/Messages/{sid}.json", None, self._auth())
+        except Exception:
+            return None
+        if not 200 <= status < 300:
+            return None
+        info = _json(body)
+        code = info.get("error_code")
+        return str(info.get("status") or "").lower(), (f"Twilio error {code}: {explain(code) or 'see the Twilio error list'}" if code else None)
 
     def callback_url(self) -> str | None:
         """Where Twilio posts status updates (only with an https address Twilio can reach)."""
@@ -370,7 +533,9 @@ class Notifier:
             info = _json(body)
             tw = str(info.get("status") or "").lower()
             if not 200 <= status < 300 or tw in FAILED:
-                detail = self._redact(f"HTTP {status}: {body[:300]}" if status else f"network error: {body[:200]}")
+                why = explain(info.get("code") or info.get("error_code"))
+                raw = f"HTTP {status}" + (f", Twilio error {info.get('code') or info.get('error_code')}" if info.get("code") or info.get("error_code") else "")
+                detail = self._redact(f"{raw}: {why}" if why else (f"HTTP {status}: {body[:300]}" if status else f"network error: {body[:200]}"))
                 errors.append(f"{channel}: {detail}")
                 self._record(event_id, channel, "failed", detail)
                 if 200 <= status < 300:
@@ -442,9 +607,12 @@ class Notifier:
         if tw in FAILED:
             if not self._transition(job_id, ("awaiting", "sent"), "sending", where_sid=sid):
                 return {"status": self.job(job_id)["state"], "channel": channel}  # already handled: no second fallback
-            detail = self._redact(f"Twilio status {tw}" + (f", error {error_code}" if error_code else "") + f", message {sid} ({via})")
+            detail = self._redact(f"Twilio status {tw}" + (f", error {error_code}" if error_code else "") + f", message {sid} ({via})"
+                                  + (f": {explain(error_code)}" if explain(error_code) else ""))
             self._record(event_id, channel, "failed", detail)
-            rest = self._attempts(skip=j["tried"])  # WhatsApp failed after acceptance: try SMS (never the same channel again)
+            # WhatsApp failed after acceptance: try SMS (never the same channel again). A test message (no event) tests
+            # exactly one channel, so it never falls back.
+            rest = [] if (j.get("dedupe") or "").startswith("test:") else self._attempts(skip=j["tried"])
             if rest:
                 return self._send(job_id, event_id, text, rest, [f"{channel}: {detail}"], attempt=len(RETRY_DELAYS_S))  # no timed retry
             self._transition(job_id, ("sending",), "failed", last_error=detail)

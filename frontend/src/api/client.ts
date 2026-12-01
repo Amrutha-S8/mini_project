@@ -35,6 +35,11 @@ import type {
   GuestDto,
   GuestPermissionInput,
   ApproveResult,
+  NotifyConfigDto,
+  NotifyCheck,
+  ChannelTestResult,
+  NotifyHistoryItem,
+  NotifyRecord,
 } from "./types";
 import { declineReadPrompt, getAdminToken, readPromptDeclined, requestAdminToken, setAdminToken } from "./admin";
 
@@ -321,6 +326,13 @@ export const api = {
   streamTicket: (cameraId = "front-door") => admin<{ ticket: string; expires_at: number; url: string; live: boolean }>("POST", `/api/camera/stream-ticket?camera_id=${encodeURIComponent(cameraId)}`),
   lockDoor: () => admin<DoorDto>("POST", "/api/door/lock", { reason: "from Settings" }),
   testNotification: () => admin<TestNotificationResult>("POST", "/api/notifications/test"),
+  notifyConfig: () => admin<NotifyConfigDto>("GET", "/api/notifications/config"),
+  /** omitted = keep, "" = clear. The Auth Token is write-only: it is never returned. */
+  setNotifyConfig: (c: Partial<Record<"account_sid" | "auth_token" | "sms_from" | "whatsapp_from" | "homeowner_phone" | "whatsapp_content_sid" | "channel", string>>) =>
+    admin<NotifyConfigDto>("PUT", "/api/notifications/config", c),
+  notifyDiagnose: () => admin<{ checks: NotifyCheck[]; online: boolean }>("POST", "/api/notifications/diagnose"),
+  notifyTest: (channel: "sms" | "whatsapp") => admin<ChannelTestResult>("POST", `/api/notifications/test/${channel}`),
+  notifyHistory: () => admin<{ items: NotifyHistoryItem[]; latest_error: NotifyRecord | null }>("GET", "/api/notifications/history?limit=30"),
   systemHealth: (signal?: AbortSignal) => get<SystemHealthDto>("/api/system/health", signal),
   systemLogs: () => admin<SystemLogsDto>("GET", "/api/system/logs?limit=100"),
 

@@ -88,6 +88,8 @@ class Settings:
     homeowner_phone: str | None = None
     # approved WhatsApp template (Content SID, "HX..."); needed outside the 24-hour customer-service window
     twilio_whatsapp_content_sid: str | None = None
+    # which channel carries homeowner alerts: whatsapp_then_sms (default) | whatsapp | sms
+    notify_channel: str = "whatsapp_then_sms"
 
     max_photo_bytes: int = 5_000_000  # member profile / enrolment photos
 
@@ -171,10 +173,11 @@ def load_settings() -> Settings:
         snapshot_retention_days=_i("SHS_SNAPSHOT_RETENTION_DAYS", 30),
         twilio_account_sid=os.environ.get("TWILIO_ACCOUNT_SID") or None,
         twilio_auth_token=os.environ.get("TWILIO_AUTH_TOKEN") or None,
-        twilio_whatsapp_from=os.environ.get("TWILIO_WHATSAPP_FROM") or None,
+        twilio_whatsapp_from=_strip_whatsapp(os.environ.get("TWILIO_WHATSAPP_FROM")),
         twilio_sms_from=os.environ.get("TWILIO_SMS_FROM") or None,
         homeowner_phone=os.environ.get("HOMEOWNER_PHONE") or None,
         twilio_whatsapp_content_sid=(os.environ.get("TWILIO_WHATSAPP_CONTENT_SID") or "").strip() or None,
+        notify_channel=_channel(os.environ.get("SHS_NOTIFY_CHANNEL")),
         env_file=BACKEND_ROOT / ".env",
         llm_base_url=(os.environ.get("SHS_LLM_BASE_URL") or "").strip().rstrip("/") or None,
         llm_model=(os.environ.get("SHS_LLM_MODEL") or "").strip() or None,
@@ -194,6 +197,22 @@ def load_settings() -> Settings:
         visitor_host_hourly_limit=int(_bounded("SHS_VISITOR_HOST_HOURLY_LIMIT", 10, 1, 100)),
         visitor_approval_timeout_s=_bounded("SHS_VISITOR_APPROVAL_TIMEOUT_S", 1800.0, 60.0, 86400.0),
     )
+
+
+NOTIFY_CHANNELS = ("whatsapp_then_sms", "whatsapp", "sms")
+
+
+def _channel(v: str | None) -> str:
+    v = (v or "whatsapp_then_sms").strip().lower()
+    if v not in NOTIFY_CHANNELS:
+        raise ValueError(f"SHS_NOTIFY_CHANNEL must be one of {', '.join(NOTIFY_CHANNELS)}")
+    return v
+
+
+def _strip_whatsapp(v: str | None) -> str | None:
+    """'whatsapp:+14155238886' -> '+14155238886' (the code adds the prefix itself; a doubled prefix made every send fail)."""
+    v = (v or "").strip()
+    return (v[len("whatsapp:"):] if v.lower().startswith("whatsapp:") else v) or None
 
 
 def _bounded(name: str, default: float, lo: float, hi: float) -> float:

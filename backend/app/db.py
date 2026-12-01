@@ -295,6 +295,11 @@ class Database:
             if col not in have:
                 self._conn.execute(f"ALTER TABLE access_decisions ADD COLUMN {col} {decl}")
         self._conn.execute("CREATE INDEX IF NOT EXISTS ix_decisions_guest ON access_decisions(guest_id)")
+        # one-time code SMS: Twilio message id and its delivery state (queued / sent / delivered / failed: <reason>)
+        have = {r["name"] for r in self._conn.execute("PRAGMA table_info(visitor_requests)").fetchall()}
+        for col in ("otp_sid", "otp_delivery"):
+            if col not in have:
+                self._conn.execute(f"ALTER TABLE visitor_requests ADD COLUMN {col} TEXT")
 
     def close(self) -> None:
         with self._lock:

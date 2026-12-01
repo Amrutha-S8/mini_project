@@ -46,6 +46,11 @@ class AlertPrefsUpdate(BaseModel):
     notify_unknown_person: Optional[bool] = None
     notify_hold: Optional[bool] = None
     notify_manual_override: Optional[bool] = None
+    notify_guests: Optional[bool] = None
+    notify_access_granted: Optional[bool] = None
+    notify_access_denied: Optional[bool] = None
+    notify_tampering: Optional[bool] = None
+    notify_system: Optional[bool] = None
     security_alert_level: Optional[Literal["off", "high", "medium"]] = None
     cooldown_seconds: Optional[float] = Field(None, ge=30, le=3600)
 

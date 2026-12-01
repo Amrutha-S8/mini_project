@@ -105,7 +105,8 @@ try {
   who("nobody");
   check("The door relocked by itself", !!(await until(async () => (await api("/api/door")).state === "LOCKED", 10000)));
   await sleep(2500);
-  const smsBefore = outbox().length;
+  const toGuest = () => outbox().filter((m) => m.to === "+919812345678").length; // codes go only to the visitor's phone
+  const smsBefore = toGuest();
   const decisionsBefore = (await api("/api/access/decisions?limit=1")).items[0].id;
   who("guest_close"); // the same person, another day: a different picture of them
   const allow = await until(async () => (await api("/api/access/decisions?limit=5")).items.find((d) => d.id > decisionsBefore && d.guest_id === guest.id), 20000);
@@ -113,7 +114,9 @@ try {
   check("The virtual door opened", (await api("/api/door")).state === "UNLOCKED");
   const label = await until(async () => { const t = await door.locator('.face-box[data-status="recognized"]').first().innerText(); return /Priya Visitor \(Guest\)/.test(t) ? t : null; }, 5000);
   check("Live Monitoring labels the face as the guest with ALLOW", !!label && /ALLOW/.test(label), label);
-  check("No code sent and no approval asked on the second visit", outbox().length === smsBefore && (await api("/api/guests/requests")).items.length === 0);
+  check("No code sent and no approval asked on the second visit", toGuest() === smsBefore && (await api("/api/guests/requests")).items.length === 0);
+  const granted = await until(() => outbox().find((m) => m.to === "+919800000001" && /access GRANTED to Priya Visitor \(guest\) by face/.test(m.body)), 8000);
+  check("The homeowner was told the guest was let in", !!granted);
   await door.screenshot({ path: `${out}/7-returning-guest-allowed.png` });
   who("nobody");
 

@@ -39,7 +39,8 @@ export function VisitorDialog({ onClose, cameraId = "front-door" }: { onClose: (
   }, []);
 
   // waiting for the homeowner, or for the entry result: ask the backend every 2 s
-  const waiting = !!req && (req.state === "verified" || (req.state === "approved" && !req.face_registration.available && !done));
+  // also while a code is out: Twilio may report that the SMS could not be delivered
+  const waiting = !!req && (req.state === "otp_sent" || req.state === "verified" || (req.state === "approved" && !req.face_registration.available && !done));
   useEffect(() => {
     if (!req || !token.current || !waiting) return;
     const t = window.setInterval(async () => {
@@ -96,7 +97,9 @@ export function VisitorDialog({ onClose, cameraId = "front-door" }: { onClose: (
   };
 
   const c = req?.code;
-  const resendIn = c ? Math.max(0, Math.ceil(c.resend_after - now)) : 0;
+  const resendIn = Math.max(0, Math.ceil((c?.resend_after ?? req?.resend_after ?? 0) - now));
+  const sendsLeft = c?.sends_left ?? req?.sends_left ?? 1;
+  const delivery = req?.code_delivery ?? null;
   return (
     <Modal title="Visitor at the door" icon="userPlus" onClose={close} busy={busy} wide>
       <div class="grid gap-10 text-12" data-testid="visitor-dialog" data-state={req?.state ?? "form"}>
@@ -125,7 +128,16 @@ export function VisitorDialog({ onClose, cameraId = "front-door" }: { onClose: (
           <>
             <p class="m-0">{req.kind === "access" ? <>Welcome back, <b>{req.name}</b>. </> : null}
               {req.state === "otp_sent" ? <>A 6-digit code was sent to <b>{req.phone_masked}</b>{c ? <>. It expires at {fmtClock(c.expires_at)}</> : null}.</>
-                : <>The code could not be sent to {req.phone_masked}.</>}</p>
+                : <>The code could not be delivered to {req.phone_masked}. Nothing was verified and the door stays locked.</>}</p>
+            {delivery && (
+              <p class={`m-0 text-11 ${delivery.startsWith("failed") ? "am-error rounded-8 px-10 py-6" : "text-(color:--text-muted)"}`} data-testid="visitor-delivery"
+                role={delivery.startsWith("failed") ? "alert" : undefined}>
+                {delivery.startsWith("failed") ? `SMS not delivered: ${delivery.replace(/^failed:\s*/, "")}`
+                  : delivery === "delivered" ? "SMS delivered to your phone (confirmed by Twilio)."
+                  : delivery === "sent" ? "SMS sent to your mobile network; waiting for delivery confirmation."
+                  : "SMS accepted by Twilio; waiting for delivery."}
+              </p>
+            )}
             {req.state === "otp_sent" && (
               <div class="flex items-end gap-10">
                 <div class="flex-1"><label class="am-label" for="v-code">One-time code</label>
@@ -136,8 +148,8 @@ export function VisitorDialog({ onClose, cameraId = "front-door" }: { onClose: (
             )}
             <div class="flex flex-wrap items-center gap-10 text-11 text-(color:--text-muted)">
               {c && <span data-testid="visitor-attempts">{c.attempts_left} {c.attempts_left === 1 ? "try" : "tries"} left</span>}
-              <button type="button" class="am-btn am-btn-sm" disabled={busy || resendIn > 0 || (c?.sends_left ?? 1) === 0} onClick={resend} data-testid="visitor-resend">
-                {resendIn > 0 ? `Send a new code in ${resendIn} s` : "Send a new code"}</button>
+              <button type="button" class="am-btn am-btn-sm" disabled={busy || resendIn > 0 || sendsLeft === 0} onClick={resend} data-testid="visitor-resend">
+                {sendsLeft === 0 ? "No more codes for this request" : resendIn > 0 ? `Send a new code in ${resendIn} s` : "Send a new code"}</button>
             </div>
           </>
         )}

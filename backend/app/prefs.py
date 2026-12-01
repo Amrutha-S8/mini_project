@@ -26,12 +26,19 @@ class AlertPrefs:
     notify_manual_override: bool = True
     security_alert_level: str = "high"
     cooldown_seconds: float = 120.0
+    # added with guest registration: each one only chooses whether a recorded event also sends a message
+    notify_guests: bool = True  # new visitor requests, phone verified (approval needed), approval/rejection, codes not delivered
+    notify_access_granted: bool = True  # AccessEngine ALLOW for a member or guest (once per person per repeat limit)
+    notify_access_denied: bool = True  # AccessEngine DENY for a known member or guest (deactivated, schedule, expired, revoked)
+    notify_tampering: bool = True  # camera covered / frozen / interrupted, untrusted text in view
+    notify_system: bool = True  # important failures: recognition unavailable, repeated wrong admin tokens, restore staged
 
     def to_dict(self) -> dict:
         return asdict(self)
 
     def validated(self) -> "AlertPrefs":
-        for name in ("notify_unknown_person", "notify_hold", "notify_manual_override"):
+        for name in ("notify_unknown_person", "notify_hold", "notify_manual_override", "notify_guests", "notify_access_granted",
+                     "notify_access_denied", "notify_tampering", "notify_system"):
             if not isinstance(getattr(self, name), bool):
                 raise SettingsError(f"{name} must be true or false")
         if self.security_alert_level not in ALERT_LEVELS:

@@ -19,6 +19,7 @@ import { Card, CardTitle, errText } from "../access/shared";
 import { Modal, Toasts, Toggle, useToasts } from "../access/ui";
 import { OverrideDialog } from "../access/sections";
 import { AiSettingsDialog, ProfileDialog, useProfile } from "../settings/ProfileAndAi";
+import { NotifyDialog } from "../settings/NotifyDialog";
 import { fmtEventTime, fmtFull } from "../events/logic";
 import { formatClock, useClock, type Theme } from "../lib/hooks";
 import { getCameraDevice, setCameraDevice } from "../live/cameraDevice";
@@ -96,7 +97,7 @@ export function Settings({ theme, onThemeChange }: { theme: Theme; onThemeChange
   const saveAlerts = (key: string, label: string, changes: Partial<AlertPrefsDto>) =>
     save(key, label, () => api.updateAlertPrefs(changes), (r) => d.setData((x) => (x ? { ...x, alerts: r } : x)));
 
-  const ctx: Ctx = { s, error: d.error, busy, locked, local, toast: (t) => toasts.push("ok", t, 8000) };
+  const ctx: Ctx = { s, error: d.error, busy, locked, local, toast: (t) => toasts.push("ok", t, 8000), reload: () => d.load() };
   return (
     <>
       <div class="st-toolbar rise-in flex items-center justify-between gap-10" style={{ "--d": "40ms" }}>
@@ -183,6 +184,7 @@ interface Ctx {
   /** this laptop's browser: changes need no token */
   local: boolean;
   toast?: (text: string) => void;
+  reload?: () => void;
 }
 
 /* ------------------------------------------------------------------ building blocks */
@@ -352,6 +354,7 @@ function CameraCard({ ctx, onFrameRate, onDevice }: { ctx: Ctx; onFrameRate: (fp
 
 function NotifyCard({ ctx, onTest }: { ctx: Ctx; onTest: () => void }) {
   const now = useClock().getTime();
+  const [open, setOpen] = useState(false);
   const n = ctx.s?.notifications;
   const any = !!n && (n.channels.whatsapp || n.channels.sms);
   const { account, own } = n ? splitMissing(n.missing) : { account: [], own: { whatsapp: [], sms: [] } };
@@ -368,6 +371,7 @@ function NotifyCard({ ctx, onTest }: { ctx: Ctx; onTest: () => void }) {
       <Row title="Twilio account" testid="st-twilio"
         sub={!n ? <Unknown ctx={ctx} /> : account.length ? `Missing ${account.join(", ")}` : "SID and auth token set, never shown"}>
         {n && <State ok={!account.length}>{account.length ? "Not set" : "Set"}</State>}
+        <button type="button" class="am-btn am-btn-sm shrink-0" disabled={ctx.locked} onClick={() => setOpen(true)} data-testid="st-notify-configure">Configure…</button>
       </Row>
       {channel("whatsapp", "WhatsApp", "TWILIO_WHATSAPP_FROM")}
       {channel("sms", "SMS", "TWILIO_SMS_FROM")}
@@ -379,6 +383,7 @@ function NotifyCard({ ctx, onTest }: { ctx: Ctx; onTest: () => void }) {
       <p class="st-wrap m-0 mt-auto pt-3 text-10 text-(color:--text-muted)" data-testid="st-last-delivery" title={n?.last_delivery?.detail ?? ""}>
         Last message: {n ? deliveryText(n.last_delivery, now) : "–"}
       </p>
+      {open && <NotifyDialog onClose={() => { setOpen(false); ctx.reload?.(); }} onChanged={(t) => ctx.toast?.(t)} />}
     </SCard>
   );
 }

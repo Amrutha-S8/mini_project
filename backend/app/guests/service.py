@@ -117,7 +117,12 @@ class VisitorService:
         else:
             self._event("visitor", "info", f"Registered guest {name} asked for a one-time code", step="code_requested", rid=rid, guest=guest,
                         camera_id=camera_id)
-        self._send_code(get_request(self.db, rid))  # type: ignore[arg-type]
+        try:
+            self._send_code(get_request(self.db, rid))  # type: ignore[arg-type]
+        except VisitorError as e:
+            if e.status != 503:
+                raise
+            # not delivered: the request is kept as otp_failed (nothing verified) so this screen can show why and resend later
         return self.view(rid), token
 
     def resend(self, rid: int, token: str) -> dict:
@@ -146,11 +151,9 @@ class VisitorService:
         with self.db.tx() as c:
             c.execute("UPDATE visitor_requests SET state = 'verified', verified_at = ?, updated_at = ? WHERE id = ? AND state = 'otp_sent'", (now, now, rid))
         if req["kind"] == "register":
-            ev = self._event("visitor", "warning", f"Visitor {req['name']} verified their phone: homeowner approval needed", step="verified", rid=rid)
-            text = (f"Smart Home Security: visitor {req['name']} ({mask_phone(req['phone'])}) verified their phone and asks to enter"
-                    + (f" ({req['purpose']})" if req["purpose"] else "") + ". Approve or reject in Access Management.")
-            if self.notifier is not None and ev is not None:
-                self.notifier.request(f"visitor:{rid}", ev["id"], text)
+            # the event is the approval request: the notifier sends it to the homeowner (no code, phone masked)
+            self._event("visitor", "warning", f"Visitor {req['name']} ({mask_phone(req['phone'])}) verified their phone and asks to enter"
+                        + (f" ({req['purpose']})" if req["purpose"] else ""), step="approval_needed", rid=rid)
             return self.view(rid)
         self._event("visitor", "info", f"Guest {req['name']} verified a one-time code", step="verified", rid=rid)
         try:
@@ -205,6 +208,11 @@ class VisitorService:
         out["code"] = None if otp is None else {"expires_at": otp["expires_at"], "attempts_left": otp["max_attempts"] - otp["attempts"],
                                                  "resend_after": (req["last_otp_at"] or 0) + self.s.otp_resend_cooldown_s,
                                                  "sends_left": max(0, self.s.otp_max_sends - req["otp_sends"])}
+        # delivery of the code SMS as Twilio reports it: queued / sent / delivered, or "failed: <reason>"
+        out["code_delivery"] = req.get("otp_delivery")
+        if req["state"] == "otp_failed":
+            out["resend_after"] = (req["last_otp_at"] or 0) + self.s.otp_resend_cooldown_s
+            out["sends_left"] = max(0, self.s.otp_max_sends - req["otp_sends"])
         guest = get_guest(self.db, req["guest_id"]) if req["guest_id"] else None
         out["guest"] = self._guest_summary(guest, now) if guest else None
         out["face_registration"] = self._face_offer(req, guest, now)
@@ -350,10 +358,54 @@ class VisitorService:
         self._event("guest", "info", f"Face data deleted for {g['name']} (guest): {n} embedding(s)", step="face_deleted", guest=g, actor=actor)
         return self.guest_view(gid)
 
+    # ------------------------------------------------------------ code SMS delivery (Twilio's own status, not just "accepted")
+    OTP_POLL_S = 5.0
+    OTP_TRACK_S = 300.0
+
+    def otp_delivery(self, rid: int, status: str, error: str | None) -> None:
+        """A Twilio status for a visitor's code SMS (polled or from a verified callback). On failure the code is withdrawn:
+        it never reached the phone, so it must not stay usable, and the visitor sees why and may ask for a new code."""
+        req = get_request(self.db, rid)
+        if req is None or req["state"] != "otp_sent":
+            return
+        if status in ("failed", "undelivered", "canceled"):
+            why = error or f"Twilio reported the SMS as {status}"
+            with self.db.tx() as c:
+                c.execute("UPDATE visitor_requests SET state = 'otp_failed', otp_delivery = ?, updated_at = ? WHERE id = ? AND state = 'otp_sent'",
+                          (f"failed: {why}", self.clock(), rid))
+            self.otp.withdraw(rid)
+            self._event("visitor", "warning", f"One-time code for {req['name'] or 'visitor'} was not delivered to {mask_phone(req['phone'])}: {why}",
+                        step="code_failed", rid=rid)
+        elif status and status != req["otp_delivery"]:
+            with self.db.tx() as c:
+                c.execute("UPDATE visitor_requests SET otp_delivery = ? WHERE id = ?", (status, rid))
+
+    def otp_callback(self, sid: str, status: str, error: str | None) -> bool:
+        r = self.db.one("SELECT id FROM visitor_requests WHERE otp_sid = ?", (sid,))
+        if r is None:
+            return False
+        self.otp_delivery(r["id"], status, error)
+        return True
+
+    def _poll_otp(self, now: float) -> None:
+        if self.notifier is None:
+            return
+        polled = getattr(self, "_polled", {})
+        self._polled = polled
+        for r in self.db.query("SELECT id, otp_sid FROM visitor_requests WHERE state = 'otp_sent' AND otp_sid IS NOT NULL "
+                               "AND otp_delivery IN ('queued','accepted','sending','sent') AND last_otp_at >= ?", (now - self.OTP_TRACK_S,)):
+            if now - polled.get(r["id"], 0) < self.OTP_POLL_S:
+                continue
+            polled[r["id"]] = now
+            got = self.notifier.message_status(r["otp_sid"])
+            if got:
+                self.otp_delivery(r["id"], *got)
+
     # ------------------------------------------------------------ housekeeping (every second from main)
     def tick(self) -> None:
         now = self.clock()
         self.otp.expire_old(now)
+        self._poll_otp(now)
         for r in self.db.query("SELECT * FROM visitor_requests WHERE state IN ('otp_sent','otp_failed') AND updated_at < ?",
                                (now - self.s.otp_ttl_s - 600,)):
             self._expire_request(r, "the one-time code was not entered")
@@ -375,8 +427,10 @@ class VisitorService:
         result = self.notifier.send_otp(req["phone"], text, req["id"]) if self.notifier is not None else {"ok": False, "detail": "no SMS service"}
         del code, text
         with self.db.tx() as c:
-            c.execute("UPDATE visitor_requests SET otp_sends = otp_sends + 1, last_otp_at = ?, state = ?, updated_at = ? WHERE id = ?",
-                      (now, "otp_sent" if result["ok"] else "otp_failed", now, req["id"]))
+            c.execute("UPDATE visitor_requests SET otp_sends = otp_sends + 1, last_otp_at = ?, state = ?, updated_at = ?, otp_sid = ?, "
+                      "otp_delivery = ? WHERE id = ?",
+                      (now, "otp_sent" if result["ok"] else "otp_failed", now, result.get("sid"),
+                       (result.get("status") or "queued") if result["ok"] else f"failed: {result['detail']}", req["id"]))
         if result["ok"]:
             self._event("visitor", "info", f"One-time code sent to {mask_phone(req['phone'])} for {req['name'] or 'visitor'}", step="code_sent",
                         rid=req["id"])

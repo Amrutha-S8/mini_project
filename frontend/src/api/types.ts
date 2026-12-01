@@ -359,6 +359,11 @@ export interface AlertPrefsDto {
   notify_unknown_person: boolean;
   notify_hold: boolean;
   notify_manual_override: boolean;
+  notify_guests?: boolean;
+  notify_access_granted?: boolean;
+  notify_access_denied?: boolean;
+  notify_tampering?: boolean;
+  notify_system?: boolean;
   security_alert_level: AlertLevel;
   cooldown_seconds: number;
   levels: AlertLevel[];
@@ -610,6 +615,10 @@ export interface VisitorRequestDto {
   last_otp_at: number | null;
   phone_masked: string;
   code: { expires_at: number; attempts_left: number; resend_after: number; sends_left: number } | null;
+  /** the code SMS as Twilio reports it: queued / sent / delivered, or "failed: <reason>" */
+  code_delivery?: string | null;
+  resend_after?: number;
+  sends_left?: number;
   guest: GuestDto | null;
   face_registration: { available: boolean; consent?: GuestDto["face_consent"]; reason: string | null };
   entry: { id: number; outcome: Outcome; reason: string; created_at: number } | null;
@@ -627,4 +636,57 @@ export interface ApproveResult {
   guest: GuestDto;
   entry: DecisionDto | null;
   entry_error: string | null;
+}
+
+/* ---------------------------------------------------------------- WhatsApp / SMS set-up */
+
+export type NotifyChannelMode = "whatsapp_then_sms" | "whatsapp" | "sms";
+
+export interface NotifyRecord { created_at: number; channel: string; status: string; detail: string | null }
+
+export interface NotifyConfigDto {
+  account_sid: string | null;
+  auth_token_set: boolean;
+  sms_from: string | null;
+  whatsapp_from: string | null;
+  homeowner_phone: string | null;
+  whatsapp_content_sid: string | null;
+  channel: NotifyChannelMode;
+  channels: { whatsapp: boolean; sms: boolean };
+  missing: { whatsapp: string[]; sms: string[] };
+  callbacks: boolean;
+  persisted_to: string | null;
+  alerts: Omit<AlertPrefsDto, "levels" | "cooldown_seconds_range">;
+  latest_error: NotifyRecord | null;
+  last_delivery: (NotifyRecord & { event_id: number | null }) | null;
+}
+
+export type DeliveryStatus = "pending" | "retrying" | "sending" | "queued" | "sent" | "delivered" | "failed" | "interrupted";
+
+export interface NotifyHistoryItem {
+  id: number;
+  created_at: number;
+  updated_at: number;
+  event_id: number | null;
+  event_type: string | null;
+  text: string;
+  status: DeliveryStatus;
+  label: string;
+  channel: string | null;
+  tried: string;
+  attempt: number;
+  next_at: number | null;
+  error: string | null;
+  sid_tail: string | null;
+}
+
+export interface NotifyCheck { name: string; level: "OK" | "PROBLEM" | "WARN" | "INFO"; text: string }
+
+export interface ChannelTestResult {
+  status: "accepted" | "sent" | "delivered" | "failed" | "not_configured" | "retrying";
+  channel: string | null;
+  job_id?: number;
+  state?: DeliveryStatus | null;
+  errors?: string[];
+  missing?: string[];
 }
