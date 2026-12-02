@@ -226,19 +226,28 @@ def test_pdf_reports_are_valid_pdfs_with_the_real_figures(client):
 # ------------------------------------------------------------------ face quality gate (lighting, contrast, blur, size)
 
 @pytest.mark.parametrize("args, start", [
-    ((0.9, 120, 120.0, 128.0, 40.0), None),
-    ((0.5, 120, 120.0, 128.0, 40.0), "low detection score"),
-    ((0.9, 40, 120.0, 128.0, 40.0), "face too small"),
-    ((0.9, 120, 120.0, 20.0, 40.0), "face too dark"),
-    ((0.9, 120, 120.0, 240.0, 40.0), "face overexposed"),
-    ((0.9, 120, 120.0, 128.0, 5.0), "face area too flat"),
-    ((0.9, 120, 10.0, 128.0, 40.0), "image too blurry"),
+    ((0.9, 120, 0.12, 128.0, 40.0), None),
+    ((0.5, 120, 0.12, 128.0, 40.0), "low detection score"),
+    ((0.9, 40, 0.12, 128.0, 40.0), "face too small"),
+    ((0.9, 120, 0.12, 20.0, 40.0), "face too dark"),
+    ((0.9, 120, 0.12, 240.0, 40.0), "face overexposed"),
+    ((0.9, 120, 0.12, 128.0, 5.0), "face area too flat"),
+    ((0.9, 120, 0.005, 128.0, 40.0), "image too blurry"),
+    ((0.9, 120, 0.12, 60.0, 40.0), None),  # a dim but sharp face is usable (it used to be called blurry)
 ])
 def test_face_quality_gate(args, start):
     from app.vision.runtime import face_quality
 
     r = face_quality(*args)
     assert (r is None) if start is None else r.startswith(start), r
+
+
+def test_face_quality_gate_edge_and_head_turn():
+    from app.vision.runtime import face_quality
+
+    assert face_quality(0.9, 120, 0.12, 128.0, 40.0, inside=False).startswith("face partly outside the picture")
+    assert face_quality(0.9, 120, 0.12, 128.0, 40.0, yaw=0.62).startswith("head turned too far")
+    assert face_quality(0.9, 120, 0.12, 128.0, 40.0, yaw=-0.3) is None
 
 
 def test_verify_models_script_reports_missing_packages_clearly():

@@ -132,7 +132,10 @@ def assess(history: Iterable[Observation], now: float, policy: AccessPolicy) -> 
     if len(unknown) >= policy.unknown_frames and not matches:
         best_any = max(o.similarity for o in usable)
         return Assessment(FaceStatus.UNKNOWN, None, best_any, f"no enrolled member matched in {len(unknown)} frames", len(usable))
-    if len(usable) >= policy.confirm_frames:
+    # UNCERTAIN (-> HOLD) after confirm_frames clear frames. But when some of them already MATCH one identity, wait for
+    # the full window: deciding early turned one in-between frame of a registered member (head still turning) into a
+    # HOLD and a "recognition uncertain" alert, although the next frames would have confirmed them.
+    if len(usable) >= (max(policy.confirm_frames, policy.window_frames) if matches else policy.confirm_frames):
         top = max(usable, key=lambda o: o.similarity)
         return Assessment(FaceStatus.UNCERTAIN, similarity=top.similarity, frames=len(usable),
                           reason="similarity or margin below the match threshold, or frames disagree", **ids(subject(top)))

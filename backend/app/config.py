@@ -94,8 +94,8 @@ class Settings:
     # vision quality gates
     det_size: int = 640
     min_det_score: float = 0.60
-    min_face_px: int = 60
-    min_sharpness: float = 40.0
+    min_face_px: int = 48  # shorter side of the face box in frame pixels (Live Monitoring sends 960-wide frames)
+    min_sharpness: float = 0.02  # contrast-normalised sharpness of the aligned face (vision/runtime.py)
     max_frame_bytes: int = 2_000_000
     # door / notifications / retention
     unlock_seconds: float = 5.0
@@ -193,8 +193,9 @@ def load_settings() -> Settings:
         policy=policy,
         det_size=_i("SHS_DET_SIZE", 640),
         min_det_score=_f("SHS_MIN_DET_SCORE", 0.60),
-        min_face_px=_i("SHS_MIN_FACE_PX", 60),
-        min_sharpness=_f("SHS_MIN_SHARPNESS", 40.0),
+        min_face_px=_i("SHS_MIN_FACE_PX", 48),
+        # SHS_MIN_SHARPNESS (old raw Laplacian scale, default 40) is ignored: on the new scale it would reject every face
+        min_sharpness=_f("SHS_MIN_FACE_SHARPNESS", 0.02),
         unlock_seconds=_f("SHS_UNLOCK_SECONDS", 5.0),
         notify_cooldown_s=_f("SHS_NOTIFY_COOLDOWN_S", 120.0),
         snapshot_retention_days=_i("SHS_SNAPSHOT_RETENTION_DAYS", 30),

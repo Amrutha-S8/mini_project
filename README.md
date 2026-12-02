@@ -122,7 +122,7 @@ curl -X POST http://127.0.0.1:8000/api/members/1/faces -H "Authorization: Bearer
 
 HOLD decisions are approved or denied in **Security Events** (approving needs Manual Override on).
 
-The full API is in [`docs/api.md`](docs/api.md).
+The full API is in [`docs/api.md`](docs/api.md). How recognition works, what was fixed and how it was measured: [`docs/recognition.md`](docs/recognition.md).
 
 ## Notifications
 

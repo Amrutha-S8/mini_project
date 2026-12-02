@@ -11,14 +11,32 @@ import uuid
 from pathlib import Path
 from typing import Callable
 
-from .access.engine import AccessEngine, FaceStatus, Observation
+from .access.engine import AccessEngine, FaceStatus, Observation, subject
 from .events import EventLog
-from .vision.matcher import Gallery
+from .vision.matcher import Gallery, InvalidEmbedding
 from .vision.tracker import IouTracker
 from .access.liveness import landmarks
 from .guests.store import get_guest
 
 log = logging.getLogger("shs.camera")
+
+# Two good-quality frames of the same face score far above this (measured with the real models: 0.48 even with heavy
+# blur, usually above 0.7); two different people stay far below (at most 0.21).
+SAME_FACE_MIN = 0.30
+
+
+def _cos(a: list[float], b: list[float]) -> float:
+    return sum(x * y for x, y in zip(a, b))
+
+
+def _swapped(prev: tuple, obs: Observation, emb: list[float], uncertain: float) -> bool:
+    """True when this clear frame shows a different person than the track's previous clear frame: the two faces are
+    unlike each other AND they do not both point clearly (at least 'uncertain') at the same enrolled identity."""
+    p_obs, p_emb = prev
+    if _cos(p_emb, emb) >= SAME_FACE_MIN:
+        return False
+    same_id = subject(p_obs) is not None and subject(p_obs) == subject(obs) and min(p_obs.similarity, obs.similarity) >= uncertain
+    return not same_id
 
 
 class CameraService:
@@ -104,11 +122,25 @@ class CameraSession:
 
         faces_out = []
         for face, track in zip(analysis.faces, tracks):
+            m = None
             if face.embedding is not None:
-                m = svc.gallery.match(face.embedding)
+                try:
+                    m = svc.gallery.match(face.embedding)
+                except InvalidEmbedding:  # never treated as "unknown person": the frame simply does not count
+                    log.warning("frame %s: face embedding unusable, frame ignored", seq)
+            if m is not None:
                 obs = Observation(now, m.member_id, m.similarity, m.second_similarity, True, landmarks=landmarks(face.kps), guest_id=m.guest_id)
+            elif face.embedding is not None:
+                obs = Observation(now, None, -1.0, -1.0, False, "face could not be compared")
             else:
                 obs = Observation(now, None, -1.0, -1.0, False, face.quality_reason)
+            if obs.quality_ok:
+                prev = track.state.get("last_good")
+                if prev is not None and _swapped(prev, obs, face.embedding, svc.engine.policy.uncertain_threshold):
+                    # not the face this track followed (people swapped places): start over, nothing carries over
+                    svc.engine.forget_track(self.camera_id, track.id)
+                    track = self.tracker.restart(track, now)
+                track.state["last_good"] = (obs, face.embedding)
             track.history.append(obs)
 
             if not track.state.get("detected_event"):

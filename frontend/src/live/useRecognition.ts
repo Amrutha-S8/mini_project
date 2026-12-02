@@ -15,7 +15,9 @@ export interface RecognitionState {
   enrolledFaces: number | null;
 }
 
-const FRAME_WIDTH = 640;
+// 960 wide: the detector still runs at 640, but the face crop ArcFace sees keeps 1.5x the pixels (measured: faces 2-3 m
+// away were recognised 8/11 instead of 5/11 with 640-wide frames). About 100-150 KB per JPEG, local network only.
+const FRAME_WIDTH = 960;
 const DEFAULT_INTERVAL_MS = 140; // about 7 fps until the backend sends the saved frame rate (Settings → Camera); one frame in flight at a time
 
 /**

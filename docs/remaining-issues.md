@@ -19,7 +19,7 @@ Status as of the final audit, before testing on the Windows laptop.
 | Issue | Impact | Note |
 |---|---|---|
 | Programs on the laptop itself can read the API and stream to `/ws/camera` without the token (loopback rule) | A malicious local program could feed a member's photo | Set `SHS_LOOPBACK_TRUSTED=0`: every request then needs the token (the page asks once per tab; no design change) |
-| Face alignment uses OpenCV `estimateAffinePartial2D(LMEDS)`, InsightFace uses a least-squares similarity transform | Possibly slightly lower similarity | Check with step 15; change only if the numbers are poor |
+| Recognition quality checks and thresholds calibrated on sample photos (real models), not on your camera | Real dim-light noise and motion blur unmeasured | `python scripts/evaluate_recognition.py <folder>`, see `docs/recognition.md` |
 | One CPU model session shared by all camera tabs | Lower fps with several tabs or faces | One Live Monitoring tab is the intended use |
 | Photos and snapshots rely on Windows user-folder permissions (`chmod 600` has no effect on Windows) | Other Windows users with access to D: could open `backend\\data` | Keep `D:\\smart-home-security\\backend\\data` private |
 | The standalone HTML file cannot connect to the backend when opened from disk | It is an offline preview only | Use http://127.0.0.1:8000 |

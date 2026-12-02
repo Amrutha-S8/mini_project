@@ -262,6 +262,9 @@ def pack_embedding(vec: list[float] | tuple[float, ...]) -> bytes:
 
 
 def unpack_embedding(blob: bytes) -> list[float]:
+    """The stored float32 vector; [] for a damaged value (wrong length, not bytes), which the gallery then skips."""
+    if not isinstance(blob, (bytes, bytearray, memoryview)) or len(blob) % 4:
+        return []
     a = array("f")
     a.frombytes(blob)
     return a.tolist()

@@ -214,7 +214,12 @@ def create_app(
 
     def reload_gallery() -> None:
         """Members' and registered guests' face embeddings (one search space for the camera)."""
-        gallery.load(db.all_embeddings(), all_guest_embeddings(db))
+        bad = gallery.load(db.all_embeddings(), all_guest_embeddings(db))
+        if bad:  # damaged rows are never compared; the homeowner is told whose face data to register again
+            names = sorted({f"member #{i}" if k == "m" else f"guest #{i}" for k, i in bad})
+            log.warning("skipped %d unusable stored face embedding(s): %s", len(bad), ", ".join(names))
+            events.emit("system", "warning", f"Face data damaged for {', '.join(names)}: register the face again "
+                        f"({len(bad)} stored embedding(s) ignored)", data={"invalid_embeddings": len(bad)})
 
     reload_gallery()
     vision = VisionState()
@@ -326,6 +331,7 @@ def create_app(
     app = FastAPI(title="Smart Home Security API", version=API_VERSION, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.settings, app.state.db, app.state.events, app.state.door = settings, db, events, door
     app.state.engine, app.state.gallery, app.state.vision, app.state.notifier, app.state.camera = engine, gallery, vision, notifier, camera
+    app.state.reload_gallery = reload_gallery  # tests and maintenance code reload after changing stored faces
     app.state.load_vision = load_vision
     app.state.analyzer = analyzer
     app.state.intel = intel
@@ -508,9 +514,17 @@ def create_app(
         if len(analysis.faces) != 1:
             return None, f"expected exactly one face, found {len(analysis.faces)}"
         face = analysis.faces[0]
-        if not face.quality_ok or face.embedding is None:
-            return None, face.quality_reason or "face not clear enough"
+        reason = _enrol_reason(face)
+        if reason:
+            return None, reason
         return face, None
+
+    def _enrol_reason(face) -> Optional[str]:
+        """Faces that are SAVED must be better than what recognition accepts: they are the reference for every frame.
+        Same analyzer, same alignment and model as Live Monitoring; only the limits are stricter."""
+        from .vision.runtime import enrol_quality
+
+        return enrol_quality(face, settings.min_sharpness)
 
     async def _check_photo(data: bytes):
         """Validate a profile photo and, when face recognition is running, find its face *before* anything is saved.
@@ -669,8 +683,9 @@ def create_app(
             return {**out, "hint": "Face not clear: move closer and look at the camera"}
         label = pose.classify(p, front_pitch)
         out.update(pose=label, yaw=round(p.yaw, 3), pitch=round(p.pitch, 3))
-        if not face.quality_ok or face.embedding is None:
-            return {**out, "hint": f"Hold still: {face.quality_reason or 'face not clear enough'}"}
+        bad = _enrol_reason(face)
+        if bad:
+            return {**out, "hint": f"Hold still: {bad}" if "blurry" in bad or "sharp" in bad else bad[0].upper() + bad[1:]}
         return {**out, "ok": label == target, "hint": pose.hint(p, target, front_pitch)}
 
     @app.put("/api/members/{member_id}/face-scan", dependencies=[Depends(require_admin)])

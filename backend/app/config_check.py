@@ -158,6 +158,11 @@ def check(s: Settings, env: dict | None = None) -> list[Item]:
     for o in s.allowed_origins:
         if not re.fullmatch(r"https?://[^/\s]+", o):
             add("Network", "SHS_ALLOWED_ORIGINS", "ERROR", f"'{o}' must look like https://192.168.1.20:8000 (no path, no trailing slash)")
+    if env.get("SHS_MIN_SHARPNESS"):
+        add("Face recognition", "SHS_MIN_SHARPNESS", "WARN",
+            "no longer used (it measured blur on a brightness-dependent scale); remove it. SHS_MIN_FACE_SHARPNESS replaces it (default 0.02)")
+    if not 0.0 < s.min_sharpness < 1.0:
+        add("Face recognition", "SHS_MIN_FACE_SHARPNESS", "ERROR", f"{s.min_sharpness} is outside 0..1 (default 0.02)")
     add("Liveness", "SHS_LIVENESS", "WARN" if s.policy.liveness == "hold" else "INFO",
         "on: make sure scripts/liveness_probe.py showed separation on this camera" if s.policy.liveness == "hold" else "off")
     return out

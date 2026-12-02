@@ -123,3 +123,44 @@ def test_same_person_scores_higher_than_different_person(analyzer):
     print(f"same-person similarity {same:.3f}, different-person {diff:.3f}")
     assert same > diff
     assert same >= 0.35  # at least 'uncertain' under the default policy
+
+
+# ------------------------------------------------------------------ real-model pipeline checks (need tests/faces/)
+def _faces_needed():
+    return pytest.mark.skipif(not (FACES / "person_a_1.jpg").is_file(), reason="put sample photos in tests/faces/")
+
+
+def _img(name):
+    return cv2.imdecode(np.frombuffer((FACES / name).read_bytes(), np.uint8), cv2.IMREAD_COLOR)
+
+
+@_faces_needed()
+def test_real_lighting_blur_edge_and_two_faces(analyzer):
+    a1, a2, b1 = _img("person_a_1.jpg"), _img("person_a_2.jpg"), _img("person_b_1.jpg")
+    ref = np.array(analyzer.analyze_image(a1).faces[0].embedding)
+    # dim room: half the brightness must still be a usable face (the old gate called it blurry)
+    dim = analyzer.analyze_image((a2 * 0.5).astype(np.uint8)).faces[0]
+    assert dim.quality_ok, dim.quality_reason
+    assert float(ref @ np.array(dim.embedding)) >= 0.50
+    # strong blur is rejected instead of producing an unreliable embedding
+    blur = analyzer.analyze_image(cv2.GaussianBlur(a2, (0, 0), 6))
+    assert all(not f.quality_ok for f in blur.faces)
+    # face half outside the picture is rejected
+    h, w = a2.shape[:2]
+    box = analyzer.analyze_image(a2).faces[0].box
+    cut = a2[:, box[0] + box[2] // 2:]
+    assert all(not f.quality_ok for f in analyzer.analyze_image(cut).faces)
+    # two people side by side: two faces, each matching their own photo
+    hh = min(a2.shape[0], b1.shape[0])
+    both = np.hstack([cv2.resize(a2, (int(a2.shape[1] * hh / a2.shape[0]), hh)), cv2.resize(b1, (int(b1.shape[1] * hh / b1.shape[0]), hh))])
+    fs = [f for f in analyzer.analyze_image(both).faces if f.quality_ok]
+    assert len(fs) == 2
+    left = min(fs, key=lambda f: f.box[0])
+    assert float(ref @ np.array(left.embedding)) > max(float(ref @ np.array(f.embedding)) for f in fs if f is not left)
+
+
+@_faces_needed()
+def test_real_pipeline_is_deterministic(analyzer):
+    data = (FACES / "person_a_1.jpg").read_bytes()
+    e1, e2 = analyzer.analyze(data).faces[0].embedding, analyzer.analyze(data).faces[0].embedding
+    assert e1 == e2 and len(e1) == 512 and abs(float(np.linalg.norm(e1)) - 1.0) < 1e-4

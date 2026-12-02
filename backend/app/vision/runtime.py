@@ -11,6 +11,7 @@ tests, run without them. `load_analyzer()` returns (None, reason) if they or the
 from __future__ import annotations
 
 import logging
+import math
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,6 +31,9 @@ ARCFACE_DST = [
 ]
 
 
+EMBEDDING_DIM = 512  # w600k_r50 output
+
+
 @dataclass
 class DetectedFace:
     box: tuple[int, int, int, int]  # x, y, w, h in frame pixels
@@ -37,8 +41,10 @@ class DetectedFace:
     embedding: list[float] | None  # L2-normalised ArcFace embedding (None if quality gate failed)
     quality_ok: bool
     quality_reason: str | None
-    sharpness: float
+    sharpness: float  # contrast-normalised sharpness of the aligned 112x112 face (see face_quality)
     kps: list[tuple[float, float]] | None = None  # SCRFD 5 points: right eye, left eye, nose, mouth corners (image coords)
+    brightness: float = 0.0  # mean grey level of the aligned face
+    side_px: int = 0  # shorter side of the detected face box, in frame pixels
 
 
 @dataclass
@@ -63,19 +69,35 @@ class FrameAnalysis:
         return buf.tobytes() if ok else None
 
 
-# lighting of the face itself (0-255 grey): too dark, washed out, or so flat it is probably covered or a blank area
-MIN_FACE_BRIGHTNESS = 45.0
-MAX_FACE_BRIGHTNESS = 225.0
-MIN_FACE_CONTRAST = 12.0
+# All quality values are measured on the ALIGNED 112x112 face, i.e. exactly the pixels ArcFace sees, not on the
+# detection box (which also holds hair and background).
+MIN_FACE_BRIGHTNESS = 35.0  # mean grey 0-255 of the aligned face
+MAX_FACE_BRIGHTNESS = 230.0
+MIN_FACE_CONTRAST = 10.0  # grey standard deviation: lower = covered, washed out or not a face
+# Sharpness = variance of the Laplacian divided by the variance of the grey levels. Dividing by the contrast makes it
+# measure focus only: the raw Laplacian variance falls with the square of the brightness, so a sharp face in a dim room
+# used to be rejected as "blurry" (measured: same photos at 45 % brightness lost 85 % of their raw value).
+DEFAULT_MIN_SHARPNESS = 0.02
+MAX_YAW = 0.5  # head turned further than about 45 degrees: SCRFD landmarks and ArcFace become unreliable
+EDGE_TOLERANCE = 0.02  # landmarks may sit this fraction of the face size outside the picture
+
+# Registration is stricter than recognition: the saved embeddings are what every later frame is compared with.
+ENROL_MIN_FACE_PX = 80
+ENROL_MIN_SHARPNESS_FACTOR = 2.0
 
 
 def face_quality(score: float, side_px: int, sharpness: float, brightness: float, contrast: float,
-                 min_det_score: float = 0.6, min_face_px: int = 60, min_sharpness: float = 40.0) -> str | None:
+                 min_det_score: float = 0.6, min_face_px: int = 48, min_sharpness: float = DEFAULT_MIN_SHARPNESS,
+                 inside: bool = True, yaw: float | None = None) -> str | None:
     """None when the face is usable for recognition, else the reason (shown to the homeowner as-is)."""
     if score < min_det_score:
         return f"low detection score {score:.2f}"
+    if not inside:
+        return "face partly outside the picture: step into the middle of the camera view"
     if side_px < min_face_px:
         return f"face too small ({side_px} px): move closer"
+    if yaw is not None and abs(yaw) > MAX_YAW:
+        return "head turned too far: look towards the camera"
     if brightness < MIN_FACE_BRIGHTNESS:
         return f"face too dark ({brightness:.0f}/255): add light in front of the face"
     if brightness > MAX_FACE_BRIGHTNESS:
@@ -83,8 +105,56 @@ def face_quality(score: float, side_px: int, sharpness: float, brightness: float
     if contrast < MIN_FACE_CONTRAST:
         return f"face area too flat ({contrast:.0f}): partly covered or out of focus"
     if sharpness < min_sharpness:
-        return f"image too blurry ({sharpness:.0f}): hold still"
+        return f"image too blurry ({sharpness:.3f}): hold still"
     return None
+
+
+def enrol_quality(face: "DetectedFace", min_sharpness: float = DEFAULT_MIN_SHARPNESS) -> str | None:
+    """Extra checks for a face that will be SAVED for registration (on top of the recognition checks)."""
+    if not face.quality_ok or face.embedding is None:
+        return face.quality_reason or "face not clear enough"
+    side = face.side_px or min(face.box[2], face.box[3])
+    if side < ENROL_MIN_FACE_PX:
+        return f"face too small for registration ({side} px): move closer to the camera"
+    if face.sharpness < min_sharpness * ENROL_MIN_SHARPNESS_FACTOR:
+        return "image not sharp enough for registration: hold still"
+    return None
+
+
+def similarity_transform(src, dst):
+    """Least-squares similarity transform (rotation, uniform scale, translation) from src to dst points (Umeyama).
+
+    This is what InsightFace's norm_crop uses (skimage SimilarityTransform.estimate) for the ArcFace input. It uses all
+    five landmarks and gives the same answer every time; the previous OpenCV estimateAffinePartial2D(LMEDS) is a random
+    robust fit that may drop up to two of the five points. Returns a 2x3 matrix (list of lists)."""
+    n = len(src)
+    mx = sum(p[0] for p in src) / n
+    my = sum(p[1] for p in src) / n
+    ux = sum(p[0] for p in dst) / n
+    uy = sum(p[1] for p in dst) / n
+    a = b = v = 0.0
+    for (sx, sy), (dx, dy) in zip(src, dst):
+        sx, sy, dx, dy = sx - mx, sy - my, dx - ux, dy - uy
+        a += sx * dx + sy * dy
+        b += sx * dy - sy * dx
+        v += sx * sx + sy * sy
+    if v <= 1e-12:
+        return None
+    p, q = a / v, b / v
+    return [[p, -q, ux - (p * mx - q * my)], [q, p, uy - (q * mx + p * my)]]
+
+
+def landmarks_inside(kps, width: int, height: int, side: float) -> bool:
+    tol = EDGE_TOLERANCE * side
+    return all(-tol <= x <= width - 1 + tol and -tol <= y <= height - 1 + tol for x, y in kps)
+
+
+def valid_embedding(v) -> bool:
+    """A stored or computed embedding is usable only with the model's dimension, finite values and a non-zero length."""
+    try:
+        return len(v) == EMBEDDING_DIM and all(math.isfinite(x) for x in v) and any(x != 0 for x in v)
+    except TypeError:
+        return False
 
 
 class InvalidImage(ValueError):
@@ -92,7 +162,8 @@ class InvalidImage(ValueError):
 
 
 class FaceAnalyzer:
-    def __init__(self, models_dir: Path, det_size: int = 640, min_det_score: float = 0.6, min_face_px: int = 60, min_sharpness: float = 40.0,
+    def __init__(self, models_dir: Path, det_size: int = 640, min_det_score: float = 0.6, min_face_px: int = 48,
+                 min_sharpness: float = DEFAULT_MIN_SHARPNESS,
                  verify_hash: bool = True):
         import cv2
         import numpy as np
@@ -129,8 +200,8 @@ class FaceAnalyzer:
         if len(dets):
             raise RuntimeError("SCRFD self-test failed: a blank image produced a face")
         out = self.rec.run(None, {self.rec_input: np.zeros((1, 3, 112, 112), np.float32)})[0]
-        if out.size != 512 or not np.isfinite(out).all():
-            raise RuntimeError(f"ArcFace self-test failed: expected 512 finite values, got {out.size}")
+        if out.size != EMBEDDING_DIM or not np.isfinite(out).all():
+            raise RuntimeError(f"ArcFace self-test failed: expected {EMBEDDING_DIM} finite values, got {out.size}")
 
     # ---------------------------------------------------------------- public
     def decode(self, jpeg: bytes):
@@ -154,7 +225,9 @@ class FaceAnalyzer:
         return self.analyze_image(img, max_faces)
 
     def analyze_image(self, img, max_faces: int = 8) -> FrameAnalysis:
-        np, cv2 = self.np, self.cv2
+        from .pose import estimate as estimate_pose
+
+        np = self.np
         h, w = img.shape[:2]
         with self._lock:
             dets, kpss = self._detect(img)
@@ -162,21 +235,26 @@ class FaceAnalyzer:
         order = np.argsort(-(dets[:, 2] - dets[:, 0]) * (dets[:, 3] - dets[:, 1]))[:max_faces] if len(dets) else []
         for i in order:
             x1, y1, x2, y2, score = dets[i]
+            side = float(min(x2 - x1, y2 - y1))
             x1, y1 = max(0, int(round(x1))), max(0, int(round(y1)))
             x2, y2 = min(w, int(round(x2))), min(h, int(round(y2)))
             bw, bh = x2 - x1, y2 - y1
             if bw <= 0 or bh <= 0:
                 continue
-            gray = cv2.cvtColor(img[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
-            sharp = float(cv2.Laplacian(cv2.resize(gray, (112, 112)), cv2.CV_64F).var())
-            reason = face_quality(float(score), min(bw, bh), sharp, float(gray.mean()), float(gray.std()),
-                                  self.min_det_score, self.min_face_px, self.min_sharpness)
+            kps = [(float(p[0]), float(p[1])) for p in kpss[i]]
+            aligned = self._align(img, kpss[i])
+            sharp, bright, contrast = self._aligned_stats(aligned) if aligned is not None else (0.0, 0.0, 0.0)
+            p = estimate_pose(kps)
+            reason = "face alignment failed" if aligned is None else face_quality(
+                float(score), int(min(bw, bh)), sharp, bright, contrast, self.min_det_score, self.min_face_px, self.min_sharpness,
+                inside=landmarks_inside(kps, w, h, side), yaw=p.yaw if p else None)
             emb = None
             if reason is None:
                 with self._lock:
-                    emb = self._embed(img, kpss[i])
-            faces.append(DetectedFace((x1, y1, bw, bh), float(score), emb, reason is None, reason, sharp,
-                                      [(float(p[0]), float(p[1])) for p in kpss[i]]))
+                    emb = self._embed_aligned(aligned)
+                if emb is None:
+                    reason = "face could not be encoded"
+            faces.append(DetectedFace((x1, y1, bw, bh), float(score), emb, reason is None, reason, sharp, kps, bright, int(min(bw, bh))))
         return FrameAnalysis(w, h, faces, img)
 
     # ---------------------------------------------------------------- SCRFD
@@ -249,18 +327,37 @@ class FaceAnalyzer:
         return keep
 
     # ---------------------------------------------------------------- ArcFace
-    def _embed(self, img, kps) -> list[float]:
-        np, cv2 = self.np, self.cv2
-        m, _ = cv2.estimateAffinePartial2D(kps.astype(np.float32), self.dst, method=cv2.LMEDS)
+    def _align(self, img, kps):
+        """The 112x112 ArcFace input: least-squares similarity warp of the 5 landmarks onto the ArcFace template."""
+        m = similarity_transform([(float(x), float(y)) for x, y in kps], ARCFACE_DST)
         if m is None:
-            raise InvalidImage("face alignment failed")
-        aligned = cv2.warpAffine(img, m, (112, 112), borderValue=0.0)
+            return None
+        return self.cv2.warpAffine(img, self.np.array(m, dtype=self.np.float32), (112, 112), borderValue=0.0)
+
+    def _aligned_stats(self, aligned) -> tuple[float, float, float]:
+        """(sharpness, brightness, contrast) of the aligned face. Brightness uses the centre 80x80 (cheeks, eyes, nose),
+        so the warp border and hair do not count; contrast and sharpness use the whole 112x112 model input."""
+        cv2 = self.cv2
+        gray = cv2.cvtColor(aligned, cv2.COLOR_BGR2GRAY)
+        contrast = float(gray.std())
+        lap = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        return lap / max(1.0, contrast) ** 2, float(gray[16:96, 16:96].mean()), contrast
+
+    def _embed_aligned(self, aligned) -> list[float] | None:
+        np, cv2 = self.np, self.cv2
         blob = cv2.dnn.blobFromImage(aligned, 1.0 / 127.5, (112, 112), (127.5, 127.5, 127.5), swapRB=True)
         emb = self.rec.run(None, {self.rec_input: blob})[0].reshape(-1)
         norm = float(np.linalg.norm(emb))
-        if norm == 0:
-            raise InvalidImage("empty embedding")
+        if emb.size != EMBEDDING_DIM or not np.isfinite(emb).all() or norm == 0:
+            return None
         return (emb / norm).astype(np.float32).tolist()
+
+    def _embed(self, img, kps) -> list[float]:
+        aligned = self._align(img, kps)
+        emb = None if aligned is None else self._embed_aligned(aligned)
+        if emb is None:
+            raise InvalidImage("face alignment or encoding failed")
+        return emb
 
 
 def load_analyzer(settings) -> tuple[FaceAnalyzer | None, str | None]:
