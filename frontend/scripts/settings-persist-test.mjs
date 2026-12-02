@@ -57,7 +57,16 @@ await page.goto(`${base}/#/settings`, { waitUntil: "load" });
 await page.waitForTimeout(3500);
 const header = () => page.locator('[data-testid="backend-status"]').innerText();
 check("Header says System Online", (await header()).replace(" · recognition off", "") === "System Online", await header());
-check("Settings load from the backend", /Saved settings loaded from the backend/.test(await page.locator('[data-testid="st-basis"]').innerText()));
+check("Settings load from the backend (no offline notice)", (await page.locator('[data-testid="st-basis"]').count()) === 0 && (await page.locator('[data-testid="st-relock-seconds"]').count()) === 1);
+// show everything: the alert types and Advanced Settings (both collapsed by default)
+const expandAll = async () => {
+  for (const id of ["st-alerts-expand", "st-advanced-toggle"]) {
+    const b = page.locator(`[data-testid="${id}"]`);
+    if ((await b.getAttribute("aria-expanded")) !== "true") await b.click();
+  }
+  await page.waitForTimeout(1500);
+};
+await expandAll();
 check("No admin token prompt on this laptop", (await page.locator("#am-token").count()) === 0);
 
 // ---- every drop-down that the backend saves
@@ -72,24 +81,16 @@ const pick = async (testid) => {
   return [testid, next, await sel.inputValue()];
 };
 const picked = [];
-for (const id of ["st-relock-seconds", "st-fps-select", "st-alert-level-select", "st-cooldown-select"]) {
+const DROPS = ["st-relock-seconds", "st-sys-recognized_at_similarity-select", "st-sys-unknown_below_similarity-select", "st-sys-hold_timeout_s-select",
+  "st-sys-snapshot_retention_days-select", "st-alert-level-select", "st-cooldown-select"];
+for (const id of DROPS) {
   const r = await pick(id);
   picked.push(r);
   check(`Drop-down ${id} changes and saves`, r[1] !== "disabled" && r[1] === r[2], JSON.stringify(r));
 }
-// ---- Lock now (door is locked: unlock through manual override first, as the page does)
-await fetch(base + "/api/access/manual-unlock", { method: "POST", headers: { "Content-Type": "application/json", Origin: base }, body: JSON.stringify({ note: "test lock now" }) });
-await page.waitForTimeout(1500);
-const lockBtn = page.getByRole("button", { name: "Lock now", exact: true });
-const canLock = await lockBtn.isEnabled();
-if (canLock) await lockBtn.click();
-await page.waitForTimeout(1200);
-check("Lock now locks the virtual door", canLock && (await api("/api/door")).state === "LOCKED", `enabled=${canLock}`);
-// ---- Send test: honest result without Twilio
-await page.getByRole("button", { name: "Test SMS" }).click({ timeout: 5000 });
-await page.waitForTimeout(1500);
-const sendToast = (await page.locator(".am-toast").allInnerTexts()).join(" | ");
-check("Send test reports the real result (not configured), not a fake success", /not configured/i.test(sendToast), sendToast);
+// ---- Send Test Message: honest without a notification service
+check("Send Test Message is off until the notification service is connected", await page.locator('[data-testid="st-n-test"]').isDisabled()
+  && /Notification service needs to be connected\./.test(await page.locator('[data-testid="st-n-status"]').innerText()));
 
 // ---- every switch: flip it in the UI, wait for the backend to confirm
 const switches = page.getByRole("switch");
@@ -98,6 +99,7 @@ const labels = [];
 for (let i = 0; i < count; i++) {
   const s = switches.nth(i);
   const label = await s.getAttribute("aria-label");
+  if (label === "Security Alerts") continue; // the main switch locks the alert types: flipped last
   const was = (await s.getAttribute("aria-checked")) === "true";
   if (await s.isDisabled()) { check(`Switch "${label}" is usable`, false, "disabled"); continue; }
   await s.click({ timeout: 5000 });
@@ -106,23 +108,30 @@ for (let i = 0; i < count; i++) {
   labels.push(`${label}:${was}->${now}`);
   check(`Switch "${label}" changes and saves`, now === !was, `${was} -> ${now}`);
 }
+{
+  const s = page.getByRole("switch", { name: "Security Alerts", exact: true });
+  await s.click();
+  await page.waitForTimeout(900);
+  check(`Switch "Security Alerts" changes and saves`, (await s.getAttribute("aria-checked")) === "false" && (await api("/api/settings")).alerts.alerts_enabled === false);
+}
 const saved = await api("/api/settings");
-const snapshot = (v) => JSON.stringify({ access: v.access, alerts: { ...v.alerts, levels: undefined, cooldown_seconds_range: undefined }, fps: v.camera.frame_rate });
+const snapshot = (v) => JSON.stringify({ access: v.access, alerts: { ...v.alerts, levels: undefined, cooldown_seconds_range: undefined }, system: { ...v.system, restore_pending: undefined } });
 const want = snapshot(saved);
 const toasts = await page.locator(".am-toast").allInnerTexts();
 check("Each change shows a Saved message", toasts.some((t) => /Saved:/.test(t)) && !toasts.some((t) => /Not saved/.test(t)), toasts.join(" | "));
 const uiState = async () => JSON.stringify(await page.getByRole("switch").evaluateAll((xs) => xs.map((x) => x.getAttribute("aria-checked"))))
-  + JSON.stringify(await Promise.all(["st-relock-seconds", "st-fps-select", "st-alert-level-select", "st-cooldown-select"].map((id) => page.locator(`[data-testid="${id}"]`).inputValue().catch(() => null))));
+  + JSON.stringify(await Promise.all(DROPS.map((id) => page.locator(`[data-testid="${id}"]`).inputValue().catch(() => null))));
 const uiBefore = await uiState();
 await page.screenshot({ path: `${out}/1-after-changes.png` });
 
 // ---- theme: local, works even offline later
-await page.getByRole("radio", { name: "Light" }).click();
+await page.locator('[data-testid="st-theme"]').getByRole("radio", { name: "Light" }).click();
 await page.waitForTimeout(500);
 
 // ---- reload
 await page.reload({ waitUntil: "load" });
 await page.waitForTimeout(3500);
+await expandAll();
 check("After a browser reload the page shows the saved values", (await uiState()) === uiBefore, `${uiBefore} vs ${await uiState()}`);
 check("Theme kept after reload", (await page.evaluate(() => document.documentElement.dataset.theme)) === "light");
 
@@ -133,7 +142,7 @@ const offSwitches = await page.getByRole("switch").evaluateAll((xs) => xs.map((x
 check("Backend stopped: header says Backend Offline", (await header()) === "Backend Offline", await header());
 check("Backend stopped: backend controls disabled with an explanation", offSwitches.every(Boolean)
   && /No answer from/.test(await page.locator('[data-testid="st-offline-help"]').innerText().catch(() => "")), JSON.stringify(offSwitches));
-await page.getByRole("radio", { name: "Dark" }).click();
+await page.locator('[data-testid="st-theme"]').getByRole("radio", { name: "Dark" }).click();
 await page.waitForTimeout(400);
 check("Theme still works while the backend is offline", (await page.evaluate(() => document.documentElement.dataset.theme)) === "dark");
 await page.screenshot({ path: `${out}/2-backend-stopped.png` });

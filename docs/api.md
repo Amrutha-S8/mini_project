@@ -48,7 +48,12 @@ API description.
 | GET | `/api/events/{id}/snapshot` | reader | JPEG snapshot of an `unknown_person` event (404 if none) |
 | GET | `/api/door` | reader | Virtual door state, including `auto_relock` and `relock_seconds` |
 | POST | `/api/door/lock` | admin | Lock the virtual door now. There is no direct door-unlock endpoint; see manual override above |
-| POST | `/api/notifications/test` | admin | Send a test WhatsApp/SMS message. `status`: `not_configured`, `failed` (with redacted `errors`), or `accepted` (Twilio queued it). Delivery is then checked with Twilio in the background and recorded as `delivered` (confirmed), `sent` (handed to the carrier, not confirmed) or `failed`; see `last_delivery` in `/api/settings` and the notification events |
+| POST | `/api/notifications/test` | admin | `?channel=sms\|email` (default: the chosen method). Sends one test message per channel now, no retry, no fallback. `results[]` with `status`: `not_configured`, `failed` (with redacted `errors`) or `submitted` (MSG91 / the mail server accepted it). An SMS later becomes `delivered` only through an MSG91 delivery report |
+| GET | `/api/notifications/config` | admin | MSG91 / SMTP connection for Advanced Settings: `msg91` (`authkey_set`, template IDs, sender), `smtp` (host, port, user, `password_set`, from, security), `webhook` (`url` or null, `public_base_url_set`), `status`, `latest_error`. Never returns the auth key or password |
+| PUT | `/api/notifications/config` | admin | Partial `{msg91_authkey, msg91_template_id, msg91_otp_template_id, msg91_sender, smtp_host, smtp_port, smtp_user, smtp_password, smtp_from, smtp_security: starttls\|ssl\|none}`. Validated (422 with a plain reason), written to `backend/.env`, read back to confirm, applied without a restart. A webhook token is created with the auth key. Logged as a `settings` event with field **names** only |
+| POST | `/api/notifications/check-email` | admin | Connects and logs in to the SMTP server without sending anything: `{ok, detail}` |
+| GET | `/api/notifications/history` | admin | Recent notification jobs `{items: [{channel, status: pending\|retrying\|sending\|submitted\|delivered\|failed\|interrupted, text, error, ...}], latest_error}` |
+| POST | `/api/notifications/msg91-dlr/{token}` | secret URL | MSG91 delivery reports (form field `data` or a JSON body). MSG91 does not sign webhooks, so the long random `{token}` in the URL is the check: any other token gets 404. Status 1 → `delivered`; 2, 9, 16, 17, 25, 26 → `failed`. Never downgrades a delivered message |
 | GET | `/api/security/events` | reader | Security Events feed. `?range=24h\|7d\|30d\|all&category=all\|access\|suspicious\|alerts\|notifications&member=<id>\|unknown&page&page_size(≤100)&after_id`. Returns `{items, total, page, page_size}`; decision events carry their current `hold_state`, notification events the `for_message` they were sent for. `alerts` also feeds the header bell |
 | GET | `/api/security/events/{id}` | reader | One event with its AccessEngine decision, the HOLD chain (HOLD → resolution/expiry), door changes, notifications, linked camera snapshot, `findings` that include it, and a backend-written `similarity_note` |
 | GET | `/api/security/summary` | reader | `?range=`. Attempt counts `{total, authorized, denied, suspicious, hold, pending_holds}` (same rules as `/api/access/stats`) |
@@ -58,8 +63,8 @@ API description.
 | GET | `/api/analytics` | reader | Page 5. `?range=24h\|7d\|30d\|all` (default `7d`). One report: `totals` (attempt counts), `trend[]` buckets (per hour for 24h, per day for 7d/30d, per week for "all" spans over 62 days) with attempts and `alerts`/`alerts_high`, `by_hour[24]`, `members[]` (`kind` member, uncertain, unknown or manual; removed members show as "(removed)"), `hold_outcomes` (raised, approved, denied, expired, superseded, pending), `alerts` by severity, and `previous` totals for the period before (null for "all"). Uses the same attempt rules as `/api/security/summary`, so every series adds up to `totals` |
 | GET | `/api/analytics/export.csv` | reader | `?range=`. The same report as CSV (summary, trend, time of day, members, HOLD outcomes). Cells are escaped like `/api/security/export.csv` |
 
-| GET | `/api/settings` | reader | Page 6. Everything the Settings page shows: `access` (same as `/api/access/settings`), `door`, `alerts` (alert preferences), `camera` (`frame_rate`, live `status`, `vision`), `notifications` (`channels` configured yes/no, `missing` .env variable **names**, `recipient` masked to the last 4 digits, `last_delivery`), `admin` (`admin_token_set`, `allowed_origins`) and read-only `system` values from `.env`. It never contains a token, Twilio credential or full phone number (tested) |
-| PATCH | `/api/settings/alerts` | admin | Partial `{notify_unknown_person, notify_hold, notify_manual_override: bool, security_alert_level: "off"\|"high"\|"medium", cooldown_seconds: 30..3600}`. Decides which recorded events also send WhatsApp/SMS. Events are always recorded. Each change is logged as a `settings` event |
+| GET | `/api/settings` | reader | Page 6. Everything the Settings page shows: `access` (same as `/api/access/settings`), `door`, `alerts` (alert preferences), `camera` (`frame_rate`, live `status`, `vision`), `notifications` (`channels` sms/email connected yes/no, `recipient` masked to the last 4 digits, `last_delivery`, `status`), `admin` (`admin_token_set`, `allowed_origins`) and `system` values. It never contains a token, MSG91 auth key, SMTP password or full phone number (tested) |
+| PATCH | `/api/settings/alerts` | admin | Partial `{alerts_enabled (main switch), method: "sms"\|"email"\|"both", notify_unknown_person, notify_access_denied, notify_repeated_failures, notify_tampering (camera disconnected / covered), notify_system, notify_hold, notify_manual_override, notify_guests, notify_access_granted: bool, security_alert_level: "off"\|"high"\|"medium", cooldown_seconds: 30..3600}`. Decides which recorded events also send an SMS / email. Events are always recorded. Each change is logged as a `settings` event |
 | PATCH | `/api/settings/camera` | admin | `{frame_rate: 1..10}` frames per second Live Monitoring sends; sent to the browser in the `/ws/camera` `ready` message. Logged as a `settings` event |
 | GET | `/api/settings/admin-check` | admin | `{ok: true}` when the token is accepted. Changes nothing; lets the Settings page verify the token in the tab |
 
@@ -67,16 +72,16 @@ All `/api/security/*` and `/api/analytics*` routes are read-only (GET), enforced
 and none of them can unlock the door or record an access decision (tested).
 
 Settings stay in two places on purpose:
-* `backend/.env` (read at startup, never returned by the API): admin token, Twilio credentials and numbers, recognition thresholds, HOLD timeout.
+* `backend/.env` (read at startup, never returned by the API): admin token, MSG91 auth key and template IDs, SMTP login, recognition thresholds, HOLD timeout. The MSG91 / SMTP values can also be written from Advanced Settings (`PUT /api/notifications/config`).
 * `settings` table (changed from the Settings page): `access.*` (face recognition, manual override, relock), `alerts.*` and `camera.*`.
-Provider error text is stored with the Twilio account SID and auth token replaced by `[redacted]`. Analytics never decides access and never touches the door.
+Provider error text is stored with the MSG91 auth key, SMTP password and the homeowner's number replaced by `[redacted]` / masked. Analytics never decides access and never touches the door.
 
 ### Security analysis (`app/security/analysis.py`)
 
 Deterministic pattern detection over recorded decisions and events. No model or network call is made. It flags
 and explains; it never decides access, never writes `access_decisions`, and does not import AccessEngine or the
 door. After each new decision, unknown person or failed notification it re-checks the last hour and logs new
-medium/high findings once as `security_alert` events; `high` ones are also sent to the homeowner by WhatsApp/SMS.
+medium/high findings once as `security_alert` events; `high` ones are also sent to the homeowner by SMS / email.
 
 | Finding | Severity | Rule |
 |---|---|---|
@@ -88,7 +93,7 @@ medium/high findings once as `security_alert` events; `high` ones are also sent 
 | Alerts could not be delivered | medium | `notification_failed` events |
 | HOLD requests not answered | low | HOLDs that expired |
 | Door unlocked by manual override | low | every manual override |
-| WhatsApp/SMS not set up | low | alerts recorded as not sent |
+| SMS / email not set up | low | alerts recorded as not sent |
 
 ## Camera view (MJPEG) and network
 
@@ -152,6 +157,6 @@ Server sends `{"type": "hello", "version"}`, then `{"type": "event", "event": {.
 
 Event types: `camera_connected`, `camera_disconnected`, `face_detected`, `member_recognized`,
 `unknown_person`, `recognition_uncertain`, `access_decision`, `door_state`, `security_alert`, `settings`, `system`,
-`enrollment`, and the notification events `notification_accepted` (Twilio queued it), `notification_sent`
-(`data.delivery` = `delivered` when Twilio confirmed delivery, `sent` when only handed to the carrier),
+`enrollment`, and the notification events `notification_accepted` (MSG91 or the mail server accepted it), `notification_sent`
+(`data.delivery` = `delivered` when an MSG91 delivery report confirmed it),
 `notification_unconfirmed` (no confirmation in time), `notification_failed`, `notification_not_configured`.

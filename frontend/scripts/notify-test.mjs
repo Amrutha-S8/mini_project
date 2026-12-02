@@ -1,7 +1,8 @@
 /**
- * Settings > WhatsApp / SMS > Configure in Chromium, against a real backend that uses the REAL Twilio transport.
- * Without a Twilio account (and, in the sandbox, without internet) every send must fail and say why: nothing may be
- * reported as sent or delivered. Usage: node scripts/notify-test.mjs <server.py> <outDir>
+ * Settings > Notifications against a real backend that uses the REAL MSG91 and SMTP code (no fakes).
+ * Without an MSG91 account or mail server (and, in the sandbox, without internet) every send must fail and say why:
+ * nothing may be reported as submitted or delivered. Saved values must survive a backend restart.
+ * Usage: node scripts/notify-test.mjs <notify_ui_server.py> <outDir>
  */
 import { createRequire } from "node:module";
 import { spawn } from "node:child_process";
@@ -15,9 +16,12 @@ const base = "http://127.0.0.1:8000";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const DIR = `${out}/data`;
 rmSync(DIR, { recursive: true, force: true });
+const env = { ...process.env };
+delete env.SHS_ADMIN_TOKEN;
+delete env.SHS_PUBLIC_BASE_URL;
 const startBackend = async () => {
   const fd = openSync(`${out}/backend.log`, "a");
-  const p = spawn("python3", [SERVER, DIR], { env: process.env, stdio: ["ignore", fd, fd] });
+  const p = spawn("python3", [SERVER, DIR, "real"], { env, stdio: ["ignore", fd, fd] });
   for (let i = 0; i < 60; i++) { try { if ((await fetch(base + "/api/health")).ok) break; } catch { /* starting */ } await sleep(250); }
   return p;
 };
@@ -26,80 +30,71 @@ let be = await startBackend();
 const results = [];
 const check = (name, ok, detail = "") => { results.push({ name, ok }); console.error(`${ok ? "PASS" : "FAIL"} ${name} ${ok ? "" : String(detail).slice(0, 200)}`); };
 const until = async (fn, ms = 15000) => { const end = Date.now() + ms; while (Date.now() < end) { try { const v = await fn(); if (v) return v; } catch { /* retry */ } await sleep(300); } return null; };
-const TOKEN = "0123456789abcdef0123456789abcdef";
+const AUTHKEY = "421337AbCdEfGhIjKlMnOpQr1";
+const PASSWORD = "abcd efgh ijkl mnop";
 const b = await chromium.launch({ executablePath: process.env.CHROME_PATH, args: ["--no-zygote"] });
 const page = await b.newPage({ viewport: { width: 1366, height: 768 } });
 const errors = [], consoleText = [], bad = [];
 page.on("pageerror", (e) => errors.push(String(e)));
 page.on("console", (m) => consoleText.push(m.text()));
 page.on("response", (r) => { if (r.url().includes("/api/") && r.status() >= 500) bad.push(`${r.status()} ${r.url()}`); });
+const tid = (id) => page.locator(`[data-testid="${id}"]`);
+const toasts = async () => (await page.locator(".am-toast").allInnerTexts()).join(" ");
 try {
   await page.goto(`${base}/#/settings`, { waitUntil: "load" });
   await sleep(2500);
-  const card = () => page.locator('section[aria-label="WhatsApp / SMS"]').innerText();
-  const rowState = async (id) => (await page.locator(`[data-testid="${id}"] .st-state`).first().innerText()).trim();
-  const states = async () => Promise.all(["st-twilio", "st-whatsapp", "st-sms", "st-recipient"].map(rowState));
-  check("Card: all four parts Missing, nothing claims Configured", JSON.stringify(await states()) === JSON.stringify(["Missing", "Missing", "Missing", "Missing"])
-    && /Set up…/.test(await card()), JSON.stringify(await states()));
-  await page.locator('[data-testid="st-test-sms"]').click();
-  check("Card Test SMS without values: honest 'not configured' toast", !!(await until(async () => /SMS test not sent: not configured/.test((await page.locator(".am-toast").allInnerTexts()).join(" ")))));
-  await page.locator('[data-testid="st-notify-configure"]').click();
-  await page.locator('[data-testid="notify-dialog"]').waitFor();
-  check("Dialog shows both channels not ready, naming the missing values", /WhatsApp not ready \(TWILIO_ACCOUNT_SID/.test(await page.locator('[data-testid="n-channels"]').innerText()));
-  await page.locator('[data-testid="n-test-sms"]').click();
-  check("Test SMS without an account: 'Not sent: missing …', not a success", !!(await until(async () => /Not sent: missing TWILIO_ACCOUNT_SID/.test(await page.locator('[data-testid="n-test-sms-status"]').innerText()))));
-  await page.locator('[data-testid="n-diagnose"]').click();
-  check("Check set-up names the problem", !!(await until(async () => /PROBLEM\s+Twilio account:.*not set/s.test(await page.locator('[data-testid="n-checks"]').innerText()))));
-  await page.locator('[data-testid="n-auth_token"]').fill("not-a-token");
-  await page.locator('[data-testid="n-save"]').click();
-  check("A malformed Auth Token is refused with the rule", !!(await until(async () => /32 hex characters/.test(await page.locator('[data-testid="n-error"]').innerText()))));
-  await page.locator('[data-testid="n-account_sid"]').fill("AC" + "0".repeat(32));
-  await page.locator('[data-testid="n-auth_token"]').fill(TOKEN);
-  await page.locator('[data-testid="n-whatsapp_from"]').fill("whatsapp:+14155238886");
-  await page.locator('[data-testid="n-homeowner_phone"]').fill("+91 98123 45678");
-  await page.locator('[data-testid="n-save"]').click();
-  const parts = async () => page.locator('[data-testid="n-status"]').innerText();
-  check("WhatsApp alone: WhatsApp Configured, SMS still Missing", !!(await until(async () => /WhatsApp: Configured/.test(await parts()) && /SMS: Missing/.test(await parts()))), await parts().catch(() => ""));
-  await page.locator('[data-testid="n-sms_from"]').fill("+15005550006");
-  await page.locator('[data-testid="n-save"]').click();
-  check("Saved: both channels ready, prefix and spaces normalised", !!(await until(async () => /WhatsApp ready · SMS ready/.test(await page.locator('[data-testid="n-channels"]').innerText()))));
-  const env = readFileSync(readFileSync(`${out}/backend.log`, "utf8").match(/env file: (\S+)/)[1], "utf8");
-  check("Values written to the .env file", env.includes("TWILIO_WHATSAPP_FROM=+14155238886") && env.includes("HOMEOWNER_PHONE=+919812345678"));
+  check("Not connected: one plain line, Send Test off", /^Notification service needs to be connected\./.test(await tid("st-n-status").innerText()) && (await tid("st-n-test").isDisabled()));
+  await page.locator("#st-n-name").fill("Asha");
+  await page.locator("#st-n-phone").fill("9812345678");
+  await page.locator("#st-n-email").fill("asha@example.com");
+  await tid("st-n-method").getByRole("radio", { name: "SMS + Email" }).click();
+  await tid("st-n-save").click();
+  await sleep(1200);
+  await tid("st-n-connect").click();
+  await sleep(1500);
+  check("Advanced: SMS and Email not connected", /SMS \(MSG91\): Not connected · Email: Not connected/.test(await tid("st-c-state").innerText()));
+  await tid("st-c-smtp_port").fill("99999");
+  await tid("st-c-save").click();
+  check("An impossible SMTP port is refused with the reason", !!(await until(async () => /Not saved: .*port/i.test(await toasts()))), await toasts());
+  await tid("st-c-smtp_port").fill("");
+  await tid("st-c-msg91_authkey").fill(AUTHKEY);
+  await tid("st-c-msg91_template_id").fill("65a1b2c3d4e5f60718293a4b");
+  await tid("st-c-smtp_host").fill("smtp.gmail.com");
+  await tid("st-c-smtp_user").fill("asha.alerts@gmail.com");
+  await tid("st-c-smtp_password").fill(PASSWORD);
+  await tid("st-c-smtp_from").fill("asha.alerts@gmail.com");
+  await tid("st-c-save").click();
+  check("Saved: both services ready (not yet tested)", !!(await until(async () => /SMS \(MSG91\): Saved, not tested yet · Email: Saved, not tested yet/.test(await tid("st-c-state").innerText()))),
+    await tid("st-c-state").innerText().catch(() => ""));
+  const envText = readFileSync(readFileSync(`${out}/backend.log`, "utf8").match(/env file: (\S+)/)[1], "utf8");
+  check("Values written to the .env file", envText.includes(`MSG91_AUTHKEY=${AUTHKEY}`) && /SMTP_HOST=smtp\.gmail\.com/.test(envText) && /SMTP_PORT=587/.test(envText));
   const cfg = await (await fetch(base + "/api/notifications/config")).text();
-  check("The Auth Token is never returned or shown", !cfg.includes(TOKEN) && !(await page.content()).includes(TOKEN) && !consoleText.join(" ").includes(TOKEN));
-  await page.locator('[data-testid="n-test-sms"]').click();
-  const sms = await until(async () => { const t = await page.locator('[data-testid="n-test-sms-status"]').innerText(); return /Failed/.test(t) ? t : null; }, 30000);
-  check("Real Test SMS (Twilio unreachable from here): reported as Failed with the reason", !!sms, sms);
-  await page.locator('[data-testid="n-test-whatsapp"]').click();
-  const wa = await until(async () => { const t = await page.locator('[data-testid="n-test-whatsapp-status"]').innerText(); return /Failed/.test(t) ? t : null; }, 30000);
-  check("Real Test WhatsApp: reported as Failed with the reason", !!wa, wa);
-  await sleep(3500);
-  const hist = await page.locator('[data-testid="n-history"]').innerText();
-  check("History lists both test messages as Failed, none as Sent or Delivered", (hist.match(/Failed/g) ?? []).length >= 2 && !/Delivered|Sent to Twilio/.test(hist), hist);
-  check("Latest error is shown", /network error|could not be reached|URLError|Tunnel|refused/i.test(await page.locator('[data-testid="n-latest-error"]').innerText()),
-    await page.locator('[data-testid="n-latest-error"]').innerText());
-  await page.locator('[data-testid="n-diagnose"]').click();
-  check("Check set-up reports Twilio unreachable", !!(await until(async () => /could not be reached/.test(await page.locator('[data-testid="n-checks"]').innerText()), 30000)));
-  await page.screenshot({ path: `${out}/notify-dialog.png` });
-  const toggle = page.getByRole("switch", { name: /Access granted/ });
-  await toggle.click();
-  check("An event toggle is saved in the backend", !!(await until(async () => (await (await fetch(base + "/api/settings")).json()).alerts.notify_access_granted === false)));
-  await page.keyboard.press("Escape");
-  check("Card refreshed by itself: all four parts Configured", !!(await until(async () => JSON.stringify(await states()) === JSON.stringify(["Configured", "Configured", "Configured", "Configured"]), 8000)),
-    JSON.stringify(await states()));
-  await page.locator('[data-testid="st-test-whatsapp"]').click();
-  check("Card Test WhatsApp: real send through Twilio code, reported as failed with the reason (no fake success)",
-    !!(await until(async () => /WhatsApp test failed: whatsapp: network error/.test((await page.locator(".am-toast").allInnerTexts()).join(" ")), 30000)));
+  check("The auth key and SMTP password are never returned or shown", !cfg.includes(AUTHKEY) && !cfg.includes(PASSWORD)
+    && !(await page.content()).includes(AUTHKEY) && !(await page.content()).includes(PASSWORD) && !consoleText.join(" ").includes(AUTHKEY));
+  check("Webhook explained as off without a public https address", /public https address/.test(await tid("st-c-webhook").innerText()));
+  await tid("st-c-check-email").click();
+  const chk = await until(async () => { const t = await tid("st-c-check").innerText(); return /problem/.test(t) ? t : null; }, 40000);
+  check("Check email server (unreachable from here): a plain problem, nothing sent", !!chk, chk);
+  await tid("st-n-test").click();
+  const t = await until(async () => { const x = await toasts(); return /Test SMS failed/.test(x) && /Test Email failed/.test(x) ? x : null; }, 60000);
+  check("Real Send Test Message (MSG91 and SMTP unreachable): both reported as Failed with a reason", !!t, await toasts());
+  check("No Submitted or Delivered claimed", !/submitted|delivered\./i.test(t ?? ""), t);
+  await sleep(6000);
+  const hist = await tid("st-c-history").locator("li").evaluateAll((xs) => xs.map((x) => x.dataset.status));
+  check("History lists both test messages as Failed", hist.filter((s) => s === "failed").length >= 2 && !hist.includes("submitted") && !hist.includes("delivered"), hist.join(","));
+  check("Latest problem shown in plain words", /could not be reached|refused|network|mail server/i.test(await tid("st-c-error").innerText()), await tid("st-c-error").innerText().catch(() => ""));
+  check("Main card: last message refused", /last message was refused/.test(await tid("st-n-status").innerText()), await tid("st-n-status").innerText());
+  await page.screenshot({ path: `${out}/notify-real.png` });
   // restart: a new backend process loads the saved file with the app's own loader
   await stopBackend(be);
   be = await startBackend();
   await page.goto(`${base}/#/settings`, { waitUntil: "load" });
-  await sleep(2500);
-  check("After a restart the saved values are loaded: all four Configured", JSON.stringify(await states()) === JSON.stringify(["Configured", "Configured", "Configured", "Configured"]),
-    JSON.stringify(await states()));
+  await sleep(3000);
+  check("After a restart: service still connected, details kept", !/needs to be connected/.test(await tid("st-n-status").innerText())
+    && (await page.locator("#st-n-phone").inputValue()) === "+919812345678" && (await tid("st-n-method").locator("[aria-checked=true]").innerText()) === "SMS + Email");
   const after = await (await fetch(base + "/api/notifications/config")).json();
-  check("After restart: token still never returned, SID masked", after.auth_token_set === true && !JSON.stringify(after).includes(TOKEN) && after.account_sid === "AC…0000");
-  await page.screenshot({ path: `${out}/settings-card-configured.png` });
+  check("After restart: auth key and password still never returned", after.msg91.authkey_set === true && after.smtp.password_set === true
+    && !JSON.stringify(after).includes(AUTHKEY) && !JSON.stringify(after).includes(PASSWORD));
   check("No page errors or 5xx", errors.length === 0 && bad.length === 0, [...errors, ...bad].join(" | "));
 } catch (e) {
   check("test run completed", false, String(e).slice(0, 300));

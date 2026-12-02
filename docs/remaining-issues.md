@@ -10,7 +10,7 @@ Status as of the final audit, before testing on the Windows laptop.
 | Real model loading (`det_10g.onnx`, `w600k_r50.onnx`) | No models or packages in the sandbox | Steps 6 and 8 (`test_vision_runtime.py`) |
 | Real detection and recognition with the webcam | No camera; only Chromium's fake camera and a scripted test server | Steps 11–14 |
 | Thresholds 0.50 / 0.35 / margin 0.08, blur gate 40 | Never measured on a real camera | Step 13 numbers and step 15 |
-| Twilio WhatsApp/SMS delivery | No credentials; tested only against a fake Twilio | "Later: WhatsApp / SMS" in the guide |
+| MSG91 SMS and SMTP email delivery, MSG91 delivery reports | No MSG91 account, mail account or internet; tested against local fakes (request format, statuses, webhook) and the real code without internet (honest failures) | Windows guide K, L, M |
 | A real language model (Ollama or cloud) | No internet or model in the sandbox; tested with a MOCK OpenAI-compatible server | "Later: AI explanations" in the guide |
 | Neural embeddings for the knowledge base | Same; tested with a mock embedder | Set `SHS_EMBED_MODEL`, then `GET /api/intel/kb/eval` |
 
@@ -29,14 +29,15 @@ Status as of the final audit, before testing on the Windows laptop.
 | One admin token, no user accounts or roles | Everyone with the token is "admin"; the audit log records the device, not a person | Needs a decision (see report) |
 | Liveness: implemented, off by default, simulation-tested only | A photo or screen can still pass until it is switched on; a video replay can pass even then | `scripts/liveness_probe.py` on the laptop |
 | ML: Isolation Forest rejected; z-score finding evaluated on scripted scenarios only | Real-home precision unknown | `scripts/evaluate_anomaly.py --db data/shs.db` after a few weeks |
-| WhatsApp snapshot needs a public https address | Without it, alerts are text only (by design) | `SHS_PUBLIC_BASE_URL` |
+| SMS "Delivered" needs MSG91 delivery reports, which need a public https address | Without it an SMS stays "Submitted"; email never reports delivery | `SHS_PUBLIC_BASE_URL` + webhook URL in MSG91 |
+| MSG91 DLT variables are limited to 30 characters | The SMS carries one short line; the email has the full text | DLT rule in India |
 
 ## Fixed in the final audit
 
 See the audit report in the conversation and the commit "Final audit". In short: decision seal and door re-check,
 door audit row before unlock, Host-header check (DNS rebinding), upload size limit before reading, admin-token
 throttling, `?token=` redacted from logs, `/docs` disabled, photo validation on `/faces`, hourly snapshot cleanup,
-honest Twilio statuses with SMS fallback after a WhatsApp failure, phone numbers redacted, queue overflow recorded,
+honest provider statuses with a one-time fallback to the other channel, phone numbers redacted, queue overflow recorded,
 Dashboard connected to real data, Access Management no longer fails on data it does not show, pinned vision
 packages, safer model download, database indexes, stale files and docs removed or updated.
 
@@ -45,7 +46,8 @@ packages, safer model download, database indexes, stale files and docs removed o
 | Item | Status |
 |---|---|
 | Notification retries lost on restart | Fixed: `notification_jobs` table (schema v4); queued sends, retries and delivery checks survive restarts |
-| Twilio delivery-status callbacks | Implemented (signed, verified against Twilio's documented example); need `SHS_PUBLIC_BASE_URL`; REAL TEST PENDING |
-| Real WhatsApp/SMS delivery | REAL TEST PENDING (Windows guide L, M) |
+| Twilio / WhatsApp | Removed: replaced by SMS through MSG91 and email through SMTP (Settings redesign round) |
+| MSG91 delivery-report webhook | Implemented (secret URL token, status codes 1 / 2, 9, 16, 17, 25, 26); needs `SHS_PUBLIC_BASE_URL`; REAL TEST PENDING |
+| Real SMS / email delivery | REAL TEST PENDING (Windows guide K, L, M) |
 | Spline scene | PENDING (not supplied) — `docs/3d-integration.md` |
 | Admin accounts / roles | NOT IMPLEMENTED (single shared token; review in `docs/architecture.md`) |

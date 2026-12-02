@@ -133,7 +133,7 @@ def test_notification_history_links_to_the_alert(app, client, clock):
             break
         time.sleep(0.05)
     assert notes and notes[0]["type"] == "notification_not_configured"  # never silently dropped
-    assert notes[0]["for_message"] == "Unknown person detected"
+    assert notes[0]["for_message"].startswith("DENY: unknown person")  # unknown-face alerts follow AccessEngine's DENY
 
 
 def test_pagination_range_and_validation(app, client, clock):
@@ -282,11 +282,11 @@ def test_denied_registered_member_explained(app, client, clock):
 def test_high_alert_is_sent_to_homeowner(make_settings, clock):
     sent = []
 
-    def transport(url, form, auth):
-        sent.append(form["Body"])
-        return 201, "{}"
+    def transport(url, body, headers):
+        sent.append(body["recipients"][0]["alert"])
+        return 200, '{"type": "success", "message": "1"}'
 
-    s = make_settings(twilio_account_sid="AC1", twilio_auth_token="t", twilio_whatsapp_from="+1000", homeowner_phone="+1999")
+    s = make_settings(msg91_authkey="key12345678", msg91_template_id="tmpl123456", homeowner_phone="+919999999999")
     app = build(s, clock, transport)
     with TestClient(app):
         d = Driver(app, clock)
@@ -295,10 +295,10 @@ def test_high_alert_is_sent_to_homeowner(make_settings, clock):
             clock.advance(30)
         app.state.notifier.drain()
         for _ in range(40):
-            if any("Repeated failed access attempts" in b for b in sent):
+            if "Repeated failed attempts" in sent:
                 break
             time.sleep(0.05)
-    assert any("Repeated failed access attempts" in b for b in sent)
+    assert "Repeated failed attempts" in sent
 
 
 # ---------------------------------------------------------------- security boundary

@@ -31,7 +31,7 @@ const PAGE_MARK = {
   "Access Management": ".family-card",
   "Security Events": ".se-grid .se-table-card",
   Analytics: ".an-trend-card",
-  Settings: ".st-grid .st-access-card",
+  Settings: ".st-grid .st2-access",
 };
 const noAssistantLinks = () =>
   page.evaluate(() => ![...document.querySelectorAll("a[href], button")].some((el) => /ai-assistant|AI Assistant/i.test((el.getAttribute("href") ?? "") + el.textContent)));
@@ -66,7 +66,7 @@ await page.waitForTimeout(400);
 const settingsText = async () => {
   await page.locator("nav a", { hasText: "Settings" }).click();
   await page.waitForTimeout(1500);
-  return page.locator(".st-access-card").textContent();
+  return page.locator(".st2-access").textContent();
 };
 const st = await settingsText();
 check("Settings holds Face Recognition, Manual Override and Automatic Relock", /Face Recognition/.test(st) && /Manual Override/.test(st) && /Automatic Relock/.test(st));

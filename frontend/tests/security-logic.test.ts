@@ -45,7 +45,9 @@ describe("eventRow: other records", () => {
     expect([r.title, r.who, r.details, r.badge]).toEqual(["Repeated failed access attempts", "Unknown Visitor", "4 failed attempts in 2 min", "ALERT"]);
   });
   test("notification history", () => {
-    expect(eventRow(ev({ type: "notification_sent", data: { channel: "whatsapp" }, for_message: "Unknown person detected" })).title).toBe("Alert Sent via WhatsApp");
+    expect(eventRow(ev({ type: "notification_sent", data: { channel: "sms" }, for_message: "Unknown person detected" })).title).toBe("Alert Sent via SMS");
+    expect(eventRow(ev({ type: "notification_sent", data: { channel: "sms", delivery: "delivered" } })).title).toBe("Alert Delivered via SMS");
+    expect(eventRow(ev({ type: "notification_accepted", data: { channel: "email" } })).title).toBe("Alert Submitted (Email)");
     const nc = eventRow(ev({ type: "notification_not_configured", severity: "warning", for_message: "Unknown person detected" }));
     expect([nc.title, nc.badge]).toEqual(["Alert Not Sent", "WARN"]);
   });

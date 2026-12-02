@@ -123,7 +123,7 @@ for (const [label, cat] of [["Access Decisions", "access"], ["Suspicious Activit
   if (cat === "suspicious") await snap("suspicious-tab");
   if (cat === "notifications") {
     const t = await text("tbody");
-    check("Notification history shows real delivery records", /Alert Not Sent/.test(t) && /not configured/.test(t), t.slice(0, 120));
+    check("Notification history shows real delivery records", /Alert Not Sent/.test(t) && /Notification service not connected/.test(t), t.slice(0, 120));
   }
 }
 

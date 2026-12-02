@@ -30,22 +30,22 @@ APP = Path(__file__).resolve().parent.parent / "app"
 
 
 class FakeTwilio:
-    """Records every message. Answers like Twilio (the reply echoes the body, as the real API does)."""
+    """MSG91 Flow API double (name kept for the tests below). Each SMS is recorded as {"To": "+<number>", "Body": the
+    template variables joined}; `refuse` makes MSG91 answer an error."""
 
     def __init__(self):
         self.sent: list[dict] = []
         self.refuse = False
 
-    def __call__(self, url, form, auth):
-        if form is None:
-            return 200, json.dumps({"sid": "SM" + "0" * 32, "status": "delivered"})
-        self.sent.append(dict(form))
+    def __call__(self, url, body, headers):
+        r = body["recipients"][0]
+        self.sent.append({"To": "+" + r["mobiles"], "Body": " | ".join(str(v) for k, v in r.items() if k != "mobiles")})
         if self.refuse:
-            return 400, json.dumps({"code": 21211, "message": "Invalid 'To' Phone Number", "body": form.get("Body")})
-        return 201, json.dumps({"sid": "SM" + "1" * 32, "status": "queued", "body": form.get("Body")})
+            return 400, json.dumps({"type": "error", "message": "Invalid mobile number"})
+        return 200, json.dumps({"type": "success", "message": f"3666{len(self.sent):020d}"})
 
     def codes_to(self, to: str) -> list[str]:
-        return [re.search(r"\b(\d{6})\b", m["Body"]).group(1) for m in self.sent if m.get("To") == to and "visitor code" in m["Body"]]
+        return [re.search(r"\b(\d{6})\b", m["Body"]).group(1) for m in self.sent if m.get("To") == to and "Visitor code" in m["Body"]]
 
 
 @pytest.fixture
@@ -55,8 +55,7 @@ def tw():
 
 @pytest.fixture
 def client(make_settings, clock, tw):
-    s = make_settings(twilio_account_sid="AC" + "a" * 32, twilio_auth_token="f0" * 16, twilio_sms_from="+15005550006",
-                      homeowner_phone="+919800000001")
+    s = make_settings(msg91_authkey="385291AbCdEfGh12345678", msg91_template_id="6650f1a2d6fc05", homeowner_phone="+919800000001")
     app = create_app(s, analyzer_factory=lambda s: (FakeAnalyzer(), None), clock=clock, background=False, notifier_transport=tw)
     with TestClient(app) as c:
         c.clock, c.app_state = clock, app.state
@@ -172,7 +171,7 @@ def test_valid_code_asks_homeowner_without_the_code(client, tw):
     assert v.status_code == 200 and v.json()["state"] == "verified"
     client.app_state.notifier.drain()
     to_owner = [m for m in tw.sent if m["To"] == "+919800000001"]
-    assert to_owner and "Priya Visitor" in to_owner[-1]["Body"] and "Approve or reject" in to_owner[-1]["Body"]
+    assert to_owner and "Visitor needs approval" in to_owner[-1]["Body"]
     assert tw.codes_to(PHONE)[-1] not in to_owner[-1]["Body"] and "9812345678" not in to_owner[-1]["Body"]
     pending = client.get("/api/guests/requests", headers=ADMIN).json()["items"]
     assert [p["id"] for p in pending] == [rid]
@@ -389,7 +388,8 @@ def test_demo_first_visit_then_returning_guest_enters_by_face(client, tw):
     new = tw.sent[sms_before:]
     assert not [m for m in new if m["To"] == PHONE]  # no one-time code sent to the guest
     assert [m["Body"] for m in new if m["To"] == "+919800000001"] == [m["Body"] for m in new]  # only the homeowner's alert
-    assert any("access GRANTED to Priya Visitor (guest) by face" in m["Body"] for m in new)
+    # a guest coming in is reported under "Visitors and guests" (on by default); member entries stay off by default
+    assert [m["Body"] for m in new] == [m["Body"] for m in new if "Entry: Priya Visitor (guest)" in m["Body"]] and len(new) == 1
     assert client.app_state.db.one("SELECT COUNT(*) AS n FROM visitor_requests")["n"] == requests_before  # no new request
     assert client.get("/api/guests/requests", headers=ADMIN).json()["items"] == []  # no approval asked
     # recorded before the door opened, and the door log points at that decision

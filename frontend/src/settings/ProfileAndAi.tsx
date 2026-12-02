@@ -27,7 +27,7 @@ export function ProfileDialog({ onClose, onSaved }: { onClose: () => void; onSav
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   useEffect(() => { api.profile().then(setP, (e) => setErr(errText(e))); }, []);
-  const field = (k: keyof ProfileDto, label: string, max: number, mode: "text" | "email" = "text") => (
+  const field = (k: keyof ProfileDto, label: string, max: number, mode: "text" | "email" | "tel" = "text") => (
     <div>
       <label class="am-label" for={`pf-${k}`}>{label}</label>
       <input id={`pf-${k}`} type="text" inputMode={mode} autoComplete={mode === "email" ? "email" : "off"} class="am-input" maxLength={max} value={p?.[k] ?? ""} disabled={!p}
@@ -53,9 +53,10 @@ export function ProfileDialog({ onClose, onSaved }: { onClose: () => void; onSav
       <div class="grid gap-10 text-12" data-testid="profile-dialog">
         {field("name", "Your name (shown in the sidebar)", 80)}
         {field("home", "Home name or address", 80)}
-        {field("email", "Email (optional)", 120, "email")}
+        {field("email", "Email (receives email alerts)", 120, "email")}
+        {field("phone", "Phone with country code (receives SMS alerts)", 20, "tel")}
         {field("note", "Note (optional)", 200)}
-        <p class="m-0 text-11 text-(color:--text-muted)">Stored in this laptop's database. Alerts go to the phone number set during setup (backend\.env), not to this form.</p>
+        <p class="m-0 text-11 text-(color:--text-muted)">Stored in this laptop's database. Alerts go to this phone and email (Settings &gt; Notifications).</p>
         {err && <p class="am-error m-0 rounded-8 px-10 py-6" role="alert">{err}</p>}
         <div class="flex justify-end gap-10">
           <button type="button" class="am-btn" disabled={busy} onClick={onClose}>Cancel</button>

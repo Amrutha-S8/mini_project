@@ -71,8 +71,11 @@ try {
   await door.locator('[data-testid="visitor-verify"]').click();
   check("Valid code: waiting for the homeowner", !!(await until(() => door.locator('[data-testid="visitor-waiting"]').isVisible(), 5000)));
   await door.screenshot({ path: `${out}/3-waiting-for-approval.png` });
-  const toOwner = await until(() => outbox().find((m) => m.to === "+919800000001" && /verified their phone/.test(m.body)));
-  check("The homeowner was notified (without the code)", !!toOwner && !toOwner.body.includes(code), toOwner?.body);
+  // the SMS carries one short line (DLT variables are limited to 30 characters); the full alert text is in the history
+  const ownerJob = (re) => until(async () => (await api("/api/notifications/history")).items.find((j) => j.channel === "sms" && re.test(j.text) && j.status === "submitted"), 8000);
+  const toOwner = await ownerJob(/verified their phone/);
+  const ownerSms = outbox().filter((m) => m.to === "+919800000001");
+  check("The homeowner was notified by SMS (without the code)", !!toOwner && ownerSms.length > 0 && !toOwner.text.includes(code) && !ownerSms.some((m) => m.body.includes(code)), toOwner?.text);
 
   // homeowner approves in Access Management
   await owner.goto(`${base}/#/access-management`, { waitUntil: "load" });
@@ -83,8 +86,9 @@ try {
   await owner.locator('[data-testid="approve-save"]').click();
   const guest = await until(async () => (await api("/api/guests")).items[0]);
   check("Approval created the guest with a valid recurring permission", guest?.status === "active" && guest.access_mode === "recurring" && guest.permission === "active", JSON.stringify(guest));
-  const admitted = (await api("/api/access/decisions?limit=5")).items.find((d) => d.guest_id === guest.id);
-  const opened = admitted && (await api("/api/events?limit=100&type=door_state")).items.find((e) => e.decision_id === admitted.id && e.data?.state === "UNLOCKED");
+  // the guest row is written first, then AccessEngine decides and the door unlocks: wait for both
+  const admitted = await until(async () => (await api("/api/access/decisions?limit=5")).items.find((d) => d.guest_id === guest.id), 5000);
+  const opened = admitted && await until(async () => (await api("/api/events?limit=100&type=door_state")).items.find((e) => e.decision_id === admitted.id && e.data?.state === "UNLOCKED"), 5000);
   check("'Let them in now': AccessEngine recorded a MANUAL ALLOW and unlocked the door", admitted?.outcome === "ALLOW" && admitted.kind === "MANUAL" && admitted.evidence === "homeowner"
     && !!opened, JSON.stringify(admitted));
 
@@ -115,7 +119,7 @@ try {
   const label = await until(async () => { const t = await door.locator('.face-box[data-status="recognized"]').first().innerText(); return /Priya Visitor \(Guest\)/.test(t) ? t : null; }, 5000);
   check("Live Monitoring labels the face as the guest with ALLOW", !!label && /ALLOW/.test(label), label);
   check("No code sent and no approval asked on the second visit", toGuest() === smsBefore && (await api("/api/guests/requests")).items.length === 0);
-  const granted = await until(() => outbox().find((m) => m.to === "+919800000001" && /access GRANTED to Priya Visitor \(guest\) by face/.test(m.body)), 8000);
+  const granted = await ownerJob(/access GRANTED to Priya Visitor \(guest\) by face/);
   check("The homeowner was told the guest was let in", !!granted);
   await door.screenshot({ path: `${out}/7-returning-guest-allowed.png` });
   who("nobody");

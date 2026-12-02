@@ -43,6 +43,9 @@ class AccessSettingsUpdate(BaseModel):
 
 
 class AlertPrefsUpdate(BaseModel):
+    alerts_enabled: Optional[bool] = None
+    method: Optional[Literal["sms", "email", "both"]] = None
+    notify_repeated_failures: Optional[bool] = None
     notify_unknown_person: Optional[bool] = None
     notify_hold: Optional[bool] = None
     notify_manual_override: Optional[bool] = None

@@ -3,7 +3,7 @@
     python scripts\\setup_wizard.py            ask (Enter keeps the current value; secrets are typed hidden)
     python scripts\\setup_wizard.py --check    exit 0 if setup was done before, 1 if not (used by start-windows.bat)
 
-Everything is optional: with no answers the app runs on this laptop, without WhatsApp/SMS and without an AI model.
+Everything is optional: with no answers the app runs on this laptop, without SMS/email alerts and without an AI model.
 Secrets are only written to backend\\.env (git-ignored) and are never printed.
 """
 
@@ -61,17 +61,8 @@ def main() -> int:
     print("\nSmart Home Security - setup")
     print("Press Enter to keep a value, type - to clear it. Everything can be changed later by running this again.\n")
     v: dict[str, str] = {}
-    print("1. Phone (optional): alerts go here by WhatsApp, with SMS as fallback.")
-    v["HOMEOWNER_PHONE"] = ask("Your mobile number with country code, e.g. +919812345678", cur.get("HOMEOWNER_PHONE", ""),
-                               check=lambda x: None if E164.match(x) else "use the +countrycode format, digits only")
-    if v["HOMEOWNER_PHONE"]:
-        print("\n2. Twilio (needed to send WhatsApp/SMS; from console.twilio.com). Leave empty to skip.")
-        v["TWILIO_ACCOUNT_SID"] = ask("Account SID (starts with AC)", cur.get("TWILIO_ACCOUNT_SID", ""),
-                                      check=lambda x: None if re.fullmatch(r"AC[0-9a-fA-F]{32}", x) else "AC followed by 32 hex characters")
-        v["TWILIO_AUTH_TOKEN"] = ask("Auth token", cur.get("TWILIO_AUTH_TOKEN", ""), secret=True)
-        v["TWILIO_WHATSAPP_FROM"] = ask("WhatsApp sender, e.g. +14155238886", cur.get("TWILIO_WHATSAPP_FROM", ""),
-                                        check=lambda x: None if E164.match(x) else "use the +countrycode format")
-        v["TWILIO_SMS_FROM"] = ask("SMS sender number", cur.get("TWILIO_SMS_FROM", ""), check=lambda x: None if E164.match(x) else "use the +countrycode format")
+    print("1. Alerts (optional): your phone number, email address and the SMS service are set in the app:")
+    print("   Settings > Notifications (your details) and Settings > Advanced Settings > Connect Service (MSG91 / SMTP).")
     print("\n3. AI model (optional; without it the reports use rule-based summaries).")
     print("   Local Ollama: http://127.0.0.1:11434/v1 with a model such as llama3.1. Cloud: the provider's /v1 address and key.")
     v["SHS_LLM_BASE_URL"] = ask("AI address", cur.get("SHS_LLM_BASE_URL", ""),

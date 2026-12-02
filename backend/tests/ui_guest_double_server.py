@@ -5,7 +5,7 @@ The real backend (AccessEngine, door, database, visitor service, events) with tw
   (stranger | guest | guest_close | guest_uncertain), so a browser test can change who stands at the door. Its head
   turns front, left, right, up, down (2.5 s each) like a person following the face-scan guidance; the answer for each
   exact JPEG is remembered so registration re-checks the captured frames consistently. Responses carry test_double.
-* `OutboxTwilio` replaces Twilio: every SMS is appended to <data>/outbox.jsonl (the test reads the code from there,
+* `OutboxMsg91` replaces MSG91: every SMS is appended to <data>/outbox.jsonl (the test reads the code from there,
   as the visitor would from their phone).
 
     python tests/ui_guest_double_server.py <data dir>   (serves http://127.0.0.1:8000)
@@ -58,25 +58,29 @@ class ScriptedPerson:
         return fa
 
 
-class OutboxTwilio:
+class OutboxMsg91:
+    """Answers like MSG91's Flow API ({"type": "success", "message": <request id>}) and keeps the SMS in a file."""
+
     def __init__(self, data: Path):
         self.path = data / "outbox.jsonl"
+        self.n = 0
 
-    def __call__(self, url, form, auth):
-        if form is None:
-            return 200, json.dumps({"sid": "SM" + "2" * 32, "status": "delivered"})
+    def __call__(self, url, body, headers):
+        self.n += 1
+        r = (body.get("recipients") or [{}])[0]
+        text = r.get("otp") and f"Your visitor code is {r['otp']}" or " ".join(str(r.get(k, "")) for k in ("name", "alert", "time"))
         with open(self.path, "a") as f:
-            f.write(json.dumps({"to": form.get("To"), "body": form.get("Body"), "at": time.time()}) + "\n")
-        return 201, json.dumps({"sid": "SM" + "2" * 32, "status": "queued"})
+            f.write(json.dumps({"to": "+" + str(r.get("mobiles", "")), "body": text, "at": time.time()}) + "\n")
+        return 200, json.dumps({"type": "success", "message": f"req{self.n:08d}"})
 
 
 def main() -> None:
     data = Path(sys.argv[1])
     data.mkdir(parents=True, exist_ok=True)
     settings = Settings(data_dir=data, db_path=data / "ui-guest.db", frontend_dist=ROOT.parent / "frontend" / "dist",
-                        twilio_account_sid="AC" + "a" * 32, twilio_auth_token="f0" * 16, twilio_sms_from="+15005550006",
+                        msg91_authkey="421337testAuthKey0000001", msg91_template_id="65a1b2c3d4e5f60718293a4b", msg91_otp_template_id="65a1b2c3d4e5f60718293a4c",
                         homeowner_phone="+919800000001", policy=AccessPolicy(hold_timeout_s=600), unlock_seconds=5.0)
-    app = create_app(settings, analyzer_factory=lambda s: (ScriptedPerson(data), None), notifier_transport=OutboxTwilio(data))
+    app = create_app(settings, analyzer_factory=lambda s: (ScriptedPerson(data), None), notifier_transport=OutboxMsg91(data))
     print(f"TEST DOUBLE guest server, data in {data}", flush=True)
     uvicorn.run(app, host="127.0.0.1", port=8000, log_level="warning")
 

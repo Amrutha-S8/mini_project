@@ -1,7 +1,7 @@
 """Page 6 (Settings) backend: the combined settings view, alert and camera preferences, the admin check,
 and what the view must never contain (credentials, tokens, full phone numbers).
 
-Alert preferences only decide which recorded events also send WhatsApp/SMS. They never change access.
+Alert preferences only decide which recorded events also send an SMS / email. They never change access.
 """
 
 from __future__ import annotations
@@ -16,18 +16,20 @@ from app.main import create_app
 from conftest import FakeAnalyzer, remote
 from test_api import ADMIN, stream
 
-CREDS = dict(twilio_account_sid="ACsecretsid123", twilio_auth_token="tw-secret-auth-token", twilio_whatsapp_from="+15550001",
-             twilio_sms_from="+15550002", homeowner_phone="+919812345678")
+CREDS = dict(msg91_authkey="msg91SecretKey12345", msg91_template_id="6650f1a2d6fc05", smtp_host="smtp.example.com",
+             smtp_from="alerts@example.com", smtp_password="smtp-secret-pass", homeowner_phone="+919812345678", homeowner_email="me@example.com")
 
 
 class Transport:
+    """MSG91 double: queued (status, text) answers, then success."""
+
     def __init__(self, *responses):
         self.responses = list(responses)
         self.calls = []
 
-    def __call__(self, url, form, auth):
-        self.calls.append(form)
-        return self.responses.pop(0) if self.responses else (201, "{}")
+    def __call__(self, url, body, headers):
+        self.calls.append(body)
+        return self.responses.pop(0) if self.responses else (200, '{"type": "success", "message": "36664"}')
 
 
 def make_client(settings, clock, transport=None):
@@ -38,7 +40,6 @@ def make_client(settings, clock, transport=None):
     # stop the background sender so tests process queued alerts deterministically with drain()
     app.state.notifier.stop()
     app.state.notifier._thread.join(2)
-    app.state.notifier.background_confirm, app.state.notifier.sleep = False, (lambda s: None)
     c.clock, c.settings, c.app_ = clock, settings, app
     return c
 
@@ -48,6 +49,12 @@ def client(settings, clock):
     c = make_client(settings, clock)
     yield c
     c.__exit__(None, None, None)
+
+
+def deny(ev, track):
+    """An AccessEngine-style DENY for an unknown face (what unknown-face alerts follow)."""
+    ev.emit("access_decision", "critical", "DENY: unknown person", camera_id="front-door",
+            data={"outcome": "DENY", "kind": "AUTO", "member_id": None, "member_name": None, "guest_id": None, "track_id": track})
 
 
 def sent_for(client, etype):
@@ -68,9 +75,8 @@ def test_settings_view_shows_saved_values_and_honest_notification_state(client):
     assert v["camera"]["vision"]["ready"] is True and v["camera"]["status"] == {"active_sessions": []}
     # nothing configured: said so, with the missing variable names
     n = v["notifications"]
-    assert n["channels"] == {"whatsapp": False, "sms": False} and n["recipient"] is None and n["last_delivery"] is None
-    assert n["missing"]["whatsapp"] == ["TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "HOMEOWNER_PHONE", "TWILIO_WHATSAPP_FROM"]
-    assert n["missing"]["sms"][-1] == "TWILIO_SMS_FROM"
+    assert n["channels"] == {"sms": False, "email": False} and n["recipient"] is None and n["last_delivery"] is None
+    assert n["status"]["sms_state"] == "not_connected" and n["status"]["ready"] is False
     assert v["admin"]["admin_token_set"] is True and "test-admin-token" not in json.dumps(v)
     assert v["system"]["decision_authority"] == "AccessEngine" and v["system"]["hold_timeout_s"] == 60.0
 
@@ -80,22 +86,22 @@ def test_settings_view_never_contains_credentials_or_full_phone(settings, clock)
     try:
         text = c.get("/api/settings").text
         n = json.loads(text)["notifications"]
-        assert n["channels"] == {"whatsapp": True, "sms": True} and n["missing"] == {"whatsapp": [], "sms": []}
+        assert n["channels"] == {"sms": True, "email": True} and n["status"]["ready"] is True
         assert n["recipient"] == "•••• 5678"
-        for secret in ("ACsecretsid123", "tw-secret-auth-token", "+919812345678", "9812345678", "test-admin-token"):
+        for secret in ("msg91SecretKey12345", "smtp-secret-pass", "+919812345678", "9812345678", "test-admin-token"):
             assert secret not in text
     finally:
         c.__exit__(None, None, None)
 
 
 def test_provider_errors_are_stored_without_credentials(settings, clock):
-    t = Transport((401, '{"message": "bad auth for ACsecretsid123 / tw-secret-auth-token"}'), (500, "tw-secret-auth-token"))
+    t = Transport((401, '{"type": "error", "message": "bad auth for msg91SecretKey12345"}'))
     c = make_client(replace(settings, **CREDS), clock, t)
     try:
-        r = c.post("/api/notifications/test", headers=ADMIN).json()
+        r = c.post("/api/notifications/test", headers=ADMIN).json()["results"][0]
         assert r["status"] == "failed"
         stored = json.dumps(c.app_.state.db.query("SELECT detail FROM notifications")) + json.dumps(r) + c.get("/api/settings").text
-        assert "ACsecretsid123" not in stored and "tw-secret-auth-token" not in stored and "[redacted]" in stored
+        assert "msg91SecretKey12345" not in stored and "[redacted]" in stored
         assert c.get("/api/settings").json()["notifications"]["last_delivery"]["status"] == "failed"
     finally:
         c.__exit__(None, None, None)
@@ -123,12 +129,12 @@ def test_alert_prefs_need_admin_validate_persist_and_are_logged(settings, clock,
 
 def test_alert_prefs_decide_which_events_send_messages(client):
     ev = client.app_.state.events
-    ev.emit("unknown_person", "critical", "Unknown person detected", camera_id="front-door", data={"track_id": 1})
-    assert [r["status"] for r in sent_for(client, "unknown_person")] == ["not_configured"]  # default: notified (and honest)
+    deny(ev, 1)
+    assert [r["status"] for r in sent_for(client, "access_decision")] == ["not_configured"]  # default: notified (and honest)
     client.patch("/api/settings/alerts", json={"notify_unknown_person": False}, headers=ADMIN)
-    ev.emit("unknown_person", "critical", "Unknown person detected", camera_id="front-door", data={"track_id": 2})
-    assert len(sent_for(client, "unknown_person")) == 1  # recorded as an event, but no message
-    assert len(client.get("/api/events?type=unknown_person").json()["items"]) == 2
+    deny(ev, 2)
+    assert len(sent_for(client, "access_decision")) == 1  # recorded as an event, but no message
+    assert len(client.get("/api/events?type=access_decision").json()["items"]) == 2
 
     ev.emit("security_alert", "warning", "Unknown visitor at night", data={"fingerprint": "m1"})
     assert sent_for(client, "security_alert") == []  # default level "high": medium findings are not sent
@@ -144,11 +150,11 @@ def test_cooldown_preference_is_used(client):
     ev = client.app_.state.events
     client.patch("/api/settings/alerts", json={"cooldown_seconds": 60}, headers=ADMIN)
     for _ in range(2):
-        ev.emit("unknown_person", "critical", "Unknown person detected", camera_id="front-door", data={"track_id": 9})
-    assert len(sent_for(client, "unknown_person")) == 1
+        deny(ev, 9)
+    assert len(sent_for(client, "access_decision")) == 1
     client.clock.advance(61)
-    ev.emit("unknown_person", "critical", "Unknown person detected", camera_id="front-door", data={"track_id": 9})
-    assert len(sent_for(client, "unknown_person")) == 2
+    deny(ev, 9)
+    assert len(sent_for(client, "access_decision")) == 2
 
 
 # ------------------------------------------------------------ camera

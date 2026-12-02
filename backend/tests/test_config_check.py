@@ -12,9 +12,9 @@ from app.config_check import check, report
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 GOOD = dict(
     admin_token="Zk3s9QpL2mXv7bNw4tYc8rHd6fJg1aE5uKoP0iSx",
-    twilio_account_sid="AC" + "a1" * 16, twilio_auth_token="f0" * 16,
-    twilio_whatsapp_from="+14155238886", twilio_sms_from="+15005550006", homeowner_phone="+919812345678",
-    twilio_whatsapp_content_sid="HX" + "b2" * 16,
+    msg91_authkey="385291AbCdEfGh12345678", msg91_template_id="6650f1a2d6fc05", msg91_webhook_token="w" * 32,
+    smtp_host="smtp.example.com", smtp_from="alerts@example.com", smtp_user="alerts@example.com", smtp_password="smtp-secret-pw",
+    homeowner_phone="+919812345678",
     llm_base_url="https://api.openai.com/v1", llm_model="gpt-4o-mini", llm_api_key="sk-proj-SECRETSECRETSECRET",
     public_base_url="https://door.example.net",
 )
@@ -41,22 +41,21 @@ def test_complete_configuration_has_no_errors_and_hides_secrets(settings, tmp_pa
     items = check(s, {})
     assert not [i for i in items if i.level == "ERROR"], [i for i in items if i.level == "ERROR"]
     text = report(items)
-    for secret in (GOOD["admin_token"], GOOD["twilio_auth_token"], GOOD["twilio_account_sid"], GOOD["llm_api_key"], "9812345678", "4155238886"):
+    for secret in (GOOD["admin_token"], GOOD["msg91_authkey"], GOOD["smtp_password"], GOOD["msg91_webhook_token"], GOOD["llm_api_key"], "9812345678"):
         assert secret not in text, secret
-    assert "…78" in text  # phone shown only as its last two digits
+    assert "9812345678" not in text
 
 
 def test_each_missing_or_malformed_setting_is_named(settings):
-    bad = replace(settings, admin_token="short", twilio_account_sid="SK123", twilio_auth_token=None, twilio_whatsapp_from="whatsapp:+14155238886",
-                  twilio_sms_from="5550006", homeowner_phone="09812345678", twilio_whatsapp_content_sid="HXnope",
+    bad = replace(settings, admin_token="short", msg91_authkey="bad key!", msg91_template_id=None, smtp_host="smtp.example.com",
+                  smtp_from=None, smtp_user="u", smtp_password=None,
                   llm_base_url="http://api.example.com/v1", llm_model=None, embed_model="nomic-embed-text")
     items = check(bad, {})
     got = levels(items)
-    for name in ("TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_WHATSAPP_FROM", "TWILIO_SMS_FROM", "HOMEOWNER_PHONE",
-                 "TWILIO_WHATSAPP_CONTENT_SID", "SHS_LLM_BASE_URL", "SHS_LLM_MODEL", "SHS_LLM_API_KEY"):
+    for name in ("MSG91_AUTHKEY", "MSG91_TEMPLATE_ID", "SMTP_FROM", "SHS_LLM_BASE_URL", "SHS_LLM_MODEL", "SHS_LLM_API_KEY"):
         assert (name, "ERROR") in got, name
-    assert ("SHS_ADMIN_TOKEN", "WARN") in got
-    assert "remove the 'whatsapp:' prefix" in report(items)
+    assert ("SHS_ADMIN_TOKEN", "WARN") in got and ("SMTP_PASSWORD", "WARN") in got
+    assert "DLT" in report(items)
 
 
 def test_home_network_settings_are_consistent(settings, tmp_path):
@@ -84,9 +83,9 @@ def test_command_exit_code_and_no_secret_output(tmp_path):
     import os
 
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path), "SHS_ADMIN_TOKEN": GOOD["admin_token"],
-           "SHS_DATA_DIR": str(tmp_path), "SHS_MODELS_DIR": str(tmp_path / "no-models"), "TWILIO_AUTH_TOKEN": GOOD["twilio_auth_token"]}
+           "SHS_DATA_DIR": str(tmp_path), "SHS_MODELS_DIR": str(tmp_path / "no-models"), "MSG91_AUTHKEY": GOOD["msg91_authkey"]}
     r = subprocess.run([sys.executable, str(SCRIPTS / "check_config.py")], capture_output=True, text=True, env=env)
     assert r.returncode == 1  # models missing (empty folder on purpose), so there is an ERROR on every machine
-    assert GOOD["admin_token"] not in r.stdout and GOOD["twilio_auth_token"] not in r.stdout
+    assert GOOD["admin_token"] not in r.stdout and GOOD["msg91_authkey"] not in r.stdout
     assert "[Admin]" in r.stdout and "OK    SHS_ADMIN_TOKEN" in r.stdout
     assert not env_file.exists()

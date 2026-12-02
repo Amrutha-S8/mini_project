@@ -5,7 +5,7 @@ Categories (tabs on the Security Events page):
   access         every AccessEngine decision: ALLOW, DENY, HOLD, HOLD resolutions and expiries
   suspicious     security alerts, unknown persons, uncertain recognition, unknown faces denied
   alerts         warning/critical events the homeowner should look at (also feeds the header bell)
-  notifications  WhatsApp/SMS delivery history
+  notifications  SMS / email delivery history
   guests         visitor requests, one-time codes, approvals, guest face registration, returning guests, revocation, expiry
 """
 

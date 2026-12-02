@@ -40,11 +40,15 @@ await page.waitForTimeout(11000);
 check("Cancelled prompt does not reopen on background polls", (await dialogs()) === 0, `${await dialogs()} dialog(s) open`);
 // an explicit action still asks, and the token then works for reads
 if ((await dialogs()) === 0) {
-  const btn = page.getByRole("button", { name: "Enter token…" });
-  const enabled = await btn.isEnabled();
-  check("Enter token… is enabled while reads are blocked", enabled);
-  if (enabled) await btn.click();
-  await page.waitForTimeout(500);
+  await page.locator('[data-testid="st-advanced-toggle"]').click(); // the token button is in Advanced Settings
+  await page.waitForTimeout(800);
+  if ((await dialogs()) === 0) { // opening Advanced (an explicit action) may already ask
+    const btn = page.getByRole("button", { name: "Enter token…" });
+    const enabled = await btn.isEnabled();
+    check("Enter token… is enabled while reads are blocked", enabled);
+    if (enabled) await btn.click();
+    await page.waitForTimeout(500);
+  }
 }
 check("Explicit action still asks for the token", (await dialogs()) === 1);
 if ((await dialogs()) === 1) {
@@ -52,7 +56,8 @@ if ((await dialogs()) === 1) {
   await page.getByRole("button", { name: "Continue" }).click();
 } else await page.evaluate((t) => sessionStorage.setItem("shs-admin-token", t), TOKEN);
 await page.waitForTimeout(2500);
-check("Settings loads after the token", (await page.locator('[data-testid="st-basis"]').innerText()).startsWith("Saved settings loaded"));
+await page.locator('[data-testid="st-relock-seconds"]').waitFor({ timeout: 8000 }).catch(() => {});
+check("Settings loads after the token", (await page.locator('[data-testid="st-basis"]').count()) === 0 && (await page.locator('[data-testid="st-relock-seconds"]').count()) === 1);
 
 // a control that should be usable at this step: record a FAIL (not a crash) when it is disabled
 const press = async (name, step) => {

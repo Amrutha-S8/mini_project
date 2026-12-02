@@ -1,6 +1,6 @@
-"""Signed, short-lived links to one event snapshot, for Twilio to fetch as WhatsApp media.
+"""Signed, short-lived links to one event snapshot. SMS and email alerts carry text only and do not use them.
 
-Twilio downloads MediaUrl from the internet, so this only works when SHS_PUBLIC_BASE_URL is an https address that
+A link like this only works when SHS_PUBLIC_BASE_URL is an https address that
 reaches the backend (for example a tunnel). The link:
 * names one event, expires after 15 minutes, and carries an HMAC-SHA256 signature keyed from the admin token
   (no admin token = no links),

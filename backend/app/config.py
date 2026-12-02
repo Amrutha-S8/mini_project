@@ -33,7 +33,7 @@ def parse_dotenv(text: str) -> dict[str, str]:
 
 
 def _load_dotenv(path: Path) -> None:
-    """Load backend/.env. Existing environment variables win, except empty ones (an empty TWILIO_* set in Windows
+    """Load backend/.env. Existing environment variables win, except empty ones (an empty MSG91_* set in Windows
     would otherwise hide the value saved in .env)."""
     if not path.is_file():
         return
@@ -101,15 +101,22 @@ class Settings:
     unlock_seconds: float = 5.0
     notify_cooldown_s: float = 120.0
     snapshot_retention_days: int = 30
-    twilio_account_sid: str | None = None
-    twilio_auth_token: str | None = None
-    twilio_whatsapp_from: str | None = None
-    twilio_sms_from: str | None = None
+    # SMS: MSG91 Flow API (https://control.msg91.com/api/v5/flow). The auth key stays in backend/.env only.
+    msg91_authkey: str | None = None
+    msg91_template_id: str | None = None  # alert template; variables ##name##, ##alert##, ##time##
+    msg91_otp_template_id: str | None = None  # optional visitor-code template with ##otp## (else the alert template is used)
+    msg91_sender: str | None = None  # optional; only when the template uses a sender id from the API
+    msg91_webhook_token: str | None = None  # secret part of the delivery-report URL (generated on save)
+    # Email: SMTP. The password stays in backend/.env only.
+    smtp_host: str | None = None
+    smtp_port: int = 587
+    smtp_user: str | None = None
+    smtp_password: str | None = None
+    smtp_from: str | None = None
+    smtp_security: str = "starttls"  # starttls | ssl | none
+    # recipients when the homeowner profile has none (older installs kept them in .env)
     homeowner_phone: str | None = None
-    # approved WhatsApp template (Content SID, "HX..."); needed outside the 24-hour customer-service window
-    twilio_whatsapp_content_sid: str | None = None
-    # which channel carries homeowner alerts: whatsapp_then_sms (default) | whatsapp | sms
-    notify_channel: str = "whatsapp_then_sms"
+    homeowner_email: str | None = None
 
     max_photo_bytes: int = 5_000_000  # member profile / enrolment photos
 
@@ -126,10 +133,10 @@ class Settings:
     ai_auto_investigate: bool = True
     ai_daily_report_hour: int = 21  # local hour after which the day's report is generated (-1 = off)
     knowledge_dir: Path = BACKEND_ROOT / "knowledge"
-    # https address Twilio can reach (e.g. a tunnel). Set = WhatsApp alerts attach the snapshot via a signed,
+    # https address MSG91 can reach (e.g. a tunnel): enables SMS delivery reports (webhook). Also used for signed snapshot links.
     # 15-minute link. Unset (default) = no snapshot leaves the laptop.
     public_base_url: str | None = None
-    # first-time visitors: one-time code (SMS through the same Twilio account) and request limits
+    # first-time visitors: one-time code (SMS through the same MSG91 account) and request limits
     otp_ttl_s: float = 300.0  # a code expires after 5 minutes
     otp_max_attempts: int = 5  # wrong tries per code, then the code is locked
     otp_resend_cooldown_s: float = 60.0
@@ -191,13 +198,19 @@ def load_settings() -> Settings:
         unlock_seconds=_f("SHS_UNLOCK_SECONDS", 5.0),
         notify_cooldown_s=_f("SHS_NOTIFY_COOLDOWN_S", 120.0),
         snapshot_retention_days=_i("SHS_SNAPSHOT_RETENTION_DAYS", 30),
-        twilio_account_sid=os.environ.get("TWILIO_ACCOUNT_SID") or None,
-        twilio_auth_token=os.environ.get("TWILIO_AUTH_TOKEN") or None,
-        twilio_whatsapp_from=_strip_whatsapp(os.environ.get("TWILIO_WHATSAPP_FROM")),
-        twilio_sms_from=os.environ.get("TWILIO_SMS_FROM") or None,
+        msg91_authkey=(os.environ.get("MSG91_AUTHKEY") or "").strip() or None,
+        msg91_template_id=(os.environ.get("MSG91_TEMPLATE_ID") or "").strip() or None,
+        msg91_otp_template_id=(os.environ.get("MSG91_OTP_TEMPLATE_ID") or "").strip() or None,
+        msg91_sender=(os.environ.get("MSG91_SENDER") or "").strip() or None,
+        msg91_webhook_token=(os.environ.get("MSG91_WEBHOOK_TOKEN") or "").strip() or None,
+        smtp_host=(os.environ.get("SMTP_HOST") or "").strip() or None,
+        smtp_port=_i("SMTP_PORT", 587),
+        smtp_user=(os.environ.get("SMTP_USER") or "").strip() or None,
+        smtp_password=os.environ.get("SMTP_PASSWORD") or None,
+        smtp_from=(os.environ.get("SMTP_FROM") or "").strip() or None,
+        smtp_security=_security(os.environ.get("SMTP_SECURITY")),
         homeowner_phone=os.environ.get("HOMEOWNER_PHONE") or None,
-        twilio_whatsapp_content_sid=(os.environ.get("TWILIO_WHATSAPP_CONTENT_SID") or "").strip() or None,
-        notify_channel=_channel(os.environ.get("SHS_NOTIFY_CHANNEL")),
+        homeowner_email=(os.environ.get("HOMEOWNER_EMAIL") or "").strip() or None,
         env_file=BACKEND_ROOT / ".env",
         llm_base_url=(os.environ.get("SHS_LLM_BASE_URL") or "").strip().rstrip("/") or None,
         llm_model=(os.environ.get("SHS_LLM_MODEL") or "").strip() or None,
@@ -219,20 +232,11 @@ def load_settings() -> Settings:
     )
 
 
-NOTIFY_CHANNELS = ("whatsapp_then_sms", "whatsapp", "sms")
-
-
-def _channel(v: str | None) -> str:
-    v = (v or "whatsapp_then_sms").strip().lower()
-    if v not in NOTIFY_CHANNELS:
-        raise ValueError(f"SHS_NOTIFY_CHANNEL must be one of {', '.join(NOTIFY_CHANNELS)}")
+def _security(v: str | None) -> str:
+    v = (v or "starttls").strip().lower()
+    if v not in ("starttls", "ssl", "none"):
+        raise ValueError("SMTP_SECURITY must be starttls, ssl or none")
     return v
-
-
-def _strip_whatsapp(v: str | None) -> str | None:
-    """'whatsapp:+14155238886' -> '+14155238886' (the code adds the prefix itself; a doubled prefix made every send fail)."""
-    v = (v or "").strip()
-    return (v[len("whatsapp:"):] if v.lower().startswith("whatsapp:") else v) or None
 
 
 def _bounded(name: str, default: float, lo: float, hi: float) -> float:

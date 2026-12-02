@@ -39,7 +39,7 @@ export function VisitorDialog({ onClose, cameraId = "front-door" }: { onClose: (
   }, []);
 
   // waiting for the homeowner, or for the entry result: ask the backend every 2 s
-  // also while a code is out: Twilio may report that the SMS could not be delivered
+  // also while a code is out: MSG91 may report that the SMS could not be delivered
   const waiting = !!req && (req.state === "otp_sent" || req.state === "verified" || (req.state === "approved" && !req.face_registration.available && !done));
   useEffect(() => {
     if (!req || !token.current || !waiting) return;
@@ -133,9 +133,9 @@ export function VisitorDialog({ onClose, cameraId = "front-door" }: { onClose: (
               <p class={`m-0 text-11 ${delivery.startsWith("failed") ? "am-error rounded-8 px-10 py-6" : "text-(color:--text-muted)"}`} data-testid="visitor-delivery"
                 role={delivery.startsWith("failed") ? "alert" : undefined}>
                 {delivery.startsWith("failed") ? `SMS not delivered: ${delivery.replace(/^failed:\s*/, "")}`
-                  : delivery === "delivered" ? "SMS delivered to your phone (confirmed by Twilio)."
+                  : delivery === "delivered" ? "SMS delivered to your phone (confirmed by MSG91)."
                   : delivery === "sent" ? "SMS sent to your mobile network; waiting for delivery confirmation."
-                  : "SMS accepted by Twilio; waiting for delivery."}
+                  : "SMS submitted to MSG91; waiting for delivery confirmation."}
               </p>
             )}
             {req.state === "otp_sent" && (

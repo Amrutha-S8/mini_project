@@ -1,158 +1,379 @@
-"""Notifications: WhatsApp first, SMS fallback, not-configured handling, rate limiting."""
+"""Notifier with MSG91 SMS and SMTP email: queue, retries, restart, duplicates, delivery reports, fallback, event coverage.
+
+FakeMsg91 answers like the MSG91 Flow API ({"type": "success", "message": "<request id>"} / {"type": "error", ...});
+FakeMailer stands in for the SMTP server. No real message is sent by these tests (replaces the earlier Twilio tests,
+which covered the same behaviours for WhatsApp/SMS through Twilio).
+"""
 
 from __future__ import annotations
 
 import json
+import smtplib
+import socket
+import urllib.error
 from dataclasses import replace
 
+import pytest
+
+from app import media
+from app.config import _https_or_none
 from app.db import Database
 from app.events import EventLog
-from app.notify import Notifier
+from app.notify import RETRY_DELAYS_S, Notifier
+from app.prefs import AlertPrefs
+from app.providers import MSG91_FLOW_URL, dlt_value, parse_dlr
 
-CREDS = dict(twilio_account_sid="ACtest", twilio_auth_token="secret-token", twilio_whatsapp_from="+15550001", twilio_sms_from="+15550002", homeowner_phone="+919800000000")
-
-
-SID = "SM" + "0" * 32
-
-
-class Transport:
-    """Fake Twilio. `statuses` answer the sends (POST); `polls` answer the status checks (GET)."""
-
-    def __init__(self, *statuses, polls=("delivered",)):
-        self.statuses = list(statuses)
-        self.polls = list(polls)
-        self.calls = []  # sends only
-        self.checks = []
-
-    def __call__(self, url, form, auth):
-        if form is None:
-            self.checks.append(url)
-            st = self.polls.pop(0) if len(self.polls) > 1 else self.polls[0]
-            return 200, json.dumps({"sid": SID, "status": st, "error_code": 63016 if st == "undelivered" else None})
-        self.calls.append((url, form, auth))
-        code = self.statuses.pop(0)
-        return code, json.dumps({"sid": SID, "status": "queued"} if 200 <= code < 300 else {"message": "error"})
+KEY = "385291AbCdEfGh12345678"
+CREDS = dict(msg91_authkey=KEY, msg91_template_id="6650f1a2d6fc05", smtp_host="smtp.example.com", smtp_from="alerts@example.com",
+             smtp_user="alerts@example.com", smtp_password="app-pass-123")
+WHO = {"name": "Amrutha", "phone": "+919812345678", "email": "amrutha@example.com"}
 
 
-def make(settings, clock, transport, **creds):
-    db = Database(":memory:")
+class FakeMsg91:
+    def __init__(self, *replies):
+        self.replies = list(replies)  # (status, body dict) or an exception; default success
+        self.calls: list[tuple[str, dict, dict]] = []
+        self.n = 0
+        self.refuse: dict[str, tuple[int, dict]] = {}  # mobiles -> reply, whatever the order of calls
+
+    def __call__(self, url, body, headers):
+        self.calls.append((url, body, headers))
+        mobiles = body["recipients"][0]["mobiles"]
+        if mobiles in self.refuse:
+            return self.refuse[mobiles][0], json.dumps(self.refuse[mobiles][1])
+        r = self.replies.pop(0) if self.replies else None
+        if isinstance(r, BaseException):
+            raise r
+        if r is None:
+            self.n += 1
+            return 200, json.dumps({"type": "success", "message": f"3666416b{self.n:016d}"})
+        return r[0], json.dumps(r[1])
+
+
+class FakeMailer:
+    def __init__(self, *errors):
+        self.errors = list(errors)
+        self.sent = []
+
+    def __call__(self, s, msg):
+        e = self.errors.pop(0) if self.errors else None
+        if e:
+            raise e
+        self.sent.append(msg)
+
+
+def make(settings, clock, sms=None, mail=None, who=WHO, method="sms", db=None, **prefs):
+    db = db or Database(":memory:")
     ev = EventLog(db, clock=clock)
-    n = Notifier(replace(settings, **creds), db, ev, transport=transport, clock=clock, sleep=lambda s: None,
-                 background_confirm=False, confirm_timeout=20, poll_interval=5)
+    p = {"v": AlertPrefs(method=method, cooldown_seconds=120.0, **prefs)}
+    n = Notifier(replace(settings, **CREDS), db, ev, transport=sms or FakeMsg91(), clock=clock, mailer=mail or FakeMailer(),
+                 prefs=lambda: p["v"], recipient=lambda: dict(who))
     ev.add_listener(n.on_event)
+    n.p = p
     return db, ev, n
 
 
-def statuses(db):
-    return [(r["channel"], r["status"]) for r in db.query("SELECT channel, status FROM notifications ORDER BY id")]
+def deny_unknown(ev, track=1):
+    return ev.emit("access_decision", "critical", "DENY: unknown person", camera_id="front-door",
+                   data={"outcome": "DENY", "kind": "AUTO", "member_id": None, "member_name": None, "guest_id": None, "track_id": track})
 
 
-def test_not_configured_is_recorded(settings, clock):
-    t = Transport()
-    db, ev, n = make(settings, clock, t)
-    ev.emit("unknown_person", "critical", "Unknown person detected", camera_id="front-door", data={"track_id": 1})
+def jobs(db):
+    return db.query("SELECT * FROM notification_jobs ORDER BY id")
+
+
+# ---------------------------------------------------------------- MSG91 request format
+def test_sms_uses_the_msg91_flow_api_with_the_key_in_a_header(settings, clock):
+    t = FakeMsg91()
+    db, ev, n = make(settings, clock, sms=t)
+    deny_unknown(ev)
     n.drain()
-    assert t.calls == []
-    assert db.one("SELECT channel, status FROM notifications") == {"channel": "none", "status": "not_configured"}
-    assert [e["type"] for e in ev.list()][0] == "notification_not_configured"
+    url, body, headers = t.calls[0]
+    assert url == MSG91_FLOW_URL == "https://control.msg91.com/api/v5/flow"
+    assert headers == {"authkey": KEY} and KEY not in json.dumps(body)
+    r = body["recipients"][0]
+    assert body["template_id"] == "6650f1a2d6fc05" and r["mobiles"] == "919812345678" and r["name"] == "Amrutha"
+    assert r["alert"] == "Unknown face denied" and all(len(v) <= 30 for v in r.values())  # DLT variable limit
+    j = jobs(db)[0]
+    assert j["state"] == "awaiting" and j["sid"].startswith("3666416b") and j["channel"] == "sms"
 
 
-def test_whatsapp_success(settings, clock):
-    t = Transport(201)
-    db, ev, n = make(settings, clock, t, **CREDS)
-    ev.emit("unknown_person", "critical", "Unknown person detected", camera_id="front-door", data={"track_id": 1})
+def test_dlt_values_are_cut_to_30_characters():
+    assert dlt_value("x" * 40) == "x" * 29 + "…" and dlt_value("  a   b ") == "a b"
+
+
+def test_not_configured_is_recorded_and_nothing_is_sent(settings, clock):
+    t = FakeMsg91()
+    db = Database(":memory:")
+    ev = EventLog(db, clock=clock)
+    n = Notifier(settings, db, ev, transport=t, clock=clock, recipient=lambda: {"name": "", "phone": "", "email": ""})
+    ev.add_listener(n.on_event)
+    deny_unknown(ev)
     n.drain()
-    url, form, auth = t.calls[0]
-    assert url.endswith("/Accounts/ACtest/Messages.json")
-    assert form["From"] == "whatsapp:+15550001" and form["To"] == "whatsapp:+919800000000"
-    # accepted first, delivered only once Twilio confirms it
-    assert statuses(db) == [("whatsapp", "accepted"), ("whatsapp", "delivered")]
-    assert t.checks[0].endswith(f"/Messages/{SID}.json")
+    assert t.calls == [] and db.one("SELECT status FROM notifications")["status"] == "not_configured"
+    assert any(e["type"] == "notification_not_configured" for e in ev.list())
+    assert n.channels() == {"sms": False, "email": False} and "MSG91 auth key" in n.missing()["sms"]
 
 
-def test_sms_fallback_when_whatsapp_fails(settings, clock):
-    t = Transport(400, 201)
-    db, ev, n = make(settings, clock, t, **CREDS)
-    ev.emit("unknown_person", "critical", "Unknown person detected", data={"track_id": 1})
+# ---------------------------------------------------------------- methods: SMS, Email, SMS + Email
+def test_email_method_sends_the_full_text_by_email(settings, clock):
+    m = FakeMailer()
+    db, ev, n = make(settings, clock, mail=m, method="email")
+    deny_unknown(ev)
     n.drain()
-    assert [c[1]["From"] for c in t.calls] == ["whatsapp:+15550001", "+15550002"]
-    assert statuses(db) == [("whatsapp", "failed"), ("sms", "accepted"), ("sms", "delivered")]
+    msg = m.sent[0]
+    assert msg["To"] == "amrutha@example.com" and msg["From"] == "alerts@example.com" and "Unknown face denied" in msg["Subject"]
+    assert "Hi Amrutha, Smart Home Security: an UNKNOWN FACE was denied entry" in msg.get_content()
+    h = n.history()[0]
+    assert h["status"] == "submitted" and "not reported back" in h["label"]  # SMTP acceptance is never "delivered"
 
 
-def test_all_channels_fail(settings, clock):
-    t = Transport(500, 500)
-    db, ev, n = make(settings, clock, t, **CREDS)
-    assert n.send_now(None, "x")["status"] == "failed"
-    assert ev.list()[0]["type"] == "notification_failed"
+def test_both_sends_one_message_per_channel(settings, clock):
+    t, m = FakeMsg91(), FakeMailer()
+    db, ev, n = make(settings, clock, sms=t, mail=m, method="both")
+    deny_unknown(ev)
+    n.drain()
+    assert len(t.calls) == 1 and len(m.sent) == 1 and sorted(j["channel"] for j in jobs(db)) == ["email", "sms"]
 
 
-def test_rate_limit_per_track(settings, clock):
-    t = Transport(201, 201, 201)
-    db, ev, n = make(settings, clock, t, **CREDS)
-    for _ in range(3):
-        ev.emit("unknown_person", "critical", "Unknown person detected", data={"track_id": 4})
+def test_sms_and_email_are_independent(settings, clock):
+    _, _, n = make(settings, clock, who={"name": "", "phone": "", "email": "a@b.co"})
+    assert n.channels() == {"sms": False, "email": True}
+    _, _, n = make(settings, clock, who={"name": "", "phone": "+919812345678", "email": ""})
+    assert n.channels() == {"sms": True, "email": False}
+
+
+# ---------------------------------------------------------------- statuses: submitted is not delivered
+def test_submitted_then_delivered_only_by_the_delivery_report(settings, clock):
+    db, ev, n = make(settings, clock)
+    e = deny_unknown(ev)
+    n.drain()
+    ref = jobs(db)[0]["sid"]
+    assert n.history()[0]["status"] == "submitted"
+    report = json.dumps([{"senderId": "SHSALR", "requestId": ref, "report": [{"date": "2026-12-01 10:00:00", "number": "919812345678",
+                                                                              "status": "1", "desc": "DELIVERED"}], "userId": "1"}])
+    assert n.handle_dlr(report) == []
+    assert n.history()[0]["status"] == "delivered"
+    assert any(x["type"] == "notification_sent" and x["data"]["for_event"] == e["id"] for x in ev.list())
+    n.handle_dlr(json.dumps([{"requestId": ref, "report": [{"status": "2", "desc": "FAILED"}]}]))
+    assert n.history()[0]["status"] == "delivered"  # a late/duplicate report cannot undo a confirmed state
+
+
+def test_failed_delivery_report_falls_back_to_email_once_and_visibly(settings, clock):
+    m = FakeMailer()
+    db, ev, n = make(settings, clock, mail=m)
+    deny_unknown(ev)
+    n.drain()
+    ref = jobs(db)[0]["sid"]
+    for _ in range(2):  # the same report twice: one fallback only
+        n.handle_dlr({"data": json.dumps([{"requestId": ref, "report": [{"status": "16", "desc": "REJECTED"}]}])})
+        n.drain()
+    assert jobs(db)[0]["state"] == "failed" and len(m.sent) == 1
+    note = [x for x in ev.list() if x["type"] == "notification_failed"]
+    assert len(note) == 1 and "REJECTED" in note[0]["message"] and "sending it by Email instead" in note[0]["message"]
+
+
+def test_no_fallback_when_both_are_chosen_or_the_other_is_not_set_up(settings, clock):
+    t = FakeMsg91((200, {"type": "error", "message": "Invalid template"}))
+    db, ev, n = make(settings, clock, sms=t, who={**WHO, "email": ""})
+    deny_unknown(ev)
+    n.drain()
+    assert [j["channel"] for j in jobs(db)] == ["sms"] and jobs(db)[0]["state"] == "failed"
+    assert "template ID is wrong" in jobs(db)[0]["last_error"]
+
+
+# ---------------------------------------------------------------- retries: only when the provider certainly never got it
+def test_unreachable_provider_is_retried_then_submitted(settings, clock):
+    t = FakeMsg91(urllib.error.URLError(ConnectionRefusedError()))
+    db, ev, n = make(settings, clock, sms=t)
+    deny_unknown(ev)
+    n.drain()
+    assert n.history()[0]["status"] == "retrying" and n.pending_retries() == 1
+    assert n.run_due_retries() == 0  # not due yet
+    clock.advance(RETRY_DELAYS_S[0])
+    assert n.run_due_retries() == 1 and n.history()[0]["status"] == "submitted" and len(t.calls) == 2
+
+
+def test_retries_give_up_after_three_and_report(settings, clock):
+    t = FakeMsg91(*[(503, {"type": "error", "message": "busy"})] * 4)
+    db, ev, n = make(settings, clock, sms=t, who={**WHO, "email": ""})
+    deny_unknown(ev)
+    n.drain()
+    for d in RETRY_DELAYS_S:
+        clock.advance(d)
+        n.run_due_retries()
+    j = jobs(db)[0]
+    assert j["state"] == "failed" and j["attempt"] == 3 and len(t.calls) == 4
+    assert "after all retries" in db.one("SELECT detail FROM notifications ORDER BY id DESC LIMIT 1")["detail"]
+
+
+def test_timeouts_and_refusals_are_not_retried(settings, clock):
+    for reply in (urllib.error.URLError(socket.timeout("timed out")), (401, {"type": "error", "message": "Authentication failure"})):
+        t = FakeMsg91(reply)
+        db, ev, n = make(settings, clock, sms=t, who={**WHO, "email": ""})
+        deny_unknown(ev)
+        n.drain()
+        clock.advance(600)
+        n.run_due_retries()
+        assert len(t.calls) == 1 and jobs(db)[0]["state"] == "failed"
+    assert "rejected the auth key" in jobs(db)[0]["last_error"]
+
+
+def test_email_errors_are_explained(settings, clock):
+    for err, text, retried in ((smtplib.SMTPAuthenticationError(535, b"bad"), "user name or password", False),
+                               (smtplib.SMTPRecipientsRefused({"x": (550, b"no")}), "refused the homeowner email", False),
+                               (ConnectionRefusedError(), "could not be reached", True)):
+        db, ev, n = make(settings, clock, mail=FakeMailer(err), method="email", who={**WHO, "phone": ""})
+        deny_unknown(ev)
+        n.drain()
+        assert text in jobs(db)[0]["last_error"] and (jobs(db)[0]["state"] == "pending") is retried
+
+
+# ---------------------------------------------------------------- duplicates and restarts
+def test_repeat_limit_and_unique_jobs(settings, clock):
+    t = FakeMsg91()
+    db, ev, n = make(settings, clock, sms=t)
+    deny_unknown(ev, track=1)
+    deny_unknown(ev, track=1)  # same face again within the repeat limit
     n.drain()
     assert len(t.calls) == 1
-    clock.advance(settings.notify_cooldown_s + 1)
-    ev.emit("unknown_person", "critical", "Unknown person detected", data={"track_id": 4})
+    clock.advance(121)
+    deny_unknown(ev, track=1)
     n.drain()
     assert len(t.calls) == 2
+    assert n._new_job(jobs(db)[0]["event_id"], jobs(db)[0]["body"], "x", "sms") is None  # same alert, same channel: refused
 
 
-def test_hold_decisions_notify_but_allow_does_not(settings, clock):
-    t = Transport(201)
-    db, ev, n = make(settings, clock, t, **CREDS)
-    ev.emit("access_decision", "info", "ALLOW", decision_id=1, data={"outcome": "ALLOW", "member_name": "A"})
-    ev.emit("access_decision", "warning", "HOLD", decision_id=2, data={"outcome": "HOLD", "member_name": None})
+def test_many_alerts_two_workers_no_duplicates(settings, clock, tmp_path):
+    import threading
+
+    t = FakeMsg91()
+    path = tmp_path / "n.db"
+    db, ev, n = make(settings, clock, sms=t, db=Database(path))
+    for i in range(20):
+        deny_unknown(ev, track=i)
+    other = Notifier(replace(settings, **CREDS), db, ev, transport=t, clock=clock, recipient=lambda: dict(WHO), prefs=n.prefs)
+    ts = [threading.Thread(target=x.run_due_retries) for x in (n, other, n, other)]
+    [x.start() for x in ts]
+    [x.join() for x in ts]
     n.drain()
-    assert len(t.calls) == 1 and "ON HOLD" in t.calls[0][1]["Body"]
+    assert len(t.calls) == 20
 
 
-def test_queued_is_not_reported_as_delivered(settings, clock):
-    t = Transport(201, polls=("queued",))
-    db, ev, n = make(settings, clock, t, **CREDS)
-    r = n.send_now(None, "x")
-    assert r["status"] == "accepted" and statuses(db) == [("whatsapp", "accepted")]
-    assert len(t.checks) == 5  # checked until the 20 s timeout (every 5 s)
-    types = [e["type"] for e in ev.list()]
-    assert "notification_unconfirmed" in types and "notification_sent" not in types
+def test_queued_alert_survives_a_restart_and_a_cut_off_send_is_not_repeated(settings, clock, tmp_path):
+    path = tmp_path / "r.db"
+    t = FakeMsg91()
+    db, ev, n = make(settings, clock, sms=t, db=Database(path))
+    deny_unknown(ev, track=1)  # queued, not sent yet
+    deny_unknown(ev, track=2)
+    with db.tx() as c:  # the second one was being sent when the backend stopped
+        c.execute("UPDATE notification_jobs SET state = 'sending' WHERE id = 2")
+    db.close()
+    db2 = Database(path)
+    n2 = Notifier(replace(settings, **CREDS), db2, EventLog(db2, clock=clock), transport=t, clock=clock, recipient=lambda: dict(WHO))
+    r = n2.restore()
+    assert r == {"pending": 1, "interrupted": 1}
+    n2.run_due_retries()
+    assert len(t.calls) == 1 and [j["state"] for j in jobs(db2)] == ["awaiting", "interrupted"]
 
 
-def test_sent_to_carrier_is_not_called_delivered(settings, clock):
-    t = Transport(201, polls=("sent",))
-    db, ev, n = make(settings, clock, t, **CREDS)
-    assert n.send_now(None, "x")["status"] == "sent"
-    sent = [e for e in ev.list() if e["type"] == "notification_sent"][0]
-    assert "not confirmed delivery" in sent["message"]
-
-
-def test_whatsapp_undelivered_after_acceptance_falls_back_to_sms(settings, clock):
-    t = Transport(201, 201, polls=("undelivered", "delivered"))
-    db, ev, n = make(settings, clock, t, **CREDS)
-    assert n.send_now(None, "x") == {"status": "delivered", "channel": "sms"}
-    assert statuses(db) == [("whatsapp", "accepted"), ("whatsapp", "failed"), ("sms", "accepted"), ("sms", "delivered")]
-    assert "63016" in db.query("SELECT detail FROM notifications WHERE status = 'failed'")[0]["detail"]
-
-
-def test_provider_text_never_stores_phone_numbers(settings, clock):
-    class Bad:
-        def __call__(self, url, form, auth):
-            return 400, '{"message": "The To number whatsapp:+91 98000 00000 / 919800000000 is invalid (from +15550001)"}'
-    db, ev, n = make(settings, clock, Bad(), **CREDS)
-    n.send_now(None, "x")
-    stored = json.dumps(db.query("SELECT detail FROM notifications")) + json.dumps([e["data"] for e in ev.list()])
-    assert "9800000000" not in stored and "15550001" not in stored and "[number]" in stored
+def test_provider_errors_never_store_the_key_or_the_number(settings, clock):
+    t = FakeMsg91((400, {"type": "error", "message": f"Invalid mobile 919812345678 for key {KEY}"}))
+    db, ev, n = make(settings, clock, sms=t, who={**WHO, "email": ""})
+    deny_unknown(ev)
+    n.drain()
+    dump = json.dumps(db.query("SELECT * FROM notifications")) + json.dumps(jobs(db)) + json.dumps(ev.list())
+    assert KEY not in dump and "9812345678" not in dump
 
 
 def test_full_queue_drops_nothing(settings, clock):
-    """More alerts than the in-memory queue holds: every one is saved first, so none is lost (was: 101st dropped)."""
-    t = Transport(*([201] * 101), polls=("delivered",))
-    db, ev, n = make(settings, clock, t, **CREDS)
-    for i in range(101):
-        ev.emit("unknown_person", "critical", "Unknown person detected", camera_id="c", data={"track_id": i})
-    assert db.one("SELECT COUNT(*) AS n FROM notification_jobs WHERE state = 'pending'")["n"] == 101
+    t = FakeMsg91()
+    db, ev, n = make(settings, clock, sms=t)
+    for i in range(130):
+        deny_unknown(ev, track=i)
     n.drain()
-    while n.run_due_retries():
-        pass
-    assert len(t.calls) == 101 and db.one("SELECT COUNT(*) AS n FROM notification_jobs WHERE state = 'delivered'")["n"] == 101
-    assert not any(e["type"] == "notification_failed" for e in ev.list())
+    for _ in range(10):
+        n.run_due_retries()
+    assert len(t.calls) == 130
+
+
+# ---------------------------------------------------------------- which events send a message
+def test_entry_denied_comes_from_real_deny_decisions(settings, clock):
+    t = FakeMsg91()
+    db, ev, n = make(settings, clock, sms=t)
+    ev.emit("unknown_person", "critical", "Unknown person detected", camera_id="front-door", data={"track_id": 7})  # camera guess only
+    n.drain()
+    assert t.calls == []
+    ev.emit("access_decision", "warning", "DENY: Ravi is outside their allowed schedule",
+            data={"outcome": "DENY", "kind": "AUTO", "member_id": 2, "member_name": "Ravi", "reason": "Ravi is outside their allowed schedule"})
+    ev.emit("access_decision", "info", "ALLOW", data={"outcome": "ALLOW", "kind": "AUTO", "member_id": 2, "member_name": "Ravi"})
+    n.drain()
+    assert [c[1]["recipients"][0]["alert"] for c in t.calls] == ["Entry denied: Ravi"]  # ALLOW: off by default
+
+
+def test_a_guest_entering_follows_visitors_and_guests_members_stay_off(settings, clock):
+    t = FakeMsg91()
+    db, ev, n = make(settings, clock, sms=t)
+    guest = {"outcome": "ALLOW", "kind": "AUTO", "member_id": None, "guest_id": 4, "guest_name": "Priya", "evidence": "face"}
+    ev.emit("access_decision", "info", "ALLOW", decision_id=8, data=guest)
+    ev.emit("access_decision", "info", "ALLOW", decision_id=9, data={"outcome": "ALLOW", "kind": "AUTO", "member_id": 2, "member_name": "Ravi"})
+    n.drain()
+    assert [c[1]["recipients"][0]["alert"] for c in t.calls] == ["Entry: Priya (guest)"]
+    n.p["v"] = AlertPrefs(method="sms", cooldown_seconds=120.0, notify_guests=False)
+    clock.t += 1000
+    ev.emit("access_decision", "info", "ALLOW", decision_id=10, data=guest)
+    n.drain()
+    assert len(t.calls) == 1  # "Visitors and guests" off: no message
+
+
+def test_categories_and_the_main_switch(settings, clock):
+    t = FakeMsg91()
+    db, ev, n = make(settings, clock, sms=t)
+    ev.emit("security_alert", "critical", "4 failed attempts in 2 min", data={"kind": "repeated_denied", "fingerprint": "f1"})
+    ev.emit("security_alert", "warning", "Camera front-door looks covered", camera_id="front-door",
+            data={"source": "security-monitor", "kind": "tamper_covered"})
+    ev.emit("system", "warning", "Face recognition unavailable: model file missing")
+    ev.emit("system", "info", "Database backup downloaded")
+    n.drain()
+    assert [c[1]["recipients"][0]["alert"] for c in t.calls] == ["Repeated failed attempts", "Camera disconnected/tampered", "System warning"]
+    n.p["v"] = replace(n.p["v"], notify_repeated_failures=False)
+    ev.emit("security_alert", "critical", "5 failed attempts", data={"kind": "repeated_denied", "fingerprint": "f2"})
+    n.p["v"] = replace(n.p["v"], alerts_enabled=False)
+    deny_unknown(ev, track=99)
+    n.drain()
+    assert len(t.calls) == 3
+
+
+def test_hold_and_manual_override_still_notify(settings, clock):
+    t = FakeMsg91()
+    db, ev, n = make(settings, clock, sms=t)
+    ev.emit("access_decision", "warning", "HOLD", decision_id=5, data={"outcome": "HOLD", "kind": "AUTO", "member_name": "Ravi"})
+    ev.emit("access_decision", "info", "ALLOW", decision_id=6, data={"outcome": "ALLOW", "kind": "MANUAL", "parent_id": None})
+    n.drain()
+    assert [c[1]["recipients"][0]["alert"] for c in t.calls] == ["On hold: Ravi", "Manual override unlock"]
+
+
+# ---------------------------------------------------------------- delivery report parsing (MSG91 documented format)
+def test_parse_documented_dlr_format():
+    raw = '[{"senderId":"sndotp","requestId":"3364427XXXXXXXXXX7313839","report":[{"date":"2023-04-28 20:27:05","number":"9188XXXXXXXXX","status":"1","desc":"DELIVERED"}],"userId":"000010","campaignName":"API"}]'
+    assert parse_dlr(raw) == [("3364427XXXXXXXXXX7313839", "delivered", "DELIVERED")]
+    assert parse_dlr({"data": raw})[0][1] == "delivered"
+    assert parse_dlr('[{"requestId":"a","report":[{"status":"17","desc":"BLOCKED"}]}]') == [("a", "failed", "BLOCKED")]
+    assert parse_dlr("not json") == [] and parse_dlr('[{"report":[]}]') == []
+
+
+# ---------------------------------------------------------------- unchanged helpers
+def test_public_base_must_be_https():
+    assert _https_or_none(" https://door.example.net/ ") == "https://door.example.net"
+    assert _https_or_none("") is None
+    with pytest.raises(ValueError):
+        _https_or_none("http://door.example.net")
+
+
+def test_signed_snapshot_link_checks():
+    url = media.signed_snapshot_url("https://door.example.net", "admin-token-123456", 7, 1000.0)
+    from urllib.parse import parse_qs, urlparse
+
+    q = parse_qs(urlparse(url).query)
+    assert media.check("admin-token-123456", 7, int(q["exp"][0]), q["sig"][0], 1000.0)
+    assert not media.check("admin-token-123456", 8, int(q["exp"][0]), q["sig"][0], 1000.0)

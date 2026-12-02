@@ -26,7 +26,7 @@ Redistributable (only if A4 reports a DLL error) install anything outside D:.
 | H | Enrol a family member | webcam or a photo |
 | I | Recognition and ALLOW / DENY / HOLD (I1–I3) | a second person or a phone photo |
 | J | Virtual door and automatic relock | |
-| K, L, M | Twilio setup, WhatsApp delivery, SMS fallback | Twilio account, your phone |
+| K, L, M | SMS (MSG91) and email set-up, delivery, fallback | MSG91 account with a DLT-approved template, an email account, your phone |
 | N, O | AI provider (Ollama or cloud) and the Settings test | Ollama or an API key |
 | P | Liveness with a printed photo and a phone screen | printer, phone |
 | Q | HTTPS and a phone on the same Wi-Fi | phone |
@@ -193,7 +193,7 @@ copy .env.example .env
 notepad .env
 ```
 
-Leave the `TWILIO_*` and `HOMEOWNER_PHONE` lines empty for now, save and close. `SHS_ADMIN_TOKEN` can stay empty:
+Leave the `MSG91_*` and `SMTP_*` lines empty for now (they are filled in from the Settings page in K), save and close. `SHS_ADMIN_TOKEN` can stay empty:
 the browser on this laptop (`http://127.0.0.1:8000`) changes members, settings and HOLD decisions without a token.
 Set one only if you will use a phone or another computer (section on phone access): run
 `python -c "import secrets; print(secrets.token_urlsafe(32))"` and paste the value after `SHS_ADMIN_TOKEN=`
@@ -283,7 +283,7 @@ cannot connect to the backend).
 - the header says **System Online** (green dot);
 - the Dashboard shows `0` total events and "No activity in 24 h";
 - **Settings → Camera** shows **Recognition ready · 0 enrolled faces**;
-- **Settings → WhatsApp / SMS** shows **Not set** (correct until you add Twilio).
+- **Settings → Notifications** says *Notification service needs to be connected.* (correct until K).
 
 The frontend needs no separate start: the backend serves `frontend\dist`. (Rebuilding it is only needed if you
 change the frontend code; that needs Bun and `bun install`, `bun run build` in `frontend\`.)
@@ -361,69 +361,69 @@ python -m pytest -s tests\test_vision_runtime.py
 | Door never unlocks for you | You get HOLD, not ALLOW: see I1 similarity numbers, Face Recognition switch (I2), liveness (P) must be off |
 | Door unlocks for an unknown face | Stop and send me the Security Events entry: this must never happen |
 
-## K. Configure Twilio WhatsApp and SMS
+## K. Connect SMS (MSG91) and email
 
-What you need from https://console.twilio.com (keep these values only in `backend\.env`):
+Alerts go out as SMS through MSG91 and/or as email through any SMTP mail server. Both are optional; without them
+every alert is still recorded in Security Events and the Settings page says *Notification service needs to be connected.*
 
-| `.env` line | Where to find it | Format |
-|---|---|---|
-| `TWILIO_ACCOUNT_SID` | Console home → Account info | `AC` + 32 characters |
-| `TWILIO_AUTH_TOKEN` | Console home → Account info → Auth Token (show) | 32 characters |
-| `TWILIO_WHATSAPP_FROM` | Messaging → Try it out → Send a WhatsApp message (sandbox number), or your approved WhatsApp sender | `+14155238886`, **without** `whatsapp:` |
-| `TWILIO_SMS_FROM` | Phone Numbers → Manage → Active numbers (a number that can send SMS to India) | `+1...` |
-| `HOMEOWNER_PHONE` | your phone | `+91XXXXXXXXXX` |
-| `TWILIO_WHATSAPP_CONTENT_SID` (optional) | Messaging → Content Template Builder → an **approved** template whose body contains `{{1}}` | `HX` + 32 characters |
+What you need (the values are typed into the app once and saved only in `backend\.env`):
 
-1. **WhatsApp sandbox:** on your phone, send the join code shown in the console (e.g. `join ...`) to the sandbox
-   number on WhatsApp. Twilio only delivers to phones that joined.
-2. Put the values in `backend\.env`, save, then `python scripts\check_config.py`.
-   **Expected:** `OK` for every `TWILIO_*` line and `HOMEOWNER_PHONE (ends …NN)`.
-   `WARN TWILIO_WHATSAPP_CONTENT_SID: not set` is expected with the sandbox.
-3. Restart the backend (Ctrl+C, then D3). **Expected** in the log: `notifications: whatsapp, sms`.
-
-Important WhatsApp rule: Twilio delivers free text only **within 24 hours after your phone last sent a message to
-the sender**. Outside that window Twilio reports `undelivered` with error **63016**, and the app then sends the SMS.
-For reliable WhatsApp alerts use an approved template (`TWILIO_WHATSAPP_CONTENT_SID`).
-
-Optional, delivery updates pushed by Twilio (instead of only the app asking Twilio every 5 s for 90 s): needs an https
-address that reaches the laptop from the internet, e.g. a Cloudflare tunnel (`cloudflared tunnel --url http://127.0.0.1:8000`
-prints `https://<name>.trycloudflare.com`). Put it in `SHS_PUBLIC_BASE_URL`, add its host name to `SHS_ALLOWED_HOSTS`,
-restart. Twilio then posts to `<SHS_PUBLIC_BASE_URL>/api/notifications/twilio-status`; every post is checked against
-Twilio's signature, and requests through that address always need the token. This also attaches the snapshot to
-WhatsApp alerts (signed link, valid 15 minutes). Without it, both are simply off.
-
-## L. Test real WhatsApp delivery
-
-1. Send your phone a WhatsApp message to the sender first (opens the 24-hour window), unless you use a template.
-2. **Settings → WhatsApp / SMS → Send test**.
-3. **Expected** on the phone within a minute: "Smart Home Security: test notification."
-   **Expected** in Settings → Last message: *Queued at Twilio (WHATSAPP)* first, then *Delivered by WHATSAPP (confirmed by Twilio)*.
-4. Security Events → Notifications tab: `Alert accepted by Twilio`, then `Homeowner notified via WHATSAPP: delivered`.
-5. Real alert: look at the camera with nobody enrolled. **Expected:** one WhatsApp "unknown person detected at
-   front-door" (not two; the repeat limit is 2 minutes).
-
-| Settings / event shows | Meaning / fix |
+| Value | Where to get it |
 |---|---|
-| `Failed ... HTTP 401` | Wrong SID or auth token |
-| `Failed ... HTTP 400 ... 21211` | `HOMEOWNER_PHONE` not valid (+91…) |
-| `... error 63015` / `63016` | Phone has not joined the sandbox / outside the 24 h window → SMS should follow (M) |
-| `Sent ..., delivery not confirmed` | Twilio handed it over but WhatsApp did not report back; check the phone |
-| `Not sent: Twilio not reachable, retrying automatically` | No internet; it retries after 30 s, 2 min, 5 min |
+| MSG91 auth key | Your MSG91 account, in its Authkey / API keys section |
+| MSG91 alert template ID | A Flow / SMS template in MSG91, **DLT-approved** for India, whose text uses the variables `##name##`, `##alert##` and `##time##`, e.g. `Hi ##name##, Smart Home Security: ##alert## at ##time##`. Each variable carries at most 30 characters (a DLT limit), so the SMS is short; the email carries the full text |
+| Visitor code template ID (optional) | A second DLT-approved template with `##otp##`, for the one-time codes sent to visitors. Without it the alert template is used with "Visitor code 123456" in `##alert##` |
+| Sender ID (optional) | Your approved 6-letter DLT sender (header), if the template does not already fix it |
+| SMTP server, port, user, password, sender email | From your mail provider. Gmail: `smtp.gmail.com`, port 587 (STARTTLS), your Gmail address, an **App password** (Google account → Security → 2-Step Verification → App passwords; your normal password does not work), sender = the same address |
 
-## M. Test SMS fallback
+1. **Settings → Notifications:** type your name, phone (`+91 98123 45678`) and email, choose **SMS**, **Email** or
+   **SMS + Email**, then **Save & Connect**.
+2. Click **Connect Service** (or open **Advanced Settings → Notification service**). Fill in the MSG91 and SMTP
+   values, then **Save service**. **Expected:** *SMS (MSG91): Saved, not tested yet · Email: Saved, not tested yet*,
+   and the auth key / password boxes are empty again (they are never shown back).
+3. **Check email server** logs in to the mail server without sending anything. **Expected:** *Email server OK*.
+4. `python scripts\check_config.py` prints `OK` for the MSG91 and SMTP lines (names only, never values).
 
-1. Make WhatsApp fail on purpose: in `.env` put `#` in front of `TWILIO_WHATSAPP_FROM` (or leave the sandbox:
-   send `stop` to it), restart.
-2. Settings → **Send test**. **Expected:** an SMS on the phone; Last message *Delivered by SMS* (or *Sent by SMS,
-   delivery not confirmed*: many Indian carriers do not return delivery reports).
-3. With WhatsApp configured but outside the 24 h window: **Expected** Security Events shows the WhatsApp failure
-   with error 63016, then the SMS; exactly **one** SMS arrives.
-4. Retry: turn Wi-Fi off, Send test (shows *retrying*), turn Wi-Fi on within 30 s. **Expected:** exactly one message
-   arrives about 30 s later. Restarting the backend in between does not lose it and does not send it twice.
-5. Remove the `#` again and restart.
+Optional, delivery reports from MSG91: without them an SMS stays *Submitted* (MSG91 accepted it) and is never
+shown as *Delivered*. MSG91 can only report to an https address that reaches the laptop from the internet, e.g. a
+Cloudflare tunnel (`cloudflared tunnel --url http://127.0.0.1:8000` prints `https://<name>.trycloudflare.com`). Put
+it in `SHS_PUBLIC_BASE_URL` in `backend\.env`, add its host name to `SHS_ALLOWED_HOSTS`, restart, and save the MSG91
+values again if they were saved before. **Advanced Settings → Notification service** then shows the webhook URL
+(`.../api/notifications/msg91-dlr/<long secret>`); add it as the delivery-report webhook in your MSG91 account. MSG91
+does not sign its webhooks, so the long secret in the URL is what keeps other people out: do not share it.
+Email has no delivery reports: an email accepted by the mail server stays *Submitted*.
 
-Twilio trial accounts can only send SMS to verified numbers (Console → Verified Caller IDs) and add a "Sent from your
-Twilio trial account" prefix.
+## L. Test real SMS and email
+
+1. **Settings → Notifications → Send Test Message.** One message per chosen method.
+2. **Expected** on the phone / in the mailbox within a minute: "this is a test message from Smart Home Security".
+   **Expected** toasts: *Test SMS submitted to MSG91* and/or *Test Email submitted to the mail server*.
+3. **Advanced Settings → Notification service** history: *Submitted*, and for SMS *Delivered* once MSG91 sends the
+   delivery report (only with the webhook from K).
+4. Real alert: look at the camera with nobody enrolled. **Expected:** one alert "Unknown face denied" (not two; the repeat
+   limit is 2 minutes). The text comes from AccessEngine's DENY decision.
+
+| Settings shows | Meaning / fix |
+|---|---|
+| `MSG91 rejected the auth key` | Wrong or disabled auth key; if MSG91 has IP security on, allow your internet IP |
+| `the MSG91 template ID is wrong or the template is not approved (DLT)` | Check the template ID and its DLT approval |
+| `the phone number was refused` | Use the country code: `+91 98123 45678` |
+| `the MSG91 account has no SMS balance` | Add balance in MSG91 |
+| `the mail server rejected the SMTP user name or password` | For Gmail use an App password, not your normal password |
+| `the mail server could not be reached` | Wrong server / port, or no internet |
+| `Pending ...: retrying automatically` | An alert could not reach the provider (no internet); it retries after 30 s, 2 min, 5 min. Test messages are not retried |
+
+## M. Test the method choice and the fallback
+
+1. Choose **SMS + Email**, Save & Connect, Send Test Message. **Expected:** one SMS **and** one email.
+2. Choose **SMS** only. Make SMS fail on purpose: Advanced Settings → type a wrong MSG91 auth key → Save service.
+   Trigger a real alert (unknown face). **Expected:** the SMS shows *Failed (MSG91 rejected the auth key)*, then the
+   same alert is sent **once** by email (Security Events shows "sending it by Email instead"). Test messages never
+   fall back.
+3. Put the correct auth key back and Save service.
+4. Retry: turn Wi-Fi off, trigger an alert (history shows *Pending ... retrying*), turn Wi-Fi on within 30 s.
+   **Expected:** exactly one message about 30 s later. Restarting the backend in between does not lose it and
+   does not send it twice.
 
 ## N. Configure the AI provider (optional)
 

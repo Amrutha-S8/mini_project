@@ -140,6 +140,9 @@ try {
 
   // ---------------------------------------------------------------- Page 6
   await go("Settings");
+  // the technical values live in Advanced Settings (collapsed by default)
+  await page.locator('[data-testid="st-advanced-toggle"]').click();
+  await sleep(1200);
   await page.locator('[data-testid="st-sys-recognized_at_similarity-select"]').scrollIntoViewIfNeeded();
   await page.locator('[data-testid="st-sys-recognized_at_similarity-select"]').selectOption("0.55");
   await sleep(1500);
@@ -178,7 +181,9 @@ try {
   await page.reload({ waitUntil: "load" });
   await sleep(3000);
   check("Profile name still shown after a reload", /Test Homeowner/.test(await page.locator('[data-testid="sidebar-profile"]').innerText()));
-  // AI settings: status from the backend; a bad address is refused with a message and nothing changes
+  // AI settings (Advanced Settings): status from the backend; a bad address is refused with a message and nothing changes
+  await page.locator('[data-testid="st-advanced-toggle"]').click();
+  await sleep(1500);
   await page.locator('[data-testid="st-ai-configure"]').scrollIntoViewIfNeeded();
   await page.locator('[data-testid="st-ai-configure"]').click();
   await sleep(1200);

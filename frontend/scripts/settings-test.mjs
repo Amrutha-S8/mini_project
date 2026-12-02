@@ -1,17 +1,18 @@
 /**
- * Settings (Page 6) browser test (headless Chromium, fake camera).
+ * Settings (Page 6) browser test (headless Chromium, fake camera, 1366x768 laptop window).
  *
- *   node scripts/settings-test.mjs <baseUrl> <outDir> [data|twilio|notoken|offline]
+ *   node scripts/settings-test.mjs <baseUrl> <outDir> [data|msg91|notoken|offline]
  *
- * data:    backend with SHS_ADMIN_TOKEN (= env SHS_TEST_TOKEN) and no Twilio values. Every shown value is compared
+ * data:    backend with SHS_ADMIN_TOKEN (= env SHS_TEST_TOKEN) and no MSG91 / SMTP values. Every shown value is compared
  *          with GET /api/settings; each change is made in the UI and checked in the backend, after a reload too.
- * twilio:  backend started with made-up Twilio values (env SHS_FAKE_SID / SHS_FAKE_AUTH / SHS_FAKE_PHONE):
- *          channels show as configured, and none of the values appears in the page. No message is sent.
- * notoken: backend without SHS_ADMIN_TOKEN: on this laptop every change still works; the page says the token is optional.
+ * msg91:   .vt/notify_ui_server.py in "fake" mode (env SHS_TEST_DIR = its directory): the service is connected from
+ *          Advanced Settings, test messages go to the local MSG91 / mail fakes (outbox.jsonl), a delivery report is
+ *          posted to the webhook, and a refused send shows as Failed. The auth key and password never reach the page.
+ * notoken: backend without SHS_ADMIN_TOKEN: on this laptop every change still works.
  * offline: frontend only: no page says "System Online", every card says the backend is offline.
  */
 import { createRequire } from "node:module";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.PLAYWRIGHT_CORE ?? "playwright-core");
@@ -22,7 +23,7 @@ const browser = await chromium.launch({
   executablePath: process.env.CHROME_PATH,
   args: ["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--no-zygote", "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"],
 });
-const context = await browser.newContext({ viewport: { width: 1920, height: 1080 }, permissions: ["camera"] });
+const context = await browser.newContext({ viewport: { width: 1366, height: 768 }, permissions: ["camera"] });
 const page = await context.newPage();
 const errors = [];
 page.on("console", (m) => m.type() === "error" && errors.push(m.text().slice(0, 200)));
@@ -30,8 +31,11 @@ page.on("pageerror", (e) => errors.push(String(e).slice(0, 200)));
 
 const results = [];
 const check = (name, ok, detail = "") => results.push({ test: `[${mode}] ${name}`, result: ok ? "PASS" : "FAIL", detail: String(detail).slice(0, 300) });
-const apiGet = async (path) => (await page.request.get(base + path)).json();
+const hdr = TOKEN ? { "X-Admin-Token": TOKEN } : {};
+const apiGet = async (path) => (await page.request.get(base + path, { headers: hdr })).json();
+const tid = (id) => page.locator(`[data-testid="${id}"]`);
 const text = async (sel) => ((await page.locator(sel).first().textContent()) ?? "").trim();
+const ttext = (id) => text(`[data-testid="${id}"]`);
 const settle = (ms = 1000) => page.waitForTimeout(ms);
 const sw = (name) => page.getByRole("switch", { name, exact: true });
 const checked = async (name) => (await sw(name).getAttribute("aria-checked")) === "true";
@@ -40,231 +44,385 @@ const toastText = async () => (await page.locator(".am-toast").allTextContents()
 const clearToasts = async () => {
   for (const b of await page.locator(".am-toast button[aria-label=Dismiss]").all()) await b.click().catch(() => {});
 };
-async function enterTokenIfAsked(token = TOKEN) {
-  const tok = page.locator("#am-token");
-  try {
-    await tok.waitFor({ state: "visible", timeout: 2500 });
-  } catch {
-    return false;
-  }
-  await tok.fill(token);
-  await page.getByRole("button", { name: "Continue" }).click();
-  await settle(900);
-  return true;
-}
-const openSettings = async () => {
-  await page.locator("nav a", { hasText: "Settings" }).click();
-  await settle(1800);
+const methodShown = async () => (await tid("st-n-method").locator("[aria-checked=true]").textContent())?.trim();
+const cardsText = async () => (await page.locator(".st2-card").allTextContents()).join(" ");
+const openAdvanced = async () => {
+  if ((await tid("st-advanced-toggle").getAttribute("aria-expanded")) !== "true") await tid("st-advanced-toggle").click();
+  await settle(1200);
 };
+const openTypes = async () => {
+  if ((await tid("st-alerts-expand").getAttribute("aria-expanded")) !== "true") await tid("st-alerts-expand").click();
+  await settle(300);
+};
+/** layout at the current window: no card scrolls inside, nothing is cut off, the page needs no scrollbar */
+const layout = () => page.evaluate(() => {
+  const bad = [];
+  for (const el of document.querySelectorAll(".st-grid .glass-card, .st-grid .glass-card *")) {
+    const cs = getComputedStyle(el);
+    if (/(auto|scroll)/.test(cs.overflowY) && el.scrollHeight > el.clientHeight + 1) bad.push(`inner scroll ${String(el.className).slice(0, 30)}`);
+  }
+  for (const c of document.querySelectorAll(".st2-card")) {
+    const r = c.getBoundingClientRect();
+    for (const k of c.querySelectorAll("button, input, select")) {
+      const q = k.getBoundingClientRect();
+      if (q.width && (q.bottom > r.bottom + 1 || q.right > r.right + 1)) bad.push(`cut off: ${c.getAttribute("aria-label")}`);
+    }
+  }
+  const g = document.querySelector(".st-grid");
+  return { bad: [...new Set(bad)], over: g.scrollHeight - g.clientHeight };
+});
 
 await page.goto(`${base}/#/settings`, { waitUntil: "load" });
 await settle(3000);
 
 if (mode === "offline") {
   await snap("settings-offline");
-  check("Header says Backend Offline", (await text('[data-testid="backend-status"]')) === "Backend Offline");
-  const chips = await page.locator(".st-card .am-chip-warn").count();
-  check("Every settings card says the backend is offline", chips === 6, `${chips} of 6`);
+  check("Header says Backend Offline", (await ttext("backend-status")) === "Backend Offline");
+  const chips = await page.locator(".st2-card .am-chip-warn").count();
+  check("Every settings section says the backend is offline", chips === 5 && /Backend offline/.test(await ttext("st-overall")) && /Backend offline/.test(await ttext("st-system")), `${chips} chips`);
   const sws = await page.getByRole("switch").evaluateAll((xs) => xs.map((x) => [x.disabled, x.getAttribute("aria-checked")]));
-  check("No switch can be used or is shown as on", sws.length >= 6 && sws.every(([d, c]) => d && c === "false"), JSON.stringify(sws));
-  check("No saved value is shown", (await page.locator(".st-select:not([data-testid=st-device-select]), [data-testid=st-system]").count()) === 0 && /Backend offline/.test(await text('[data-testid="st-basis"]')));
+  check("No switch can be used or is shown as on", sws.length >= 4 && sws.every(([d, c]) => d && c === "false"), JSON.stringify(sws));
+  check("No saved value is shown; plain offline message", (await tid("st-relock-seconds").count()) === 0 && /Backend offline/.test(await ttext("st-basis"))
+    && (await tid("st-n-save").isDisabled()) && (await tid("st-n-test").isDisabled()));
   check("Theme still works without the backend", await (async () => {
-    await page.getByRole("radio", { name: "Light" }).click();
+    await tid("st-theme").getByRole("radio", { name: "Light" }).click();
     await settle(400);
     const ok = (await page.evaluate(() => document.documentElement.dataset.theme)) === "light";
-    await page.getByRole("radio", { name: "Dark" }).click();
+    await tid("st-theme").getByRole("radio", { name: "Dark" }).click();
     await settle(400);
     return ok;
   })());
-  const pages = ["Dashboard", "Live Monitoring", "Access Management", "Security Events", "Analytics", "Settings"];
   const online = [];
-  for (const p of pages) {
+  for (const p of ["Dashboard", "Live Monitoring", "Access Management", "Security Events", "Analytics", "Settings"]) {
     await page.locator("nav a", { hasText: p }).first().click();
     await settle(p === "Dashboard" ? 2500 : 1500);
     if (/System Online/.test(await text("header"))) online.push(p);
-    if (p === "Dashboard") await snap("dashboard-offline");
   }
   check("No page says System Online while the backend is offline", online.length === 0, online.join(","));
 } else if (mode === "notoken") {
   await snap("settings-no-admin-token");
   const v = await apiGet("/api/settings");
   check("Backend reports no admin token", v.admin.admin_token_set === false);
-  check("Page says the token is optional on this laptop", (await page.locator('[data-testid="st-locked"]').count()) === 0
-    && /Optional/.test(await text('[data-testid="st-admin-token"]')) && /No token needed/.test(await text('[data-testid="st-local"]')));
+  check("Admin Access says this laptop has full access", /Full access/.test(await ttext("st-local")), await ttext("st-local"));
   const sws = await page.getByRole("switch").evaluateAll((xs) => xs.map((x) => x.disabled));
-  check("Every switch is usable on this laptop", sws.length === 6 && sws.every((x) => !x), JSON.stringify(sws));
-  check("Saved values are still shown", await checked("Face Recognition access") === v.access.face_access_enabled && (await text('[data-testid="backend-status"]')).replace(" · recognition off", "") === "System Online");
-} else if (mode === "twilio") {
-  await snap("settings-twilio-configured");
-  const v = await apiGet("/api/settings");
-  check("Backend reports both channels configured", v.notifications.channels.whatsapp && v.notifications.channels.sms);
-  check("Page shows both channels configured", /Configured/.test(await text('[data-testid="st-whatsapp"]')) && /Configured/.test(await text('[data-testid="st-sms"]')));
-  const phone = process.env.SHS_FAKE_PHONE ?? "";
-  check("Only the last 4 digits of the number are shown", (await text('[data-testid="st-recipient"]')).includes(`•••• ${phone.slice(-4)}`));
+  check("Every switch is usable on this laptop", sws.length === 4 && sws.every((x) => !x), JSON.stringify(sws));
+  await sw("Automatic Relock").click();
+  await settle(900);
+  check("A change saves without any token", (await apiGet("/api/settings")).access.auto_relock_enabled === false && (await page.locator("#am-token").count()) === 0);
+  await sw("Automatic Relock").click();
+  await settle(900);
+} else if (mode === "msg91") {
+  const dir = process.env.SHS_TEST_DIR;
+  const outbox = () => (existsSync(`${dir}/outbox.jsonl`) ? readFileSync(`${dir}/outbox.jsonl`, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
+  const AUTHKEY = `fakeauthkey${Math.random().toString(36).slice(2, 14)}`;
+  const PASSWORD = `app-pass-${Math.random().toString(36).slice(2, 12)}`;
+  check("Before connecting: one plain line and a Connect Service link",
+    /Notification service needs to be connected\./.test(await ttext("st-n-status")) && (await tid("st-n-connect").count()) === 1 && (await tid("st-n-test").isDisabled()));
+  // your details: SMS + Email
+  await page.locator("#st-n-name").fill("Asha Rao");
+  await page.locator("#st-n-phone").fill("+91 98123 45678");
+  await page.locator("#st-n-email").fill("asha@example.com");
+  await tid("st-n-method").getByRole("radio", { name: "SMS + Email" }).click();
+  await tid("st-n-save").click();
+  await settle(1200);
+  let prof = await apiGet("/api/profile");
+  check("Save & Connect stores name, phone (E.164) and email in the profile, and the method", prof.name === "Asha Rao" && prof.phone === "+919812345678"
+    && prof.email === "asha@example.com" && (await apiGet("/api/settings")).alerts.method === "both", JSON.stringify(prof));
+  // Connect Service -> Advanced Settings, administrator form
+  await tid("st-n-connect").click();
+  await settle(1500);
+  check("Connect Service opens Advanced Settings at the service form", (await tid("st-advanced-toggle").getAttribute("aria-expanded")) === "true" && (await tid("st-connect").isVisible()));
+  await tid("st-c-msg91_authkey").fill(AUTHKEY);
+  await tid("st-c-msg91_template_id").fill("64f0c0ffee1234567890abcd");
+  await tid("st-c-smtp_host").fill("smtp.example.com");
+  await tid("st-c-smtp_user").fill("alerts@example.com");
+  await tid("st-c-smtp_password").fill(PASSWORD);
+  await tid("st-c-smtp_from").fill("alerts@example.com");
+  await snap("m1-connect-form");
+  await tid("st-c-save").click();
+  await settle(1500);
+  const env = readFileSync(`${dir}/test.env`, "utf8");
+  check("Service values saved to the .env file (with a webhook token)", env.includes(`MSG91_AUTHKEY=${AUTHKEY}`) && env.includes(`SMTP_PASSWORD=${PASSWORD}`)
+    && /MSG91_TEMPLATE_ID=64f0c0ffee1234567890abcd/.test(env) && /MSG91_WEBHOOK_TOKEN=\S{20,}/.test(env));
+  check("Auth key and password are not in the page after saving", !(await page.content()).includes(AUTHKEY) && !(await page.content()).includes(PASSWORD)
+    && (await tid("st-c-msg91_authkey").inputValue()) === "");
+  check("Advanced shows both services saved", /SMS \(MSG91\): Saved, not tested yet · Email: Saved, not tested yet/.test(await ttext("st-c-state")), await ttext("st-c-state"));
+  const hook = await ttext("st-c-webhook");
+  const url = (hook.match(/https:\/\/\S+/) ?? [""])[0];
+  check("Delivery webhook URL shown for the MSG91 panel", /\/api\/notifications\/msg91-dlr\/\S{20,}/.test(url), hook);
+  check("Main card: connected, Connect Service gone", /Connected\. Send a test message/.test(await ttext("st-n-status")) && (await tid("st-n-connect").count()) === 0, await ttext("st-n-status"));
+  await tid("st-c-check-email").click();
+  await settle(900);
+  check("Check email server logs in without sending", /Email server OK/.test(await ttext("st-c-check")) && outbox().length === 0, await ttext("st-c-check"));
+  // test both
+  await clearToasts();
+  await tid("st-n-test").click();
+  await settle(2500);
+  const box = outbox();
+  const sms = box.find((x) => x.kind === "sms");
+  const mail = box.find((x) => x.kind === "email");
+  check("Send Test Message (SMS + Email) sends one SMS through MSG91 Flow and one email", box.length === 2 && sms?.url === "https://control.msg91.com/api/v5/flow"
+    && sms.body.template_id === "64f0c0ffee1234567890abcd" && sms.body.recipients?.[0]?.mobiles === "919812345678" && sms.authkey_sent && mail?.to === "asha@example.com",
+    JSON.stringify(box).slice(0, 300));
+  const t = await toastText();
+  check("Both results shown as Submitted, not Delivered", /Test SMS submitted to MSG91/.test(t) && /Test Email submitted to the mail server/.test(t) && !/delivered\./i.test(t), t);
+  await settle(1500);
+  let hist = await tid("st-c-history").locator("li").evaluateAll((xs) => xs.map((x) => x.dataset.status));
+  check("History: SMS and Email Submitted", hist.filter((s) => s === "submitted").length >= 2, hist.join(","));
+  // delivery report from MSG91 (form field "data")
+  // MSG91 posts the request id it returned when the SMS was submitted; the page only shows its tail, so read it from the database
+  const smsJob = (await apiGet("/api/notifications/history")).items.find((x) => x.channel === "sms");
+  const { execFileSync } = await import("node:child_process");
+  const requestId = execFileSync("python3", ["-c", "import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute('SELECT sid FROM notification_jobs WHERE id=?', (int(sys.argv[2]),)).fetchone()[0])",
+    `${dir}/shs.db`, String(smsJob.id)]).toString().trim();
+  const path = url.replace(/^https:\/\/[^/]+/, "");
+  const r1 = await page.request.post(base + path, { form: { data: JSON.stringify([{ requestId, report: [{ status: "1", desc: "DELIVERED", number: "919812345678" }] }]) } });
+  const r2 = await page.request.post(`${base}/api/notifications/msg91-dlr/wrong-token-123456789`, { form: { data: "[]" } });
+  await settle(6000); // settings refresh
+  hist = await tid("st-c-history").locator("li").evaluateAll((xs) => xs.map((x) => x.dataset.status));
+  check("MSG91 delivery report marks the SMS Delivered; a wrong webhook token is refused", r1.ok() && r2.status() === 404 && hist.includes("delivered"), `${r1.status()} ${r2.status()} ${hist}`);
+  check("Email stays Submitted (mail servers report no delivery)", (await apiGet("/api/notifications/history")).items.find((x) => x.channel === "email")?.status === "submitted");
+  check("Main card shows the latest delivery", /Delivered \(SMS\)|Submitted \(Email\)/.test(await ttext("st-last-delivery")), await ttext("st-last-delivery"));
+  await snap("m2-delivered");
+  // MSG91 refuses
+  writeFileSync(`${dir}/fail_sms`, "1");
+  await clearToasts();
+  await tid("st-n-method").getByRole("radio", { name: "SMS", exact: true }).click();
+  await tid("st-n-save").click();
+  await settle(1000);
+  await tid("st-n-test").click();
+  await settle(2500);
+  check("A refused SMS shows Failed with MSG91's reason", /Test SMS failed: .*(auth key|Authentication)/i.test(await toastText()), await toastText());
+  await settle(5500);
+  hist = await tid("st-c-history").locator("li").evaluateAll((xs) => xs.map((x) => x.dataset.status));
+  check("History shows Failed", hist[0] === "failed", hist.join(","));
+  check("Main card: the last message was refused", /last message was refused/.test(await ttext("st-n-status")), await ttext("st-n-status"));
+  rmSync(`${dir}/fail_sms`);
+  await snap("m3-failed");
   const html = await page.content();
-  const leaked = [process.env.SHS_FAKE_SID, process.env.SHS_FAKE_AUTH, phone, phone.slice(1), TOKEN].filter((x) => x && html.includes(x));
-  check("No credential, token or full number in the page", leaked.length === 0, leaked.length ? "leaked" : "");
+  check("No MSG91 auth key, SMTP password or admin token in the page", ![AUTHKEY, PASSWORD, TOKEN].some((x) => x && html.includes(x)));
+  // reload: details and method come back
+  await page.reload({ waitUntil: "load" });
+  await settle(3000);
+  check("After a reload: saved name, phone, email and method", (await page.locator("#st-n-name").inputValue()) === "Asha Rao" && (await page.locator("#st-n-phone").inputValue()) === "+919812345678"
+    && (await page.locator("#st-n-email").inputValue()) === "asha@example.com" && (await methodShown()) === "SMS");
 } else {
-  // ---------------------------------------------------------------- shown values = saved values
+  // ---------------------------------------------------------------- layout
   check("Settings is highlighted in the sidebar", (await text('nav a[aria-current="page"]')) === "Settings");
-  check("Header says System Online with the backend running", (await text('[data-testid="backend-status"]')).replace(" · recognition off", "") === "System Online");
+  check("Header says System Online with the backend running", (await ttext("backend-status")).replace(" · recognition off", "") === "System Online");
   await snap("01-settings");
+  const titles = await page.locator(".st2-card h2").allTextContents();
+  check("Six sections in order", JSON.stringify(titles) === JSON.stringify(["Access Control", "Camera", "Notifications", "Alert Preferences", "Admin & Security", "System"]), titles.join(","));
+  check("Advanced Settings collapsed by default", (await tid("st-advanced-toggle").getAttribute("aria-expanded")) === "false" && (await tid("st-advanced").count()) === 0);
+  let lay = await layout();
+  check("1366x768: everything fits, no inner scrollbars, nothing cut off", lay.bad.length === 0 && lay.over <= 0, JSON.stringify(lay));
+  const main = await cardsText();
+  check("No env variable names, Twilio or WhatsApp on the main page", !/[A-Z0-9]+_[A-Z0-9_]+/.test(main) && !/twilio|whatsapp|meta/i.test(await page.locator("main").textContent()), main.match(/[A-Z0-9]+_[A-Z0-9_]+|twilio|whatsapp/i)?.[0]);
+
+  // ---------------------------------------------------------------- shown values = saved values
   let v = await apiGet("/api/settings");
-  const sel = async (id) => page.locator(`[data-testid="${id}"]`).inputValue();
   const shownMatches = async (v) => {
+    await openTypes();
     const got = {
       face: await checked("Face Recognition access"), manual: await checked("Manual Override"), relock: await checked("Automatic Relock"),
-      secs: v.access.auto_relock_enabled ? Number(await sel("st-relock-seconds")) : null, fps: Number(await sel("st-fps-select")),
-      unknown: await checked("Notify: Unknown person"), hold: await checked("Notify: HOLD request"), ovr: await checked("Notify: Manual override"),
-      level: await sel("st-alert-level-select"), cooldown: Number(await sel("st-cooldown-select")), door: await text('[data-testid="st-door-state"]'),
+      secs: v.access.auto_relock_enabled ? Number(await tid("st-relock-seconds").inputValue()) : null,
+      alerts: await checked("Security Alerts"), unknown: await checked("Alert: Unknown Face Detected"), denied: await checked("Alert: Entry Denied"),
+      repeated: await checked("Alert: Repeated Failed Attempts"), camera: await checked("Alert: Camera Disconnected"), system: await checked("Alert: System Warnings"),
+      method: await methodShown(),
     };
     const exp = {
       face: v.access.face_access_enabled, manual: v.access.manual_override_enabled, relock: v.access.auto_relock_enabled,
-      secs: v.access.auto_relock_enabled ? v.access.relock_seconds : null, fps: v.camera.frame_rate,
-      unknown: v.alerts.notify_unknown_person, hold: v.alerts.notify_hold, ovr: v.alerts.notify_manual_override,
-      level: v.alerts.security_alert_level, cooldown: v.alerts.cooldown_seconds, door: v.door.state,
+      secs: v.access.auto_relock_enabled ? v.access.relock_seconds : null,
+      alerts: v.alerts.alerts_enabled, unknown: v.alerts.notify_unknown_person, denied: v.alerts.notify_access_denied,
+      repeated: v.alerts.notify_repeated_failures, camera: v.alerts.notify_tampering, system: v.alerts.notify_system,
+      method: { sms: "SMS", email: "Email", both: "SMS + Email" }[v.alerts.method],
     };
     return [JSON.stringify(got) === JSON.stringify(exp), `ui ${JSON.stringify(got)} api ${JSON.stringify(exp)}`];
   };
   check("Every control shows the saved backend value", ...(await shownMatches(v)));
-  check("WhatsApp and SMS honestly shown as not configured, with the missing names",
-    /Missing/.test(await text('[data-testid="st-whatsapp"]')) && /TWILIO_WHATSAPP_FROM/.test(await text('[data-testid="st-whatsapp"]'))
-    && /Missing/.test(await text('[data-testid="st-sms"]')) && /TWILIO_AUTH_TOKEN/.test(await text('[data-testid="st-twilio"]')) && /Missing/.test(await text('[data-testid="st-recipient"]'))
-    && !/Configured/.test(await text('section[aria-label="WhatsApp / SMS"]')));
-  check("Admin token shown as set, never its value", /Set/.test(await text('[data-testid="st-admin-token"]')) && !(await page.content()).includes(TOKEN));
-  const sys = await text('[data-testid="st-system"]');
-  const sysSel = (k) => page.locator(`[data-testid="st-sys-${k}-select"]`).inputValue();
-  check("System values (editable thresholds, HOLD timeout, retention; read-only cooldown) come from the backend",
-    Number(await sysSel("recognized_at_similarity")) === v.system.recognized_at_similarity && Number(await sysSel("unknown_below_similarity")) === v.system.unknown_below_similarity
-    && Number(await sysSel("hold_timeout_s")) === v.system.hold_timeout_s && Number(await sysSel("snapshot_retention_days")) === v.system.snapshot_retention_days
-    && /Decision cooldown/.test(sys), sys);
-  check("Camera card shows the real recognition engine state", (await text('[data-testid="st-vision"]')).includes(v.camera.vision.ready ? "Ready" : (v.camera.vision.reason ?? "").slice(0, 20)), await text('[data-testid="st-vision"]'));
+  lay = await layout();
+  check("Alert types expanded: still fits without inner scrollbars", lay.bad.length === 0 && lay.over <= 0, JSON.stringify(lay));
+  await snap("02-alert-types");
+  check("Relock choices are 5 / 10 / 30 / 60 sec", (await tid("st-relock-seconds").locator("option").allTextContents()).join(",").startsWith("5 sec,10 sec,30 sec,60 sec"));
+  check("Notifications: missing service shown as one plain line with Connect Service",
+    (await ttext("st-n-status")).startsWith("Notification service needs to be connected.") && (await tid("st-n-connect").count()) === 1 && (await tid("st-n-test").isDisabled()), await ttext("st-n-status"));
+  check("Phone field starts with +91", (await page.locator("#st-n-phone").inputValue()).startsWith("+91"));
 
   // ---------------------------------------------------------------- change on this laptop: no token prompt
-  check("Admin & Security says this laptop needs no token", /No token needed/.test(await text('[data-testid="st-local"]'))
-    && (await page.locator('[data-testid="st-tab-token"]').count()) === 0, await text('[data-testid="st-local"]'));
+  check("Admin Access: this laptop has full access", /Full access/.test(await ttext("st-local")));
   await sw("Face Recognition access").click();
   const promptShown = await page.locator("#am-token").waitFor({ state: "visible", timeout: 2500 }).then(() => true, () => false);
   await settle(800);
   v = await apiGet("/api/settings");
   check("A change on this laptop saves without asking for the token", !promptShown && v.access.face_access_enabled === false && !(await checked("Face Recognition access")), `prompt=${promptShown}`);
   check("Success message names the change", /Saved: Face Recognition off/.test(await toastText()), await toastText());
-  check("Face Recognition off explains the HOLD", /wait for your approval/.test(await text('[data-testid="st-face"]')));
+  check("Face Recognition off explains the HOLD", /wait for your approval/.test(await ttext("st-face")));
   await clearToasts();
   await sw("Face Recognition access").click();
   await settle(900);
 
   // ---------------------------------------------------------------- access control
-  await page.locator('[data-testid="st-relock-seconds"]').selectOption("30");
+  await tid("st-relock-seconds").selectOption("30");
   await settle(900);
   await sw("Manual Override").click();
   await settle(900);
   v = await apiGet("/api/settings");
-  check("Relock duration saved (and used by the door)", v.access.relock_seconds === 30 && (await apiGet("/api/door")).relock_seconds === 30);
-  check("Manual Override off saved; Unlock now is gone", v.access.manual_override_enabled === false && (await page.getByRole("button", { name: "Unlock now…" }).count()) === 0);
+  check("Relock duration saved and used by the door", v.access.relock_seconds === 30 && (await apiGet("/api/door")).relock_seconds === 30);
+  check("Manual Override off saved", v.access.manual_override_enabled === false && /nobody can open/.test(await ttext("st-override")));
   await sw("Manual Override").click();
   await settle(900);
+  await sw("Automatic Relock").click();
+  await settle(900);
+  check("Automatic Relock off hides the duration and warns", (await apiGet("/api/settings")).access.auto_relock_enabled === false && (await tid("st-relock-seconds").count()) === 0
+    && /stays open/.test(await ttext("st-relock")));
+  await sw("Automatic Relock").click();
+  await settle(900);
 
-  // manual override unlock: AccessEngine records it, then Lock now
-  const decisionsBefore = (await apiGet("/api/access/decisions?limit=50")).items.length;
+  // manual override: AccessEngine records it and unlocks; Lock now locks
+  const before = (await apiGet("/api/access/decisions?limit=50")).items.length;
   await page.getByRole("button", { name: "Unlock now…" }).click();
   await page.locator("#am-note").fill("settings page browser test");
-  await snap("03-manual-override-dialog");
-  await page.locator("form button[type=submit]").click();
+  await page.getByRole("button", { name: "Unlock Door" }).click();
   await settle(1500);
   const dec = (await apiGet("/api/access/decisions?limit=50")).items;
-  const door1 = await apiGet("/api/door");
-  check("Manual override is recorded by AccessEngine as a MANUAL ALLOW", dec.length === decisionsBefore + 1 && dec[0].kind === "MANUAL" && dec[0].outcome === "ALLOW" && door1.state === "UNLOCKED",
-    JSON.stringify(dec[0] ?? {}).slice(0, 160));
-  await settle(1200);
-  check("Door state and relock countdown shown", (await text('[data-testid="st-door-state"]')) === "UNLOCKED" && /Relocks in \d+ s/.test(await text('[data-testid="st-door"]')), await text('[data-testid="st-door"]'));
+  check("Unlock now: AccessEngine records a MANUAL ALLOW, then the door unlocks", dec.length === before + 1 && dec[0].kind === "MANUAL" && dec[0].outcome === "ALLOW"
+    && (await apiGet("/api/door")).state === "UNLOCKED" && (await ttext("st-door-state")) === "UNLOCKED" && /\d+ s/.test(await ttext("st-door-relock")));
+  lay = await layout();
+  check("Door unlocked: the page still fits", lay.bad.length === 0 && lay.over <= 0, JSON.stringify(lay));
+  await snap("02b-door-unlocked");
   await page.getByRole("button", { name: "Lock now", exact: true }).click();
   await settle(1200);
-  check("Lock now locks the virtual door", (await apiGet("/api/door")).state === "LOCKED" && (await text('[data-testid="st-door-state"]')) === "LOCKED");
+  check("Lock now locks the virtual door", (await apiGet("/api/door")).state === "LOCKED" && (await ttext("st-door-state")) === "LOCKED");
   await clearToasts();
 
   // ---------------------------------------------------------------- alert preferences
-  await sw("Notify: HOLD request").click();
+  await sw("Alert: Entry Denied").click();
   await settle(800);
-  await page.locator('[data-testid="st-alert-level-select"]').selectOption("medium");
-  await settle(800);
-  await page.locator('[data-testid="st-cooldown-select"]').selectOption("600");
+  check("Entry Denied alerts off saved", (await apiGet("/api/settings")).alerts.notify_access_denied === false);
+  await sw("Security Alerts").click();
   await settle(900);
   v = await apiGet("/api/settings");
-  check("Alert preferences saved", v.alerts.notify_hold === false && v.alerts.security_alert_level === "medium" && v.alerts.cooldown_seconds === 600, JSON.stringify(v.alerts));
-  check("A muted alert says it is still recorded", /still logged/.test(await text('[data-testid="st-notify_hold"]')));
-
-  // ---------------------------------------------------------------- camera: frame rate used by Live Monitoring
-  await page.locator('[data-testid="st-fps-select"]').selectOption("3");
+  check("Security Alerts off: saved, types locked, events still recorded", v.alerts.alerts_enabled === false && (await sw("Alert: Unknown Face Detected").isDisabled())
+    && /still recorded/.test(await ttext("st-alerts-main")));
+  await sw("Security Alerts").click();
   await settle(900);
-  check("Frame rate saved", (await apiGet("/api/settings")).camera.frame_rate === 3);
-  const devs = await page.locator('[data-testid="st-device-select"] option').allTextContents();
-  check("Camera devices listed from this browser", devs.length >= 2 && devs[0] === "Default camera", devs.join(" | "));
+  await sw("Alert: Entry Denied").click();
+  await settle(800);
+
+  // ---------------------------------------------------------------- notifications: validation and saving
+  await page.locator("#st-n-phone").fill("98123");
+  await settle(200);
+  check("A wrong phone number is explained and cannot be saved", /country code/.test(await ttext("st-notify-form")) && (await tid("st-n-save").isDisabled()));
+  await page.locator("#st-n-phone").fill("98123 45678");
+  await page.locator("#st-n-email").fill("not-an-email");
+  await settle(200);
+  check("A wrong email is explained and cannot be saved", /valid email/.test(await ttext("st-notify-form")) && (await tid("st-n-save").isDisabled()));
+  await page.locator("#st-n-email").fill("");
+  await tid("st-n-method").getByRole("radio", { name: "Email", exact: true }).click();
+  check("Email method without an email address cannot be saved", await tid("st-n-save").isDisabled());
+  await page.locator("#st-n-name").fill("Ravi Kumar");
+  await page.locator("#st-n-email").fill("ravi@example.com");
+  await tid("st-n-method").getByRole("radio", { name: "SMS + Email" }).click();
+  check("Send Test Message waits for Save", await tid("st-n-test").isDisabled());
+  await tid("st-n-save").click();
+  await settle(1200);
+  const prof = await apiGet("/api/profile");
+  v = await apiGet("/api/settings");
+  check("Save & Connect saves name, phone (+91 added), email and method", prof.name === "Ravi Kumar" && prof.phone === "+919812345678" && prof.email === "ravi@example.com"
+    && v.alerts.method === "both", `${JSON.stringify(prof)} ${v.alerts.method}`);
+  check("Sidebar shows the saved name", /Ravi Kumar/.test(await text("aside, .sidebar")), await text("aside, .sidebar"));
+
+  // ---------------------------------------------------------------- camera
+  const devs = await tid("st-device-select").locator("option").allTextContents();
+  check("Camera devices listed from this browser", devs.length >= 2 && devs[0] === "Default Camera", devs.join(" | "));
   if (devs.length >= 2) {
-    await page.locator('[data-testid="st-device-select"]').selectOption({ index: 1 });
+    await tid("st-device-select").selectOption({ index: 1 });
     await settle(400);
   }
-  const savedDevice = await page.evaluate(() => localStorage.getItem("shs-camera-device"));
-  check("Camera choice saved in this browser", !!savedDevice);
-  await snap("04-after-changes");
-
-  // Live Monitoring in a second tab, so this tab can show the session while it streams
+  check("Camera choice saved in this browser", !!(await page.evaluate(() => localStorage.getItem("shs-camera-device"))));
+  check("Camera shows Disconnected while no camera streams", /Camera Disconnected/.test(await ttext("st-camera-live")));
   const cam = await context.newPage();
-  let sent = 0;
-  cam.on("websocket", (ws) => {
-    if (ws.url().includes("/ws/camera")) ws.on("framesent", (f) => typeof f.payload !== "string" && sent++);
-  });
   await cam.goto(`${base}/#/live-monitoring`, { waitUntil: "load" });
-  await cam.waitForTimeout(5000);
-  sent = 0;
-  await cam.waitForTimeout(5000);
-  const rate = sent / 5;
-  check("Live Monitoring sends frames at the saved 3 fps", rate > 1.5 && rate <= 3.6, `${rate.toFixed(1)} frames/s`);
+  await cam.waitForTimeout(6000);
   await settle(5500); // Settings refreshes every 5 s
-  const liveText = await text('[data-testid="st-camera-live"]');
-  check("Camera card shows the live camera session from the backend", /Connected: .*frames/.test(liveText) && /Streaming/.test(liveText), liveText);
-  await snap("05-camera-streaming");
+  check("Camera shows Connected while Live Monitoring streams (from the backend session)", /Camera Connected/.test(await ttext("st-camera-live")), await ttext("st-camera-live"));
+  await snap("03-camera-connected");
   await cam.close();
-  await settle(6000);
-  check("Camera card shows Idle after the camera stops", /Idle/.test(await text('[data-testid="st-camera-live"]')), await text('[data-testid="st-camera-live"]'));
+  await settle(7000);
+  check("Camera shows Disconnected after the camera stops", /Camera Disconnected/.test(await ttext("st-camera-live")), await ttext("st-camera-live"));
 
-  // ---------------------------------------------------------------- WhatsApp / SMS test: honest result
-  await clearToasts();
-  await page.getByRole("button", { name: "Test SMS" }).click();
-  await settle(1500);
-  check("Test message reports 'not configured' (not a fake success)", /SMS test not sent: not configured \(missing TWILIO_ACCOUNT_SID/.test(await toastText()), await toastText());
-  check("Last delivery shows the recorded result", /not configured/.test(await text('[data-testid="st-last-delivery"]')), await text('[data-testid="st-last-delivery"]'));
-  await snap("06-test-message");
-
-  // ---------------------------------------------------------------- no token buttons on this laptop
-  check("No Enter token / Forget buttons on this laptop", (await page.getByRole("button", { name: /Enter token|Forget|Verify/ }).count()) === 0);
-
-  // ---------------------------------------------------------------- theme
-  await page.getByRole("radio", { name: "Light" }).click();
+  // ---------------------------------------------------------------- admin & security, system
+  await tid("st-profile-edit").click();
+  await settle(600);
+  check("Edit opens the homeowner profile with name, home, email and phone", (await page.locator("#pf-name").inputValue()) === "Ravi Kumar" && (await page.locator("#pf-home").count()) === 1
+    && (await page.locator("#pf-phone").inputValue()) === "+919812345678");
+  await page.locator("#pf-home").fill("Rao Villa");
+  await page.getByRole("button", { name: "Save profile" }).click();
+  await settle(1200);
+  check("Profile saved and shown", (await apiGet("/api/profile")).home === "Rao Villa" && /Ravi Kumar · Rao Villa/.test(await ttext("st-profile")), await ttext("st-profile"));
+  check("System: backend and database connected", /Backend connected/.test(await ttext("st-system")) && /Database connected/.test(await ttext("st-system")));
+  const h = await apiGet("/api/health");
+  check("System overall status follows /api/health", (await ttext("st-overall")).includes(h.recognition?.ready ? "All Systems OK" : "Face recognition not running"), await ttext("st-overall"));
+  await tid("st-theme").getByRole("radio", { name: "Light" }).click();
   await settle(800);
   check("Theme switch applies and is saved in this browser",
     (await page.evaluate(() => document.documentElement.dataset.theme)) === "light" && (await page.evaluate(() => localStorage.getItem("shs-theme"))) === "light");
-  await snap("07-light-theme");
-  await page.getByRole("radio", { name: "Dark" }).click();
+  lay = await layout();
+  check("Light theme: fits too", lay.bad.length === 0 && lay.over <= 0, JSON.stringify(lay));
+  await snap("04-light-theme");
+  await tid("st-theme").getByRole("radio", { name: "Dark" }).click();
   await settle(600);
+
+  // ---------------------------------------------------------------- advanced
+  await clearToasts();
+  await openAdvanced();
+  v = await apiGet("/api/settings");
+  const sysSel = (k) => tid(`st-sys-${k}-select`).inputValue();
+  check("Advanced: thresholds, HOLD timeout and retention from the backend",
+    Number(await sysSel("recognized_at_similarity")) === v.system.recognized_at_similarity && Number(await sysSel("unknown_below_similarity")) === v.system.unknown_below_similarity
+    && Number(await sysSel("hold_timeout_s")) === v.system.hold_timeout_s && Number(await sysSel("snapshot_retention_days")) === v.system.snapshot_retention_days);
+  await tid("st-sys-hold_timeout_s-select").selectOption("120");
+  await settle(900);
+  check("HOLD timeout saved", (await apiGet("/api/settings")).system.hold_timeout_s === 120);
+  check("Advanced: service form says not connected, nothing secret", /SMS \(MSG91\): Not connected · Email: Not connected/.test(await ttext("st-c-state"))
+    && (await tid("st-c-msg91_authkey").getAttribute("type")) === "password" && (await tid("st-c-smtp_password").getAttribute("type")) === "password", await ttext("st-c-state"));
+  check("Advanced: webhook explained without env names", /public https address/.test(await ttext("st-c-webhook")) && !/[A-Z]+_[A-Z]+/.test(await ttext("st-c-webhook")));
+  await tid("st-c-msg91_authkey").fill("short");
+  await tid("st-c-save").click();
+  await settle(900);
+  check("An invalid auth key is refused with a plain reason", /Not saved/.test(await toastText()), await toastText());
+  await tid("st-c-msg91_authkey").fill("");
+  lay = await page.evaluate(() => { const g = document.querySelector(".st-grid"); return { over: g.scrollHeight - g.clientHeight, doc: document.documentElement.scrollHeight - innerHeight }; });
+  check("Advanced open: one page scrollbar (no nested ones)", lay.over > 0 && lay.doc <= 0 && (await layout()).bad.length === 0, JSON.stringify(lay));
+  await tid("st-advanced").scrollIntoViewIfNeeded();
+  await snap("05-advanced");
+  check("Backup button present in Advanced", await tid("st-backup-btn").isEnabled());
 
   // ---------------------------------------------------------------- reload: values come back from the backend
   await page.reload({ waitUntil: "load" });
   await settle(3000);
   v = await apiGet("/api/settings");
   check("After a reload every control shows the saved backend value", ...(await shownMatches(v)));
-  check("Saved values survived (relock 30 s, HOLD alerts off, 3 fps)", v.access.relock_seconds === 30 && v.alerts.notify_hold === false && v.camera.frame_rate === 3);
-  const evs = (await apiGet("/api/events?type=settings&limit=50")).items.map((e) => e.data?.key);
-  check("Every change is logged as a settings event", ["face_access_enabled", "relock_seconds", "manual_override_enabled", "alert.notify_hold", "alert.security_alert_level", "alert.cooldown_seconds", "camera.frame_rate"].every((k) => evs.includes(k)), evs.join(","));
-  check("No admin token or credential in the page", !(await page.content()).includes(TOKEN));
-  await snap("08-settings-final");
+  check("After a reload the notification details are shown", (await page.locator("#st-n-name").inputValue()) === "Ravi Kumar" && (await page.locator("#st-n-email").inputValue()) === "ravi@example.com"
+    && (await methodShown()) === "SMS + Email");
+  check("Saved values survived (relock 30 s, HOLD 2 min)", v.access.relock_seconds === 30 && v.system.hold_timeout_s === 120);
+  const evs = (await apiGet("/api/events?type=settings&limit=80")).items.map((e) => e.data?.key);
+  check("Every change is logged as a settings event", ["face_access_enabled", "relock_seconds", "manual_override_enabled", "auto_relock_enabled", "alert.notify_access_denied", "alert.alerts_enabled", "alert.method", "system.hold_timeout_s"]
+    .every((k) => evs.includes(k)), evs.join(","));
+  check("No admin token in the page", !(await page.content()).includes(TOKEN));
+  // phone layout
+  await page.setViewportSize({ width: 390, height: 844 });
+  await settle(800);
+  const mob = await page.evaluate(() => ({ x: document.documentElement.scrollWidth - innerWidth, cards: [...document.querySelectorAll(".st2-card")].map((c) => Math.round(c.getBoundingClientRect().width)) }));
+  check("Phone (390 px): one column, no sideways scrolling", mob.x <= 0 && mob.cards.every((w) => w === mob.cards[0]) && (await layout()).bad.length === 0, JSON.stringify(mob));
+  await page.screenshot({ path: `${out}/06-phone.png`, fullPage: true });
+  await page.setViewportSize({ width: 1366, height: 768 });
 
-  // other pages: header shows the real state
   const online = [];
   for (const p of ["Dashboard", "Live Monitoring", "Access Management", "Security Events", "Analytics"]) {
     await page.locator("nav a", { hasText: p }).first().click();
     await settle(p === "Dashboard" ? 2500 : 1500);
-    if ((await text('[data-testid="backend-status"]')).replace(" · recognition off", "") === "System Online") online.push(p);
+    if ((await ttext("backend-status")).replace(" · recognition off", "") === "System Online") online.push(p);
   }
   check("Pages 1–5 show System Online while the backend runs", online.length === 5, online.join(","));
 }

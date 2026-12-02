@@ -55,7 +55,7 @@ def test_default_mode_this_laptop_needs_no_token_other_devices_need_it_for_every
         c = remote(c)
         changes = [(m, r.path) for r in app.routes for m in getattr(r, "methods", set())
                    if m in ("POST", "PUT", "PATCH", "DELETE") and r.path.startswith("/api/")]
-        public = {"/api/notifications/twilio-status"}  # verified by Twilio's signature instead (test_notify_persistence.py)
+        public = {"/api/notifications/msg91-dlr/{token}"}  # needs the secret webhook token instead (test_notify_setup.py)
         for method, path in changes:
             if path in public:
                 continue

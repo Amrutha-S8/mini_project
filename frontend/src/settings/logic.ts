@@ -1,9 +1,8 @@
 /** Settings page helpers (pure, unit-tested in tests/settings-logic.test.ts). */
-import type { AlertLevel, DeliveryDto } from "../api/types";
+import type { AlertLevel, DeliveryDto, NotifyStatus } from "../api/types";
 
-export const RELOCK_CHOICES = [5, 10, 15, 30, 60, 120, 300];
+export const RELOCK_CHOICES = [5, 10, 30, 60];
 export const COOLDOWN_CHOICES = [30, 60, 120, 300, 600, 1800, 3600];
-export const FRAME_RATE_CHOICES = [1, 2, 3, 5, 7, 10];
 
 /** The fixed choices plus the saved value (so a value set another way is still shown as it is), sorted. */
 export function choices(fixed: number[], current: number): number[] {
@@ -25,28 +24,46 @@ export const ALERT_LEVEL_TEXT: Record<AlertLevel, { label: string; sub: string }
   medium: { label: "Medium and high", sub: "Also e.g. night visitors" },
 };
 
-const ACCOUNT_VARS = ["TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN"];
-
-/**
- * Split the backend's missing-variable lists into the shared Twilio account values and each channel's own
- * sender. HOMEOWNER_PHONE is left out: it has its own row.
- */
-export function splitMissing(missing: { whatsapp: string[]; sms: string[] }) {
-  const all = new Set([...missing.whatsapp, ...missing.sms]);
-  const own = (xs: string[]) => xs.filter((x) => !ACCOUNT_VARS.includes(x) && x !== "HOMEOWNER_PHONE");
-  return { account: ACCOUNT_VARS.filter((x) => all.has(x)), own: { whatsapp: own(missing.whatsapp), sms: own(missing.sms) } };
+/** "+91 98123 45678" / "9812345678" -> "+919812345678" (a 10-digit number gets +91). null when it is not a phone number. */
+export function normalizePhone(v: string): string | null {
+  let d = v.replace(/[\s().-]/g, "");
+  if (/^\d{10}$/.test(d)) d = "+91" + d;
+  return /^\+[1-9]\d{7,14}$/.test(d) ? d : null;
 }
 
-/** One line for the most recent WhatsApp/SMS attempt. */
+export function phoneError(v: string): string | null {
+  if (!v.trim()) return null;
+  return normalizePhone(v) ? null : "Enter a mobile number with the country code, e.g. +91 98123 45678";
+}
+
+export function emailError(v: string): string | null {
+  if (!v.trim()) return null;
+  return /^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+$/.test(v.trim()) ? null : "Enter a valid email address";
+}
+
+/** One short line for the notification status, never claiming more than the provider confirmed. */
+export function serviceText(st: NotifyStatus | undefined): { tone: "ok" | "warn" | "bad"; text: string; connect?: boolean } {
+  if (!st) return { tone: "warn", text: "Loading…" };
+  const need = st.method === "sms" ? [st.sms_service] : st.method === "email" ? [st.email_service] : [st.sms_service, st.email_service];
+  if (need.some((x) => !x)) return { tone: "warn", text: "Notification service needs to be connected.", connect: true };
+  if (st.method !== "email" && !st.phone) return { tone: "warn", text: "Add your phone number to receive SMS alerts." };
+  if (st.method !== "sms" && !st.email) return { tone: "warn", text: "Add your email address to receive email alerts." };
+  const states = st.method === "sms" ? [st.sms_state] : st.method === "email" ? [st.email_state] : [st.sms_state, st.email_state];
+  if (states.includes("error")) return { tone: "bad", text: "Connected, but the last message was refused. See Advanced Settings." };
+  if (states.every((x) => x === "ok")) return { tone: "ok", text: "Connected. Alerts will be sent." };
+  return { tone: "ok", text: "Connected. Send a test message to check it." };
+}
+
+/** One line for the most recent message. */
 export function deliveryText(d: DeliveryDto | null, nowMs: number): string {
-  if (!d) return "No messages attempted yet";
+  if (!d) return "No messages sent yet";
   const when = relative(d.created_at * 1000, nowMs);
-  if (d.status === "delivered") return `Delivered by ${d.channel.toUpperCase()} ${when} (confirmed by Twilio)`;
-  if (d.status === "sent") return `Sent by ${d.channel.toUpperCase()} ${when}, delivery not confirmed`;
-  if (d.status === "accepted") return `Queued at Twilio (${d.channel.toUpperCase()}) ${when}, not confirmed yet`;
-  if (d.status === "not_configured") return `Not sent ${when}: not configured`;
-  if (d.status === "retrying") return `Not sent ${when}: Twilio not reachable, retrying automatically`;
-  return `Failed ${when}${d.channel && d.channel !== "none" ? ` (${d.channel.toUpperCase()})` : ""}`;
+  const ch = d.channel && d.channel !== "none" ? (d.channel === "sms" ? " (SMS)" : " (Email)") : "";
+  if (d.status === "delivered") return `Delivered${ch} ${when}`;
+  if (d.status === "submitted" || d.status === "accepted") return `Submitted${ch} ${when}, delivery not confirmed yet`;
+  if (d.status === "not_configured") return `Not sent ${when}: service not connected`;
+  if (d.status === "retrying") return `Pending${ch} ${when}: retrying automatically`;
+  return `Failed${ch} ${when}`;
 }
 
 function relative(at: number, now: number): string {

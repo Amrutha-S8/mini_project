@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { choices, deliveryText, durationText, splitMissing } from "../src/settings/logic";
+import { choices, deliveryText, durationText, emailError, normalizePhone, phoneError, RELOCK_CHOICES, serviceText } from "../src/settings/logic";
+import type { NotifyStatus } from "../src/api/types";
 import { backendLabel } from "../src/lib/backend";
 import { isHealth } from "../src/api/client";
 
@@ -19,28 +20,65 @@ describe("durationText", () => {
   });
 });
 
-describe("splitMissing", () => {
-  test("shared Twilio values once, each channel's sender on its own row", () => {
-    const all = ["TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "HOMEOWNER_PHONE"];
-    expect(splitMissing({ whatsapp: [...all, "TWILIO_WHATSAPP_FROM"], sms: [...all, "TWILIO_SMS_FROM"] })).toEqual({
-      account: ["TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN"],
-      own: { whatsapp: ["TWILIO_WHATSAPP_FROM"], sms: ["TWILIO_SMS_FROM"] },
-    });
+describe("relock choices", () => {
+  test("5, 10, 30 and 60 seconds", () => {
+    expect(RELOCK_CHOICES).toEqual([5, 10, 30, 60]);
   });
-  test("nothing missing", () => {
-    expect(splitMissing({ whatsapp: [], sms: [] })).toEqual({ account: [], own: { whatsapp: [], sms: [] } });
+});
+
+describe("phone and email", () => {
+  test("Indian numbers default to +91; other countries need their code", () => {
+    expect(normalizePhone("98123 45678")).toBe("+919812345678");
+    expect(normalizePhone("+91 98123-45678")).toBe("+919812345678");
+    expect(normalizePhone("+44 7700 900123")).toBe("+447700900123");
+    expect(normalizePhone("12345")).toBeNull();
+    expect(normalizePhone("+91")).toBeNull();
+  });
+  test("errors only for something typed and wrong", () => {
+    expect(phoneError("")).toBeNull();
+    expect(phoneError("+91 98123 45678")).toBeNull();
+    expect(phoneError("98abc")).toContain("country code");
+    expect(emailError("")).toBeNull();
+    expect(emailError("me@example.com")).toBeNull();
+    expect(emailError("me@example")).toBe("Enter a valid email address");
+    expect(emailError("a@b.com, c@d.com")).toBe("Enter a valid email address");
+  });
+});
+
+describe("serviceText", () => {
+  const base: NotifyStatus = { sms_service: true, email_service: true, phone: true, email: true, sms: true, email_ready: true, method: "sms",
+    ready: true, sms_state: "ready", email_state: "ready" };
+  test("missing credentials: one plain line and the Connect Service link", () => {
+    const t = serviceText({ ...base, sms_service: false });
+    expect(t).toEqual({ tone: "warn", text: "Notification service needs to be connected.", connect: true });
+    expect(t.text).not.toMatch(/MSG91_|SMTP_|TWILIO|_/);
+    // email only does not need the SMS service
+    expect(serviceText({ ...base, sms_service: false, method: "email" }).connect).toBeUndefined();
+    expect(serviceText({ ...base, email_service: false, method: "both" }).connect).toBe(true);
+  });
+  test("asks for the missing contact detail", () => {
+    expect(serviceText({ ...base, phone: false }).text).toContain("phone number");
+    expect(serviceText({ ...base, email: false, method: "email" }).text).toContain("email address");
+  });
+  test("never says delivered unless the provider said so", () => {
+    expect(serviceText(base)).toMatchObject({ tone: "ok", text: "Connected. Send a test message to check it." });
+    expect(serviceText({ ...base, sms_state: "ok" }).text).toBe("Connected. Alerts will be sent.");
+    expect(serviceText({ ...base, sms_state: "error" }).tone).toBe("bad");
+    expect(serviceText(undefined).text).toBe("Loading…");
   });
 });
 
 describe("deliveryText", () => {
   const now = 1_800_000_000_000;
-  test("never claims a message was sent unless it was", () => {
-    expect(deliveryText(null, now)).toBe("No messages attempted yet");
-    expect(deliveryText({ created_at: now / 1000 - 5, event_id: null, channel: "none", status: "not_configured", detail: null }, now)).toBe("Not sent just now: not configured");
-    expect(deliveryText({ created_at: now / 1000 - 600, event_id: 1, channel: "sms", status: "failed", detail: "HTTP 401" }, now)).toBe("Failed 10 min ago (SMS)");
-    expect(deliveryText({ created_at: now / 1000 - 7200, event_id: 1, channel: "whatsapp", status: "sent", detail: null }, now)).toBe("Sent by WHATSAPP 2 h ago, delivery not confirmed");
-    expect(deliveryText({ created_at: now / 1000 - 30, event_id: 1, channel: "sms", status: "accepted", detail: null }, now)).toBe("Queued at Twilio (SMS) just now, not confirmed yet");
-    expect(deliveryText({ created_at: now / 1000 - 30, event_id: 1, channel: "sms", status: "delivered", detail: null }, now)).toBe("Delivered by SMS just now (confirmed by Twilio)");
+  const d = (ago: number, channel: string, status: string) => ({ created_at: now / 1000 - ago, event_id: 1, channel, status, detail: null }) as never;
+  test("Submitted / Delivered / Failed / Pending, never claiming more than confirmed", () => {
+    expect(deliveryText(null, now)).toBe("No messages sent yet");
+    expect(deliveryText(d(5, "none", "not_configured"), now)).toBe("Not sent just now: service not connected");
+    expect(deliveryText(d(600, "sms", "failed"), now)).toBe("Failed (SMS) 10 min ago");
+    expect(deliveryText(d(7200, "email", "submitted"), now)).toBe("Submitted (Email) 2 h ago, delivery not confirmed yet");
+    expect(deliveryText(d(30, "sms", "submitted"), now)).toBe("Submitted (SMS) just now, delivery not confirmed yet");
+    expect(deliveryText(d(30, "sms", "delivered"), now)).toBe("Delivered (SMS) just now");
+    expect(deliveryText(d(5, "sms", "retrying"), now)).toBe("Pending (SMS) just now: retrying automatically");
   });
 });
 
@@ -77,10 +115,4 @@ describe("header backend status", () => {
     expect(backendLabel("online", true).text).toBe("System Online");
     expect(backendLabel("offline", true).text).toBe("Backend Offline"); // a stale socket never makes it look online
   });
-});
-
-test("deliveryText: a scheduled retry is not reported as sent", () => {
-  const t = deliveryText({ created_at: 1000, event_id: 1, channel: "none", status: "retrying", detail: "retry 1 of 3 in 30 s" } as never, 1000_000 + 5000);
-  expect(t.startsWith("Not sent")).toBe(true);
-  expect(t).toContain("retrying");
 });

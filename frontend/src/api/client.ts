@@ -24,7 +24,6 @@ import type {
   SettingsDto,
   AlertPrefsDto,
   CameraPrefsDto,
-  TestNotificationResult,
   SystemStatusDto,
   AiInvestigation,
   AiReport,
@@ -36,8 +35,7 @@ import type {
   GuestPermissionInput,
   ApproveResult,
   NotifyConfigDto,
-  NotifyCheck,
-  ChannelTestResult,
+  NotifyTestDto,
   NotifyHistoryItem,
   NotifyRecord,
 } from "./types";
@@ -325,14 +323,15 @@ export const api = {
   /** Short-lived ticket for the read-only MJPEG camera view (admin token required, also on this computer). */
   streamTicket: (cameraId = "front-door") => admin<{ ticket: string; expires_at: number; url: string; live: boolean }>("POST", `/api/camera/stream-ticket?camera_id=${encodeURIComponent(cameraId)}`),
   lockDoor: () => admin<DoorDto>("POST", "/api/door/lock", { reason: "from Settings" }),
-  testNotification: () => admin<TestNotificationResult>("POST", "/api/notifications/test"),
   notifyConfig: () => admin<NotifyConfigDto>("GET", "/api/notifications/config"),
-  /** omitted = keep, "" = clear. The Auth Token is write-only: it is never returned. */
-  setNotifyConfig: (c: Partial<Record<"account_sid" | "auth_token" | "sms_from" | "whatsapp_from" | "homeowner_phone" | "whatsapp_content_sid" | "channel", string>>) =>
+  /** Connect Service (administrator). Omitted = keep, "" = clear. Secrets are write-only: never returned. */
+  setNotifyConfig: (c: Partial<Record<"msg91_authkey" | "msg91_template_id" | "msg91_otp_template_id" | "msg91_sender" | "smtp_host" | "smtp_user"
+    | "smtp_password" | "smtp_from" | "smtp_security", string>> & { smtp_port?: number; generate_webhook_token?: boolean }) =>
     admin<NotifyConfigDto>("PUT", "/api/notifications/config", c),
-  notifyDiagnose: () => admin<{ checks: NotifyCheck[]; online: boolean }>("POST", "/api/notifications/diagnose"),
-  notifyTest: (channel: "sms" | "whatsapp") => admin<ChannelTestResult>("POST", `/api/notifications/test/${channel}`),
+  /** Send Test Message: one message on each chosen method, or only `channel`. */
+  notifyTest: (channel?: "sms" | "email") => admin<NotifyTestDto>("POST", `/api/notifications/test${channel ? `?channel=${channel}` : ""}`),
   notifyHistory: () => admin<{ items: NotifyHistoryItem[]; latest_error: NotifyRecord | null }>("GET", "/api/notifications/history?limit=30"),
+  checkEmail: () => admin<{ ok: boolean; detail: string }>("POST", "/api/notifications/check-email"),
   systemHealth: (signal?: AbortSignal) => get<SystemHealthDto>("/api/system/health", signal),
   systemLogs: () => admin<SystemLogsDto>("GET", "/api/system/logs?limit=100"),
 

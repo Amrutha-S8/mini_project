@@ -47,8 +47,8 @@ from .intel import llm as intel_llm
 from .intel.routes import register as register_intel
 from .intel.service import IntelService
 from .events import EventLog
-from .notify import Notifier, Transport, twilio_transport
-from .notify import twilio_signature as notify_signature
+from .notify import Notifier
+from .providers import Mailer, Transport, msg91_transport, smtp_send
 from .prefs import (ALERT_LEVELS, COOLDOWN_MAX_S, COOLDOWN_MIN_S, FRAME_RATE_MAX, FRAME_RATE_MIN, AlertPrefs, CameraPrefs,
                     PrefsStore, mask_phone)
 from .schemas import (AccessSettingsUpdate, AlertPrefsUpdate, CameraPrefsUpdate, HoldResolve, LockRequest, ManualUnlock, MemberCreate,
@@ -191,7 +191,8 @@ class VisionState:
 def create_app(
     settings: Optional[Settings] = None,
     analyzer_factory: Optional[Callable[[Settings], tuple]] = None,
-    notifier_transport: Transport = twilio_transport,
+    notifier_transport: Transport = msg91_transport,
+    mailer: Mailer = smtp_send,
     clock: Callable[[], float] = time.time,
     background: bool = True,
     llm_factory: Optional[Callable[[Settings], tuple]] = None,
@@ -220,7 +221,13 @@ def create_app(
     # Settings page preferences. .env values are the defaults; saved choices override them. None of them decide access.
     alert_prefs = PrefsStore(db, "alerts.", AlertPrefs(cooldown_seconds=min(COOLDOWN_MAX_S, max(COOLDOWN_MIN_S, settings.notify_cooldown_s))))
     camera_prefs = PrefsStore(db, "camera.", CameraPrefs())
-    notifier = Notifier(settings, db, events, transport=notifier_transport, clock=clock, prefs=alert_prefs.get)
+    def homeowner() -> dict:
+        """Name, phone and email from the homeowner profile (Settings); .env values are the fallback for older installs."""
+        saved = db.get_settings()
+        return {"name": saved.get("profile.name") or "", "phone": saved.get("profile.phone") or settings.homeowner_phone or "",
+                "email": saved.get("profile.email") or settings.homeowner_email or ""}
+
+    notifier = Notifier(settings, db, events, transport=notifier_transport, clock=clock, prefs=alert_prefs.get, mailer=mailer, recipient=homeowner)
     events.add_listener(notifier.on_event)
     # advisory only: reads recorded decisions/events and logs security_alert events; it has no access to the door
     analyzer = SecurityAnalyzer(db, events, settings.policy, clock=clock)
@@ -323,6 +330,7 @@ def create_app(
     app.state.analyzer = analyzer
     app.state.intel = intel
     app.state.visitors = visitors
+    app.state.smtp_check = None  # tests replace the SMTP login check
     app.state.alert_prefs, app.state.camera_prefs = alert_prefs, camera_prefs
     app.add_middleware(
         CORSMiddleware, allow_origins=list(settings.allowed_origins), allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
@@ -1050,8 +1058,7 @@ def create_app(
             # configured yes/no, missing variable NAMES and a masked recipient only: no credential or number is returned
             "notifications": {
                 "channels": notifier.channels(),
-                "missing": notifier.missing(),
-                "recipient": mask_phone(settings.homeowner_phone),
+                "recipient": mask_phone(notifier._who()["phone"]),
                 "last_delivery": notifier.last_delivery(),
                 "status": _notify_status(),
             },
@@ -1095,7 +1102,7 @@ def create_app(
         return _settings_view()["system"]
 
     # ------------------------------------------------------------ homeowner profile (Page 6, shown in the sidebar)
-    PROFILE_FIELDS = {"name": 80, "home": 80, "email": 120, "note": 200}
+    PROFILE_FIELDS = {"name": 80, "home": 80, "email": 120, "phone": 20, "note": 200}
 
     def _profile() -> dict:
         saved = db.get_settings()
@@ -1115,8 +1122,13 @@ def create_app(
             if not isinstance(v, str):
                 raise HTTPException(422, f"{k} must be text")
             clean[k] = _clean_text(v, k, PROFILE_FIELDS[k], False)
-        if clean.get("email") and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", clean["email"]):
-            raise HTTPException(422, "email is not a valid address")
+        if clean.get("email") and not re.fullmatch(r"[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+", clean["email"]):
+            raise HTTPException(422, "Enter a valid email address")
+        if "phone" in clean:
+            ph = re.sub(r"[\s().-]", "", clean["phone"])
+            if ph and not re.fullmatch(r"\+[1-9]\d{7,14}", ph):
+                raise HTTPException(422, "Enter the phone number with the country code, e.g. +91 98123 45678")
+            clean["phone"] = ph
         old = _profile()
         db.put_settings({f"profile.{k}": v for k, v in clean.items()})
         changed = sorted(k for k in clean if clean[k] != old[k])
@@ -1503,136 +1515,151 @@ def create_app(
         door.lock(f"manual lock by homeowner{': ' + body.reason if body and body.reason else ''}")
         return door.snapshot()
 
-    # ------------------------------------------------------------ notifications
-    @app.post("/api/notifications/twilio-status")
-    async def twilio_status(request: Request):
-        """Twilio delivery-status callback. Accepted only with a valid X-Twilio-Signature for the exact public URL.
-
-        Needs SHS_PUBLIC_BASE_URL (https, reachable by Twilio) and the Twilio auth token. Never logs the form
-        (it holds phone numbers). Returns 403 for a bad signature, 404 when callbacks are not configured.
-        """
-        url = notifier.callback_url()
-        if not url or not settings.twilio_auth_token:
+    # ------------------------------------------------------------ notifications (MSG91 SMS + Email)
+    @app.post("/api/notifications/msg91-dlr/{token}")
+    async def msg91_dlr(token: str, request: Request):
+        """MSG91 delivery reports. MSG91 does not sign webhooks, so the URL carries a long random secret (MSG91_WEBHOOK_TOKEN);
+        any other request is refused. Set this URL in MSG91 panel > Webhook. The body is never logged."""
+        if not settings.msg91_webhook_token or not hmac.compare_digest(token.encode(), settings.msg91_webhook_token.encode()):
             raise HTTPException(404, "not found")
-        form = {k: str(v) for k, v in (await request.form()).items()}
-        sig = request.headers.get("x-twilio-signature", "")
-        if not sig or not hmac.compare_digest(sig.encode(), notify_signature(settings.twilio_auth_token, url, form).encode()):  # bytes: non-ASCII input is a mismatch, not a 500
-            log.warning("rejected a Twilio status callback with a missing or invalid signature from %s", _client(request))
-            raise HTTPException(403, "invalid signature")
-        result = await run_in_threadpool(notifier.handle_status_callback, form)
-        if result == "unknown message":  # maybe a visitor's code SMS (not an alert job)
-            from .notify import explain as _explain
+        raw = await request.body()
+        if len(raw) > 200_000:
+            raise HTTPException(413, "too large")
+        payload: object = raw.decode(errors="replace")
+        if "application/x-www-form-urlencoded" in (request.headers.get("content-type") or ""):
+            from urllib.parse import parse_qs
 
-            code = form.get("ErrorCode")
-            err = f"Twilio error {code}: {_explain(code) or 'see the Twilio error list'}" if code else None
-            if await run_in_threadpool(visitors.otp_callback, str(form.get("MessageSid") or ""),
-                                       str(form.get("MessageStatus") or form.get("SmsStatus") or "").lower(), err):
-                result = "visitor code"
-        return {"ok": True, "result": result}
+            payload = (parse_qs(payload).get("data") or [""])[0]  # type: ignore[arg-type]
+        unmatched = await run_in_threadpool(notifier.handle_dlr, payload)
+        for ref, status, desc in unmatched:  # maybe a visitor's code SMS
+            await run_in_threadpool(visitors.otp_callback, ref, status, f"MSG91 delivery report: {desc}" if status == "failed" else None)
+        return {"ok": True}
 
-    # ---- Twilio set-up from Settings. The Auth Token is write-only: never returned, logged or put in an event.
-    _SID, _TOKEN, _HX = re.compile(r"^AC[0-9a-f]{32}$"), re.compile(r"^[0-9a-f]{32}$"), re.compile(r"^HX[0-9a-f]{32}$")
-    _E164 = re.compile(r"^\+[1-9]\d{7,14}$")
+    # ---- provider set-up (administrator). Secrets are write-only: never returned, logged or put in an event.
+    _TOKENISH = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
+    _HOSTNAME = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
+    _EMAIL = re.compile(r"^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+$")
+
+    def _provider_state(ch: str) -> str:
+        """not_connected | ready (saved, not tried yet) | ok (last message submitted) | error (last message refused)."""
+        ready = notifier.sms_provider_ready if ch == "sms" else notifier.email_provider_ready
+        if not ready:
+            return "not_connected"
+        r = db.one("SELECT status FROM notifications WHERE channel = ? AND status IN ('submitted','delivered','failed') ORDER BY id DESC LIMIT 1", (ch,))
+        return "ready" if r is None else ("error" if r["status"] == "failed" else "ok")
+
+    def _notify_status() -> dict:
+        who = notifier._who()
+        return {"sms_service": notifier.sms_provider_ready, "email_service": notifier.email_provider_ready,
+                "phone": bool(who["phone"]), "email": bool(who["email"]), "sms": notifier.sms_configured, "email_ready": notifier.email_configured,
+                "method": notifier.method(), "ready": notifier.ready(),
+                "sms_state": _provider_state("sms"), "email_state": _provider_state("email")}
 
     def _notify_view() -> dict:
         s = settings
         return {
-            # each part on its own: WhatsApp and SMS are independent; both need the account and the homeowner number
-            "status": _notify_status(),
-            "env_file": {"name": "backend/.env", "exists": bool(s.env_file and s.env_file.is_file())} if s.env_file else None,
-            "account_sid": (s.twilio_account_sid[:2] + "…" + s.twilio_account_sid[-4:]) if s.twilio_account_sid else None,
-            "auth_token_set": bool(s.twilio_auth_token),
-            "sms_from": s.twilio_sms_from, "whatsapp_from": s.twilio_whatsapp_from,  # sender numbers are public
-            "homeowner_phone": mask_phone(s.homeowner_phone), "whatsapp_content_sid": s.twilio_whatsapp_content_sid,
-            "channel": s.notify_channel, "channels": notifier.channels(), "missing": notifier.missing(),
-            "callbacks": bool(s.public_base_url), "persisted_to": ".env" if s.env_file else None,
-            "alerts": alert_prefs.get().to_dict(),
+            "status": _notify_status(), "missing": notifier.missing(),
+            "msg91": {"authkey_set": bool(s.msg91_authkey), "template_id": s.msg91_template_id, "otp_template_id": s.msg91_otp_template_id,
+                      "sender": s.msg91_sender},
+            "smtp": {"host": s.smtp_host, "port": s.smtp_port, "user": s.smtp_user, "password_set": bool(s.smtp_password), "from": s.smtp_from,
+                     "security": s.smtp_security},
+            "webhook": {"url_ready": bool(notifier.callback_url()), "public_base_url_set": bool(s.public_base_url),
+                        # the URL holds the secret token: only the administrator's view shows it, never a log or event
+                        "url": notifier.callback_url()},
+            "persisted_to": ".env" if s.env_file else None,
             "latest_error": notifier.latest_error(), "last_delivery": notifier.last_delivery(),
         }
-
-    def _notify_status() -> dict:
-        s = settings
-        return {"account": bool(s.twilio_account_sid and s.twilio_auth_token), "whatsapp": notifier.whatsapp_configured,
-                "sms": notifier.sms_configured, "homeowner": bool(s.homeowner_phone),
-                "whatsapp_sender": bool(s.twilio_whatsapp_from), "sms_sender": bool(s.twilio_sms_from)}
 
     @app.get("/api/notifications/config", dependencies=[Depends(require_admin)])
     def get_notify_config():
         return _notify_view()
 
+    ENV_NAMES = {"msg91_authkey": "MSG91_AUTHKEY", "msg91_template_id": "MSG91_TEMPLATE_ID", "msg91_otp_template_id": "MSG91_OTP_TEMPLATE_ID",
+                 "msg91_sender": "MSG91_SENDER", "msg91_webhook_token": "MSG91_WEBHOOK_TOKEN", "smtp_host": "SMTP_HOST", "smtp_port": "SMTP_PORT",
+                 "smtp_user": "SMTP_USER", "smtp_password": "SMTP_PASSWORD", "smtp_from": "SMTP_FROM", "smtp_security": "SMTP_SECURITY"}
+
     @app.put("/api/notifications/config", dependencies=[Depends(require_admin)])
     def set_notify_config(body: dict):
-        """Twilio values from Settings, saved to backend/.env and applied at once. Omitted field = keep, "" = clear."""
+        """Connect Service: MSG91 and SMTP values, saved to backend/.env (git-ignored) and applied at once.
+        Omitted or null = keep, "" = clear. Each value must be one line (no .env injection)."""
         nonlocal settings
-        fields = {"account_sid": "twilio_account_sid", "auth_token": "twilio_auth_token", "sms_from": "twilio_sms_from",
-                  "whatsapp_from": "twilio_whatsapp_from", "homeowner_phone": "homeowner_phone",
-                  "whatsapp_content_sid": "twilio_whatsapp_content_sid", "channel": "notify_channel"}
-        if not isinstance(body, dict) or set(body) - set(fields):
-            raise HTTPException(422, f"fields: {', '.join(fields)}")
-        new = {}
+        if not isinstance(body, dict) or set(body) - set(ENV_NAMES) - {"generate_webhook_token"} or "msg91_webhook_token" in body:
+            raise HTTPException(422, "unknown field")
+        new: dict = {}
         for k, v in body.items():
-            if v is None:
+            if k == "generate_webhook_token" or v is None:
                 continue
-            if not isinstance(v, str) or len(v) > 80 or any(c in v for c in "\r\n"):
+            if k == "smtp_port":
+                if isinstance(v, bool) or not isinstance(v, int) or not 1 <= v <= 65535:
+                    raise HTTPException(422, "SMTP port must be a number from 1 to 65535")
+                new[k] = v
+                continue
+            if not isinstance(v, str) or len(v) > 200 or any(c in v for c in "\r\n\0"):
                 raise HTTPException(422, f"{k} must be one line of text")
-            v = re.sub(r"[\s().-]", "", v) if k in ("sms_from", "whatsapp_from", "homeowner_phone") else v.strip()
-            if k == "whatsapp_from" and v.lower().startswith("whatsapp:"):
-                v = v[len("whatsapp:"):]
-            if v and ((k == "account_sid" and not _SID.match(v)) or (k == "auth_token" and not _TOKEN.match(v))
-                      or (k in ("sms_from", "whatsapp_from", "homeowner_phone") and not _E164.match(v))
-                      or (k == "whatsapp_content_sid" and not _HX.match(v))):
-                raise HTTPException(422, {"account_sid": "Account SID must be AC followed by 32 hex characters",
-                                          "auth_token": "Auth Token must be 32 hex characters (Twilio Console > Account info)",
-                                          "whatsapp_content_sid": "template Content SID must be HX followed by 32 hex characters"}
-                                    .get(k, f"{k} must be an international number: + and country code, e.g. +919812345678"))
-            if k == "channel" and v not in ("whatsapp_then_sms", "whatsapp", "sms"):
-                raise HTTPException(422, "channel must be whatsapp_then_sms, whatsapp or sms")
-            new[fields[k]] = v or (None if k != "channel" else "whatsapp_then_sms")
+            v = v.strip() if k != "smtp_password" else v
+            bad = {"msg91_authkey": lambda x: not _TOKENISH.match(x), "msg91_template_id": lambda x: not re.fullmatch(r"[A-Za-z0-9]{6,40}", x),
+                   "msg91_otp_template_id": lambda x: not re.fullmatch(r"[A-Za-z0-9]{6,40}", x),
+                   "msg91_sender": lambda x: not re.fullmatch(r"[A-Za-z]{6}", x), "smtp_host": lambda x: not _HOSTNAME.match(x),
+                   "smtp_user": lambda x: len(x) > 120 or " " in x, "smtp_from": lambda x: not _EMAIL.match(x),
+                   "smtp_security": lambda x: x not in ("starttls", "ssl", "none"), "smtp_password": lambda x: " #" in x or len(x) > 120}
+            if v and bad[k](v):
+                raise HTTPException(422, {"msg91_authkey": "The MSG91 auth key looks wrong (copy it from MSG91 panel > Authkey)",
+                                          "msg91_template_id": "The template ID looks wrong (MSG91 panel > SMS > Templates)",
+                                          "msg91_otp_template_id": "The template ID looks wrong (MSG91 panel > SMS > Templates)",
+                                          "msg91_sender": "The sender ID must be 6 letters", "smtp_host": "Enter a mail server name, e.g. smtp.gmail.com",
+                                          "smtp_user": "Enter the SMTP user name without spaces", "smtp_from": "Enter a valid sender email address",
+                                          "smtp_security": "Security must be starttls, ssl or none",
+                                          "smtp_password": "The password cannot contain ' #' or be longer than 120 characters"}[k])
+            new[k] = v or (None if k != "smtp_security" else "starttls")
+        if new.get("msg91_authkey") and not settings.msg91_webhook_token or body.get("generate_webhook_token"):
+            import secrets as _secrets
+
+            new["msg91_webhook_token"] = _secrets.token_urlsafe(24)
         updated = replace(settings, **new)
         if settings.env_file and new:
-            env = {"twilio_account_sid": "TWILIO_ACCOUNT_SID", "twilio_auth_token": "TWILIO_AUTH_TOKEN", "twilio_sms_from": "TWILIO_SMS_FROM",
-                   "twilio_whatsapp_from": "TWILIO_WHATSAPP_FROM", "homeowner_phone": "HOMEOWNER_PHONE",
-                   "twilio_whatsapp_content_sid": "TWILIO_WHATSAPP_CONTENT_SID", "notify_channel": "SHS_NOTIFY_CHANNEL"}
-            values = {env[f]: getattr(updated, f) or "" for f in new}
+            values = {ENV_NAMES[f]: ("" if getattr(updated, f) is None else str(getattr(updated, f))) for f in new}
             try:
                 update_env_file(settings.env_file, values)
                 from .config import parse_dotenv
 
-                back = parse_dotenv(settings.env_file.read_text(encoding="utf-8"))  # read back: "Configured" only if it was saved
+                back = parse_dotenv(settings.env_file.read_text(encoding="utf-8"))  # read back: "connected" only if it was saved
             except OSError as e:
-                raise HTTPException(500, f"could not save backend/.env ({type(e).__name__}); nothing was changed")
+                raise HTTPException(500, f"could not save the settings ({type(e).__name__}); nothing was changed")
             if any(back.get(k, "") != v for k, v in values.items()):
-                raise HTTPException(500, "backend/.env did not keep the new values (is it read-only?); nothing was changed")
+                raise HTTPException(500, "the settings file did not keep the new values (is it read-only?); nothing was changed")
         settings = updated
         app.state.settings = updated
         notifier.s = updated
         visitors.s = updated
-        events.emit("settings", "info", "WhatsApp/SMS settings changed: " + ", ".join(sorted(k for k in body if body[k] is not None)),
-                    data={"key": "notifications", "fields": sorted(k for k in body if body[k] is not None)})  # names only, never values
+        events.emit("settings", "info", "Notification service settings changed: " + ", ".join(sorted(k for k in new if k != "msg91_webhook_token")),
+                    data={"key": "notifications", "fields": sorted(new)})  # names only, never values
         return _notify_view()
 
-    @app.post("/api/notifications/diagnose", dependencies=[Depends(require_admin)])
-    def notify_diagnose():
-        """Read-only checks with the real Twilio API: credentials, trial limits, sender numbers, sandbox, recent errors."""
-        from .notify_diag import diagnose
+    @app.post("/api/notifications/check-email", dependencies=[Depends(require_admin)])
+    def check_email():
+        """Connect to the SMTP server and log in, without sending anything."""
+        if not notifier.email_provider_ready:
+            return {"ok": False, "detail": "Email service not connected"}
+        from .providers import smtp_check
 
-        return diagnose(settings, notifier.transport, db)
+        try:
+            (app.state.smtp_check or smtp_check)(settings)
+        except Exception as e:  # noqa: BLE001
+            import smtplib
 
-    @app.post("/api/notifications/test/{channel}", dependencies=[Depends(require_admin)])
-    def notification_test_channel(channel: str):
-        if channel not in ("sms", "whatsapp"):
-            raise HTTPException(404, "channel must be sms or whatsapp")
-        text = f"Smart Home Security: test {'SMS' if channel == 'sms' else 'WhatsApp'} message ({datetime.fromtimestamp(clock()).strftime('%d %b %H:%M')})."
-        return notifier.send_test(channel, text)
+            detail = ("the mail server rejected the user name or password" if isinstance(e, smtplib.SMTPAuthenticationError)
+                      else f"the mail server could not be reached or refused the connection ({type(e).__name__})")
+            return {"ok": False, "detail": detail}
+        return {"ok": True, "detail": "connected and logged in (nothing was sent)"}
+
+    @app.post("/api/notifications/test", dependencies=[Depends(require_admin)])
+    def notification_test(channel: Optional[str] = Query(None, pattern="^(sms|email)$")):
+        """Send Test Message: one message on each chosen channel (or `channel`). Reports only what the provider confirmed."""
+        return {**notifier.send_test(channel), "status": _notify_status()}
 
     @app.get("/api/notifications/history", dependencies=[Depends(require_admin)])
     def notification_history(limit: int = Query(30, ge=1, le=200)):
         return {"items": notifier.history(limit), "latest_error": notifier.latest_error()}
-
-    @app.post("/api/notifications/test", dependencies=[Depends(require_admin)])
-    def notification_test(body: Optional[TestNotification] = None):
-        text = (body.message if body and body.message else None) or "Smart Home Security: test notification."
-        return {**notifier.send_now(None, text), "channels": notifier.channels()}
 
     # ------------------------------------------------------------ websockets
     register_intel(app, intel, require_admin, require_reader, lambda r: f"admin@{_client(r)}")
@@ -1673,7 +1700,7 @@ def create_app(
 
     @app.get("/api/media/snapshot/{event_id}.jpg")
     def media_snapshot(event_id: int, request: Request, exp: int = Query(...), sig: str = Query(..., min_length=64, max_length=64)):
-        """Signed 15-minute link to one alert snapshot, for Twilio WhatsApp media (see app/media.py)."""
+        """Signed 15-minute link to one alert snapshot (see app/media.py)."""
         from . import media
 
         host = _client(request)

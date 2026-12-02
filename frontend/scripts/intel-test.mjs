@@ -128,6 +128,8 @@ check("No horizontal overflow on a phone", !overflow);
 await page.setViewportSize({ width: 1920, height: 1080 });
 await page.goto(base + "/#/settings", { waitUntil: "load" });
 await settle(2500);
+await page.locator('[data-testid="st-advanced-toggle"]').click(); // AI model is in Advanced Settings
+await settle(1500);
 const aiRow = page.locator('[data-testid="st-ai-model"]');
 await aiRow.scrollIntoViewIfNeeded();
 const aiText = await aiRow.innerText();

@@ -134,7 +134,15 @@ await page.locator('[data-testid="header-retry"]').click();
 const dbBack = await waitFor(async () => /^System Online/.test(await header()) && !/database/.test(await header()), 8000);
 check("Database restored + Retry now: online again without a page reload", dbBack, await header());
 await sleep(6000);
-check("Database restored: Settings shows saved values again", /Saved settings loaded from the backend/.test(await text('[data-testid="st-basis"]')), await text('[data-testid="st-basis"]'));
+// Settings shows saved values: no offline notice, and the relock drop-down shows the backend's value
+const settingsLoaded = async () => {
+  if ((await page.locator('[data-testid="st-basis"]').count()) !== 0) return false;
+  const sel = page.locator('[data-testid="st-relock-seconds"]');
+  if ((await sel.count()) === 0) return false;
+  const want = (await (await fetch(`${base}/api/access/settings`)).json()).relock_seconds;
+  return Number(await sel.inputValue()) === want;
+};
+check("Database restored: Settings shows saved values again", await settingsLoaded(), await text('[data-testid="st-basis"]').catch(() => "no offline notice"));
 
 // ---------------------------------------------------------------- backend stopped and restarted
 await stop(be);
@@ -157,8 +165,8 @@ await page.locator('[data-testid="header-retry"]').click();
 const back = await waitFor(async () => /^System Online/.test(await header()), 8000);
 const recoveredIn = Date.now() - t0;
 check(`Backend restarted + Retry now: online again (${Math.round(recoveredIn / 1000)} s after start)`, back, await header());
-const reloaded = await waitFor(async () => /Saved settings loaded from the backend/.test(await text('[data-testid="st-basis"]')), 8000);
-check("Backend restarted: the open page reloads its data (live updates reconnect at once)", reloaded, await text('[data-testid="st-basis"]'));
+const reloaded = await waitFor(settingsLoaded, 8000);
+check("Backend restarted: the open page reloads its data (live updates reconnect at once)", reloaded, await text('[data-testid="st-basis"]').catch(() => ""));
 await page.screenshot({ path: `${out}/recovered-settings.png` });
 
 // automatic recovery without clicking

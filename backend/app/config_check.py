@@ -76,47 +76,29 @@ def check(s: Settings, env: dict | None = None) -> list[Item]:
         add("Face models", f, "OK" if not bad else "ERROR",
             f"{purpose}, {size // 1_000_000} MB, SHA-256 verified" if not bad else f"{bad}: run python scripts/download_models.py")
 
-    # Twilio
-    sid, tok = s.twilio_account_sid, s.twilio_auth_token
-    any_twilio = any([sid, tok, s.twilio_whatsapp_from, s.twilio_sms_from, s.homeowner_phone])
-    if not any_twilio:
-        add("WhatsApp/SMS", "TWILIO_*", "INFO", "not configured: alerts are recorded as 'not configured' and nothing is sent")
+    # Notifications: MSG91 SMS + SMTP email (the homeowner's phone and email are in Settings, stored in the database)
+    if not s.msg91_authkey and not s.msg91_template_id:
+        add("SMS (MSG91)", "MSG91_AUTHKEY", "INFO", "not connected: SMS alerts are recorded as 'not configured' and nothing is sent")
     else:
-        add("WhatsApp/SMS", "TWILIO_ACCOUNT_SID", "OK" if sid and re.fullmatch(r"AC[0-9a-f]{32}", sid) else "ERROR",
-            "set" if sid and re.fullmatch(r"AC[0-9a-f]{32}", sid) else "missing or not 'AC' + 32 hex characters (Twilio Console → Account info)")
-        add("WhatsApp/SMS", "TWILIO_AUTH_TOKEN", "OK" if tok and re.fullmatch(r"[0-9a-f]{32}", tok) else "ERROR",
-            "set" if tok and re.fullmatch(r"[0-9a-f]{32}", tok) else "missing or not 32 hex characters (Twilio Console → Account info → Auth Token)")
-        hp = s.homeowner_phone or ""
-        add("WhatsApp/SMS", "HOMEOWNER_PHONE", "OK" if E164.match(hp) else "ERROR",
-            f"set (ends {_mask_phone(hp)})" if E164.match(hp) else "missing or not international format, e.g. +919812345678")
-        wf = s.twilio_whatsapp_from or ""
-        if not wf:
-            add("WhatsApp/SMS", "TWILIO_WHATSAPP_FROM", "INFO", "not set: WhatsApp off, SMS only")
-        elif wf.startswith("whatsapp:"):
-            add("WhatsApp/SMS", "TWILIO_WHATSAPP_FROM", "ERROR", "remove the 'whatsapp:' prefix; the app adds it")
-        else:
-            add("WhatsApp/SMS", "TWILIO_WHATSAPP_FROM", "OK" if E164.match(wf) else "ERROR",
-                f"set (ends {_mask_phone(wf)})" if E164.match(wf) else "not international format, e.g. +14155238886 (sandbox)")
-        sf = s.twilio_sms_from or ""
-        add("WhatsApp/SMS", "TWILIO_SMS_FROM", ("OK" if E164.match(sf) else "ERROR") if sf else ("WARN" if wf else "ERROR"),
-            (f"set (ends {_mask_phone(sf)})" if E164.match(sf) else "not international format") if sf
-            else ("not set: no SMS fallback when WhatsApp fails" if wf else "neither WhatsApp nor SMS sender set"))
-        cs = s.twilio_whatsapp_content_sid
-        if wf:
-            add("WhatsApp/SMS", "TWILIO_WHATSAPP_CONTENT_SID", ("OK" if re.fullmatch(r"HX[0-9a-f]{32}", cs) else "ERROR") if cs else "WARN",
-                ("set" if re.fullmatch(r"HX[0-9a-f]{32}", cs) else "not 'HX' + 32 hex characters") if cs else
-                "not set: WhatsApp free text is only delivered within 24 h after the homeowner messaged the sender; "
-                "outside that, SMS is used. Set an approved template for reliable WhatsApp")
+        add("SMS (MSG91)", "MSG91_AUTHKEY", "OK" if s.msg91_authkey and re.fullmatch(r"[A-Za-z0-9_-]{8,80}", s.msg91_authkey) else "ERROR",
+            "set" if s.msg91_authkey else "missing (MSG91 panel > Authkey)")
+        add("SMS (MSG91)", "MSG91_TEMPLATE_ID", "OK" if s.msg91_template_id else "ERROR",
+            "set (template needs ##name##, ##alert##, ##time##)" if s.msg91_template_id else "missing: SMS needs an approved (DLT) template")
+    if not s.smtp_host and not s.smtp_from:
+        add("Email (SMTP)", "SMTP_HOST", "INFO", "not connected: email alerts are off")
+    else:
+        add("Email (SMTP)", "SMTP_HOST", "OK" if s.smtp_host else "ERROR", f"{s.smtp_host}:{s.smtp_port} ({s.smtp_security})" if s.smtp_host else "missing")
+        add("Email (SMTP)", "SMTP_FROM", "OK" if s.smtp_from else "ERROR", "set" if s.smtp_from else "missing: the sender address")
+        if s.smtp_user and not s.smtp_password:
+            add("Email (SMTP)", "SMTP_PASSWORD", "WARN", "a user name is set but no password")
 
-    # public https (callbacks, snapshots)
+    # public https (SMS delivery reports, snapshots)
     if s.public_base_url:
-        add("Public https", "SHS_PUBLIC_BASE_URL", "OK", "set: Twilio status callbacks on, WhatsApp alerts carry signed 15-minute snapshot links")
-        if any_twilio and not tok:
-            add("Public https", "SHS_PUBLIC_BASE_URL", "ERROR", "callbacks need TWILIO_AUTH_TOKEN to check Twilio's signature")
-        if not s.admin_token:
-            add("Public https", "SHS_PUBLIC_BASE_URL", "WARN", "snapshot links need SHS_ADMIN_TOKEN (their signing key); without it none are sent")
+        add("Public https", "SHS_PUBLIC_BASE_URL", "OK" if s.msg91_webhook_token or not s.msg91_authkey else "WARN",
+            "set: MSG91 delivery reports can reach the app" if s.msg91_webhook_token or not s.msg91_authkey
+            else "set, but no MSG91_WEBHOOK_TOKEN yet: save the SMS settings in the app to create it")
     else:
-        add("Public https", "SHS_PUBLIC_BASE_URL", "INFO", "not set: delivery is checked by polling Twilio; no snapshot leaves the laptop")
+        add("Public https", "SHS_PUBLIC_BASE_URL", "INFO", "not set: MSG91 cannot send delivery reports, so SMS stay 'Submitted' (never shown as delivered)")
 
     # AI
     if not s.llm_base_url and not s.llm_model:

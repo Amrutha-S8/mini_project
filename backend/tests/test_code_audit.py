@@ -19,7 +19,7 @@ from app.main import create_app
 from conftest import EMB, FakeAnalyzer, frame
 from test_intel import FakeLLM, burst, run
 from test_intel import build as build_intel
-from test_notify import CREDS, Transport, make
+from test_notify import FakeMailer, FakeMsg91, deny_unknown, make
 
 ADMIN = {"Authorization": "Bearer test-admin-token"}
 ORIGIN = {"origin": "http://127.0.0.1:8000"}
@@ -207,41 +207,45 @@ def test_manual_report_does_not_block_the_daily_one(settings, clock):
         assert daily == ["auto", "manual"]  # was ["manual"]: the manual report blocked the automatic one
 
 
-# ------------------------------------------------------------------ notifications
-def test_sms_fallback_never_resends_whatsapp_after_an_ambiguous_whatsapp_error(settings, clock):
-    t = Transport(500, 201, polls=("undelivered",))  # WhatsApp HTTP 500 (Twilio may have it), SMS accepted then undelivered
-    db, ev, n = make(settings, clock, t, **CREDS)
-    e = ev.emit("system", "warning", "test")
-    assert n.send_now(e["id"], "alert")["status"] == "failed"
-    assert [x[1]["To"] for x in t.calls] == ["whatsapp:+919800000000", "+919800000000"]  # was a second WhatsApp
-    assert db.one("SELECT tried FROM notification_jobs ORDER BY id DESC LIMIT 1")["tried"] == "whatsapp,sms"  # the job send_now made
+# ------------------------------------------------------------------ notifications (MSG91 / email; were Twilio)
+def test_fallback_never_resends_sms_after_an_ambiguous_sms_error(settings, clock):
+    import socket
+    import urllib.error
+
+    t, m = FakeMsg91(urllib.error.URLError(socket.timeout("timed out"))), FakeMailer()  # SMS timed out: MSG91 may have it
+    db, ev, n = make(settings, clock, sms=t, mail=m)
+    deny_unknown(ev)
+    n.drain()
+    n.drain()
+    clock.advance(600)
+    n.run_due_retries()
+    assert len(t.calls) == 1 and len(m.sent) == 1  # never a second SMS; the email fallback once
+    assert [j["channel"] for j in db.query("SELECT channel FROM notification_jobs ORDER BY id")] == ["sms", "email"]
 
 
 def test_an_internal_error_while_sending_does_not_strand_the_job(settings, clock, monkeypatch):
-    t = Transport(201)
-    db, ev, n = make(settings, clock, t, **CREDS)
-    monkeypatch.setattr(n, "_send", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
-    ev.emit("unknown_person", "critical", "Unknown person detected", camera_id="front-door", data={"track_id": 1})
+    db, ev, n = make(settings, clock)
+    monkeypatch.setattr(n, "_send_job", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    deny_unknown(ev)
     n.drain()
     job = db.one("SELECT state, last_error FROM notification_jobs")
     assert job["state"] == "failed" and "RuntimeError" in job["last_error"]  # was "sending" forever
 
 
 def test_repeat_limit_memory_stays_bounded(settings, clock):
-    db, ev, n = make(settings, clock, Transport(*[201] * 5), **CREDS)
+    db, ev, n = make(settings, clock)
     for i in range(1200):
         n._last_sent[f"unknown:c:{i}"] = clock() - 10_000
     n.request("one-more", None, "x")
     assert len(n._last_sent) < 10
 
 
-def test_non_ascii_signatures_are_rejected_not_500(settings, clock):
+def test_non_ascii_webhook_tokens_and_signatures_are_rejected_not_500(settings, clock):
     from dataclasses import replace
 
-    s = replace(settings, public_base_url="https://door.example.net", **CREDS)
-    app = create_app(s, analyzer_factory=lambda s: (FakeAnalyzer(), None), notifier_transport=Transport(), clock=clock, background=False)
+    s = replace(settings, public_base_url="https://door.example.net", msg91_webhook_token="tok" * 10)
+    app = create_app(s, analyzer_factory=lambda s: (FakeAnalyzer(), None), notifier_transport=FakeMsg91(), clock=clock, background=False)
     with TestClient(app, raise_server_exceptions=False) as c:
-        r = c.post("/api/notifications/twilio-status", content="MessageSid=x", headers={
-            "Content-Type": "application/x-www-form-urlencoded", "X-Twilio-Signature": "é".encode("utf-8")})
-        assert r.status_code == 403
+        assert c.post("/api/notifications/msg91-dlr/%C3%A9", content="data=[]",
+                      headers={"Content-Type": "application/x-www-form-urlencoded"}).status_code == 404
         assert c.get(f"/api/media/snapshot/1.jpg?exp={int(clock()) + 60}&sig={'é' * 64}").status_code == 404

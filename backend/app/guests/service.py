@@ -208,7 +208,7 @@ class VisitorService:
         out["code"] = None if otp is None else {"expires_at": otp["expires_at"], "attempts_left": otp["max_attempts"] - otp["attempts"],
                                                  "resend_after": (req["last_otp_at"] or 0) + self.s.otp_resend_cooldown_s,
                                                  "sends_left": max(0, self.s.otp_max_sends - req["otp_sends"])}
-        # delivery of the code SMS as Twilio reports it: queued / sent / delivered, or "failed: <reason>"
+        # delivery of the code SMS as MSG91 reports it: queued / sent / delivered, or "failed: <reason>"
         out["code_delivery"] = req.get("otp_delivery")
         if req["state"] == "otp_failed":
             out["resend_after"] = (req["last_otp_at"] or 0) + self.s.otp_resend_cooldown_s
@@ -358,18 +358,18 @@ class VisitorService:
         self._event("guest", "info", f"Face data deleted for {g['name']} (guest): {n} embedding(s)", step="face_deleted", guest=g, actor=actor)
         return self.guest_view(gid)
 
-    # ------------------------------------------------------------ code SMS delivery (Twilio's own status, not just "accepted")
+    # ------------------------------------------------------------ code SMS delivery (MSG91's delivery report, not just "submitted")
     OTP_POLL_S = 5.0
     OTP_TRACK_S = 300.0
 
     def otp_delivery(self, rid: int, status: str, error: str | None) -> None:
-        """A Twilio status for a visitor's code SMS (polled or from a verified callback). On failure the code is withdrawn:
+        """A MSG91 delivery report for a visitor's code SMS. On failure the code is withdrawn:
         it never reached the phone, so it must not stay usable, and the visitor sees why and may ask for a new code."""
         req = get_request(self.db, rid)
         if req is None or req["state"] != "otp_sent":
             return
         if status in ("failed", "undelivered", "canceled"):
-            why = error or f"Twilio reported the SMS as {status}"
+            why = error or f"MSG91 reported the SMS as {status}"
             with self.db.tx() as c:
                 c.execute("UPDATE visitor_requests SET state = 'otp_failed', otp_delivery = ?, updated_at = ? WHERE id = ? AND state = 'otp_sent'",
                           (f"failed: {why}", self.clock(), rid))
@@ -393,11 +393,11 @@ class VisitorService:
         polled = getattr(self, "_polled", {})
         self._polled = polled
         for r in self.db.query("SELECT id, otp_sid FROM visitor_requests WHERE state = 'otp_sent' AND otp_sid IS NOT NULL "
-                               "AND otp_delivery IN ('queued','accepted','sending','sent') AND last_otp_at >= ?", (now - self.OTP_TRACK_S,)):
+                               "AND otp_delivery IN ('queued','accepted','sending','sent','submitted') AND last_otp_at >= ?", (now - self.OTP_TRACK_S,)):
             if now - polled.get(r["id"], 0) < self.OTP_POLL_S:
                 continue
             polled[r["id"]] = now
-            got = self.notifier.message_status(r["otp_sid"])
+            got = getattr(self.notifier, "message_status", lambda sid: None)(r["otp_sid"])  # MSG91 reports by webhook instead
             if got:
                 self.otp_delivery(r["id"], *got)
 
@@ -423,9 +423,8 @@ class VisitorService:
         now = self.clock()
         code = self.otp.issue(req["id"], now)
         minutes = max(1, round(self.s.otp_ttl_s / 60))
-        text = f"Smart Home Security: your visitor code is {code}. It expires in {minutes} minutes. Do not share it."
-        result = self.notifier.send_otp(req["phone"], text, req["id"]) if self.notifier is not None else {"ok": False, "detail": "no SMS service"}
-        del code, text
+        result = self.notifier.send_otp(req["phone"], code, minutes, req["id"]) if self.notifier is not None else {"ok": False, "detail": "no SMS service"}
+        del code
         with self.db.tx() as c:
             c.execute("UPDATE visitor_requests SET otp_sends = otp_sends + 1, last_otp_at = ?, state = ?, updated_at = ?, otp_sid = ?, "
                       "otp_delivery = ? WHERE id = ?",

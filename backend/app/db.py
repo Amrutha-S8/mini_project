@@ -174,9 +174,9 @@ CREATE TABLE IF NOT EXISTS notification_jobs (
   state TEXT NOT NULL CHECK (state IN ('pending','sending','awaiting','sent','delivered','failed','interrupted')),
   attempt INTEGER NOT NULL DEFAULT 0, -- automatic retries already scheduled
   next_at REAL,                       -- when a pending job is due
-  channel TEXT,                       -- channel of the message Twilio accepted
-  sid TEXT,                           -- Twilio message SID of that message
-  tried TEXT NOT NULL DEFAULT '',     -- channels Twilio accepted for this alert, e.g. 'whatsapp,sms'
+  channel TEXT,                       -- 'sms' (MSG91) or 'email' (SMTP): one job per channel
+  sid TEXT,                           -- provider reference: MSG91 request id (matched by the delivery report)
+  tried TEXT NOT NULL DEFAULT '',     -- channels tried for this job
   last_error TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_jobs_dedupe ON notification_jobs(dedupe) WHERE dedupe IS NOT NULL;
@@ -295,7 +295,11 @@ class Database:
             if col not in have:
                 self._conn.execute(f"ALTER TABLE access_decisions ADD COLUMN {col} {decl}")
         self._conn.execute("CREATE INDEX IF NOT EXISTS ix_decisions_guest ON access_decisions(guest_id)")
-        # one-time code SMS: Twilio message id and its delivery state (queued / sent / delivered / failed: <reason>)
+        # alert jobs: the short SMS line (DLT variables hold at most 30 characters; the full text goes by email)
+        have = {r["name"] for r in self._conn.execute("PRAGMA table_info(notification_jobs)").fetchall()}
+        if "short" not in have:
+            self._conn.execute("ALTER TABLE notification_jobs ADD COLUMN short TEXT")
+        # one-time code SMS: MSG91 request id and its delivery state (queued / sent / delivered / failed: <reason>)
         have = {r["name"] for r in self._conn.execute("PRAGMA table_info(visitor_requests)").fetchall()}
         for col in ("otp_sid", "otp_delivery"):
             if col not in have:

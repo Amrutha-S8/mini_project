@@ -127,7 +127,7 @@ export interface SystemStatusDto {
   enrolled_faces: number;
   members: number;
   door: DoorDto;
-  notifications: { whatsapp: boolean; sms: boolean };
+  notifications: { sms: boolean; email: boolean };
   admin_enabled: boolean;
 }
 
@@ -317,7 +317,7 @@ export interface MonitoringStats {
     avg_match_similarity: number | null; min_match_similarity: number | null };
 }
 
-export interface ProfileDto { name: string; home: string; email: string; note: string }
+export interface ProfileDto { name: string; home: string; email: string; phone: string; note: string }
 
 export interface LlmConfigDto {
   base_url: string | null;
@@ -356,6 +356,9 @@ export interface AnalyticsDto extends MonitoringStats {
 export type AlertLevel = "off" | "high" | "medium";
 
 export interface AlertPrefsDto {
+  alerts_enabled: boolean;
+  method: NotifyMethod;
+  notify_repeated_failures: boolean;
   notify_unknown_person: boolean;
   notify_hold: boolean;
   notify_manual_override: boolean;
@@ -390,7 +393,7 @@ export interface DeliveryDto {
   created_at: number;
   event_id: number | null;
   channel: string;
-  status: "accepted" | "sent" | "delivered" | "failed" | "not_configured" | "retrying";
+  status: "submitted" | "accepted" | "sent" | "delivered" | "failed" | "not_configured" | "retrying";
   detail: string | null;
 }
 
@@ -401,12 +404,10 @@ export interface SettingsDto {
   alerts: AlertPrefsDto;
   camera: CameraPrefsDto & { status: { active_sessions: CameraSessionDto[] }; vision: VisionInfo; enrolled_faces: number };
   notifications: {
-    channels: { whatsapp: boolean; sms: boolean };
-    missing: { whatsapp: string[]; sms: string[] };
+    channels: { sms: boolean; email: boolean };
     recipient: string | null;
     last_delivery: DeliveryDto | null;
-    /** what the backend has loaded: each part separately */
-    status?: { account: boolean; whatsapp: boolean; sms: boolean; homeowner: boolean; whatsapp_sender: boolean; sms_sender: boolean };
+    status: NotifyStatus;
   };
   admin: { admin_token_set: boolean; remote_reads_need_token: boolean; allowed_origins: string[]; /** false in this laptop's browser */ changes_need_token: boolean };
   system: {
@@ -426,13 +427,6 @@ export interface SettingsDto {
 }
 
 export type SystemSettingKey = "recognized_at_similarity" | "unknown_below_similarity" | "hold_timeout_s" | "snapshot_retention_days";
-
-export interface TestNotificationResult {
-  status: "accepted" | "sent" | "delivered" | "failed" | "not_configured";
-  channel: string | null;
-  errors?: string[];
-  channels: { whatsapp: boolean; sms: boolean };
-}
 
 /* ---------- AI Security Intelligence (advisory only) ---------- */
 export type AiRisk = "low" | "medium" | "high";
@@ -523,7 +517,7 @@ export interface SystemHealthDto {
   database: boolean;
   face_recognition: boolean;
   face_recognition_reason: string | null;
-  notifications: { whatsapp: boolean; sms: boolean };
+  notifications: { sms: boolean; email: boolean };
   ai_queue: number;
   network: { scheme: string; client_is_local: boolean; allowed_hosts: string[]; allowed_origins: number; lan_addresses: string[]; lan_ready: boolean; websocket_clients_need_token: boolean };
 }
@@ -617,7 +611,7 @@ export interface VisitorRequestDto {
   last_otp_at: number | null;
   phone_masked: string;
   code: { expires_at: number; attempts_left: number; resend_after: number; sends_left: number } | null;
-  /** the code SMS as Twilio reports it: queued / sent / delivered, or "failed: <reason>" */
+  /** the visitor-code SMS status: submitted / delivered, or "failed: <reason>" */
   code_delivery?: string | null;
   resend_after?: number;
   sends_left?: number;
@@ -640,32 +634,38 @@ export interface ApproveResult {
   entry_error: string | null;
 }
 
-/* ---------------------------------------------------------------- WhatsApp / SMS set-up */
+/* ---------------------------------------------------------------- Notifications: MSG91 SMS + Email */
 
-export type NotifyChannelMode = "whatsapp_then_sms" | "whatsapp" | "sms";
+export type NotifyMethod = "sms" | "email" | "both";
+export type ProviderState = "not_connected" | "ready" | "ok" | "error";
+
+export interface NotifyStatus {
+  sms_service: boolean;
+  email_service: boolean;
+  phone: boolean;
+  email: boolean;
+  sms: boolean;
+  email_ready: boolean;
+  method: NotifyMethod;
+  ready: boolean;
+  sms_state: ProviderState;
+  email_state: ProviderState;
+}
 
 export interface NotifyRecord { created_at: number; channel: string; status: string; detail: string | null }
 
 export interface NotifyConfigDto {
-  status: { account: boolean; whatsapp: boolean; sms: boolean; homeowner: boolean; whatsapp_sender: boolean; sms_sender: boolean };
-  env_file: { name: string; exists: boolean } | null;
-  account_sid: string | null;
-  auth_token_set: boolean;
-  sms_from: string | null;
-  whatsapp_from: string | null;
-  homeowner_phone: string | null;
-  whatsapp_content_sid: string | null;
-  channel: NotifyChannelMode;
-  channels: { whatsapp: boolean; sms: boolean };
-  missing: { whatsapp: string[]; sms: string[] };
-  callbacks: boolean;
+  status: NotifyStatus;
+  missing: { sms: string[]; email: string[] };
+  msg91: { authkey_set: boolean; template_id: string | null; otp_template_id: string | null; sender: string | null };
+  smtp: { host: string | null; port: number; user: string | null; password_set: boolean; from: string | null; security: "starttls" | "ssl" | "none" };
+  webhook: { url_ready: boolean; public_base_url_set: boolean; url: string | null };
   persisted_to: string | null;
-  alerts: Omit<AlertPrefsDto, "levels" | "cooldown_seconds_range">;
   latest_error: NotifyRecord | null;
   last_delivery: (NotifyRecord & { event_id: number | null }) | null;
 }
 
-export type DeliveryStatus = "pending" | "retrying" | "sending" | "queued" | "sent" | "delivered" | "failed" | "interrupted";
+export type DeliveryStatus = "pending" | "retrying" | "sending" | "submitted" | "delivered" | "failed" | "interrupted";
 
 export interface NotifyHistoryItem {
   id: number;
@@ -681,16 +681,16 @@ export interface NotifyHistoryItem {
   attempt: number;
   next_at: number | null;
   error: string | null;
-  sid_tail: string | null;
+  ref_tail: string | null;
 }
 
-export interface NotifyCheck { name: string; level: "OK" | "PROBLEM" | "WARN" | "INFO"; text: string }
-
 export interface ChannelTestResult {
-  status: "accepted" | "sent" | "delivered" | "failed" | "not_configured" | "retrying";
+  status: "submitted" | "delivered" | "failed" | "not_configured" | "retrying";
   channel: string | null;
   job_id?: number;
   state?: DeliveryStatus | null;
   errors?: string[];
   missing?: string[];
 }
+
+export interface NotifyTestDto { results: ChannelTestResult[]; method: NotifyMethod; status: NotifyStatus }

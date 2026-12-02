@@ -39,7 +39,7 @@ def reg(c, name, who):
 
 def test_profile_is_saved_validated_logged_and_kept_after_restart(settings, clock):
     with TestClient(make(settings, clock)) as c:
-        assert c.get("/api/profile").json() == {"name": "", "home": "", "email": "", "note": ""}
+        assert c.get("/api/profile").json() == {"name": "", "home": "", "email": "", "phone": "", "note": ""}
         r = c.patch("/api/profile", json={"name": "  Amrutha   S ", "home": "Green Villa", "email": "amrutha@example.com"}, headers=ADMIN)
         assert r.status_code == 200 and r.json()["name"] == "Amrutha S" and r.json()["home"] == "Green Villa"
         ev = [e for e in c.get("/api/events?type=settings").json()["items"] if e["data"].get("key") == "profile"]

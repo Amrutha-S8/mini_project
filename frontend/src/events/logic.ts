@@ -130,20 +130,20 @@ export function eventRow(e: SecurityEventDto): EventRowView {
       return row("Recognition Uncertain", "Unconfirmed face", `Similarity between thresholds${sim}`, "WARN");
     }
     case "notification_sent": {
-      const via = String(d.channel ?? "").toUpperCase() === "SMS" ? "SMS" : "WhatsApp";
-      // "delivered" only when Twilio confirmed it; "sent" means handed to the carrier, delivery not confirmed
+      const via = String(d.channel ?? "").toLowerCase() === "email" ? "Email" : "SMS";
+      // "delivered" only when the MSG91 delivery report confirmed it; email is never confirmed as delivered
       return row(d.delivery === "delivered" ? `Alert Delivered via ${via}` : `Alert Sent via ${via}`, "Homeowner",
-        `${d.delivery === "delivered" ? "Delivery confirmed by Twilio" : "Delivery not confirmed"}${e.for_message ? ` · ${e.for_message}` : ""}`, "INFO", "mail");
+        `${d.delivery === "delivered" ? "Delivery confirmed by MSG91" : "Delivery not confirmed"}${e.for_message ? ` · ${e.for_message}` : ""}`, "INFO", "mail");
     }
     case "notification_accepted":
-      return row(`Alert Queued at Twilio (${String(d.channel ?? "").toUpperCase() === "SMS" ? "SMS" : "WhatsApp"})`, "Homeowner",
-        `Waiting for delivery confirmation${e.for_message ? ` · ${e.for_message}` : ""}`, "INFO", "mail");
+      return row(`Alert Submitted (${String(d.channel ?? "").toLowerCase() === "email" ? "Email" : "SMS"})`, "Homeowner",
+        `Delivery not confirmed yet${e.for_message ? ` · ${e.for_message}` : ""}`, "INFO", "mail");
     case "notification_unconfirmed":
       return row("Alert Delivery Not Confirmed", "Homeowner", e.message.replace(/^Alert delivery by \w+ not confirmed:\s*/i, ""), "WARN", "mail");
     case "notification_failed":
       return row("Alert Delivery Failed", "Homeowner", e.for_message ?? "Every channel failed", "WARN", "mail");
     case "notification_not_configured":
-      return row("Alert Not Sent", "Homeowner", `WhatsApp/SMS not configured${e.for_message ? ` · ${e.for_message}` : ""}`, "WARN", "mail");
+      return row("Alert Not Sent", "Homeowner", `Notification service not connected${e.for_message ? ` · ${e.for_message}` : ""}`, "WARN", "mail");
     case "door_state": {
       const unlocked = d.state === "UNLOCKED";
       return row(unlocked ? "Door Unlocked" : "Door Locked", "Virtual door", e.message.replace(/^Door (locked|unlocked):\s*/i, ""), "INFO", unlocked ? "lockOpen" : "lock");

@@ -25,7 +25,7 @@ notifier and the SQLite database. It also serves the built frontend. Everything 
  │                                                          access/door.py VirtualDoor           │
  │                                                          unlock() only for a recorded ALLOW   │
  │                                                                                             │
- │ events.py EventLog ──listeners──► notify.py Notifier (Twilio WhatsApp → SMS, alert prefs)     │
+ │ events.py EventLog ──listeners──► notify.py Notifier (SMS by MSG91, email by SMTP, prefs)     │
  │                    ──listeners──► security/analysis.py SecurityAnalyzer (rule-based, advisory) │
  │ security/feed.py (Security Events) · security/analytics.py (Analytics) · prefs.py (Settings) │
  │ db.py  SQLite (WAL): members, face_embeddings, access_decisions, events, notifications,       │
@@ -130,23 +130,29 @@ default avatars are never used for recognition. Embeddings are stored as float32
 
 ## Notifications
 
-Reliability (`notify.py`, Stage 6):
-- **Retry only when it cannot duplicate.** A send that never reached Twilio (connection refused, DNS failure) or got
-  HTTP 429/502/503/504 is retried after 30 s, 2 min and 5 min, then reported as failed. A timeout, an HTTP 500 or a
-  Twilio refusal (4xx, `failed`/`undelivered` status) is not resent automatically, because Twilio may already have
-  the message or a resend would fail the same way. The same alert is scheduled at most once.
-- **WhatsApp → SMS fallback** is unchanged, including after a WhatsApp `undelivered` report.
-- **Snapshot on WhatsApp (opt-in).** Twilio downloads media from the internet. Only when `SHS_PUBLIC_BASE_URL` is
-  an https address that reaches the backend (e.g. a tunnel) does a WhatsApp alert get a `MediaUrl`: a signed link
-  (HMAC-SHA256, 15 minutes, one event) to `/api/media/snapshot/{id}.jpg`. Tampered or expired links return 404 and
-  count toward the token throttle; every fetch is audited. SMS never carries media. Default: no snapshot leaves the laptop.
+`notify.py` listens to events and, according to the Alert Preferences, sends the homeowner an SMS through MSG91
+(`providers.py`: `POST https://control.msg91.com/api/v5/flow` with the auth key in a header and a DLT-approved
+template), an email through SMTP, or both (the chosen method). Entry alerts come only from AccessEngine's recorded
+decisions: an unknown face denied, entry denied to a member or guest, HOLD, manual override; plus repeated failed
+attempts and other analysis findings, camera covered / disconnected, and system warnings. A main switch turns all of
+them off; every event is recorded either way. The same alert is sent at most once per repeat limit.
 
-`notify.py` listens to events and, according to the Settings alert preferences, sends WhatsApp (Twilio) first and
-SMS as fallback: unknown person, HOLD, manual override, and analysis alerts (off / high / medium and high), each at
-most once per repeat limit. Without Twilio values every alert is recorded as `not_configured`. Delivery is recorded as
-far as Twilio confirms it: `accepted` (queued) → `delivered` (confirmed), `sent` (handed to the carrier, not
-confirmed), or `failed` (with Twilio's error code; a WhatsApp failure then tries SMS). Credentials and phone numbers
-are removed from stored provider text.
+Reliability:
+- **One job per channel.** Each alert becomes a `notification_jobs` row per channel with a dedupe key, so a restart
+  resumes it and never sends it twice.
+- **Retry only when it cannot duplicate.** A send that never reached the provider (connection refused, DNS failure)
+  or got HTTP 429/502/503/504 is retried after 30 s, 2 min and 5 min, then reported as failed. A timeout or a refusal
+  is not resent automatically, because the provider may already have the message or a resend would fail the same way.
+- **Fallback once.** With one method chosen, a definite failure is sent once by the other channel if it is connected
+  (recorded as an event). With SMS + Email both are sent and there is no fallback. Test messages never retry or fall back.
+- **Statuses never claim more than confirmed.** `submitted` = MSG91 or the mail server accepted it; `delivered` only
+  from an MSG91 delivery report (webhook `/api/notifications/msg91-dlr/{token}`; MSG91 does not sign webhooks, so the
+  URL carries a long random secret); email has no delivery reports and stays `submitted`; `failed` carries the
+  reason in plain words. MSG91 DLT variables are limited to 30 characters, so the SMS carries one short line and the
+  email the full text.
+- **Secrets.** The MSG91 auth key and SMTP password live only in `backend/.env`. Advanced Settings can replace them
+  (written, then read back to confirm) but the API never returns them; they and the homeowner's number are removed
+  from stored provider text. No snapshot is sent with an alert.
 
 ## Security model
 
@@ -171,7 +177,7 @@ SQLite in WAL mode, one connection guarded by a lock, `BEGIN IMMEDIATE` transact
 | face_embeddings | 512-value ArcFace embeddings per member (deleted with the member) |
 | access_decisions | every ALLOW/DENY/HOLD with reason, similarity, kind (AUTO/MANUAL/TIMEOUT), HOLD chain |
 | events | everything shown in Security Events and the bell |
-| notifications | every WhatsApp/SMS attempt and its confirmed status |
+| notifications, notification_jobs | every SMS / email attempt, its job state (retries, dedupe) and its confirmed status |
 | door_state_log | every lock/unlock with the decision that caused it |
 | settings | Settings page values (`access.*`, `alerts.*`, `camera.*`) |
 
@@ -203,7 +209,7 @@ Reviewed for a single-homeowner home system:
 | Browser | Kept in `sessionStorage` (cleared when the tab closes); sent as `Authorization: Bearer`; WebSockets carry it as `?token=` because browsers cannot set headers there; `token=`, `ticket=`, `sig=` are removed from the server log |
 | Validation | Constant-time compare; missing token → 401, no token configured → 503 for every change |
 | Rate limit | 10 wrong tokens per device in 5 minutes → that device is refused for 5 minutes, one warning event |
-| Every change | All POST/PUT/PATCH/DELETE routes need the token (test enumerates them); the Twilio callback uses Twilio's signature instead |
+| Every change | All POST/PUT/PATCH/DELETE routes need the token (test enumerates them); the MSG91 delivery-report webhook is checked by the long secret in its URL instead |
 | CSRF / other sites | No cookies, so other web pages cannot use the token; CORS and Host allow-lists; WebSocket Origin check |
 | Reads | From this laptop without the token by default; from anything else, including requests arriving through a tunnel or proxy, only with it. `SHS_LOOPBACK_TRUSTED=0` requires it everywhere |
 
