@@ -128,8 +128,9 @@ if (mode === "offline") {
   };
   check("Every control shows the saved backend value", ...(await shownMatches(v)));
   check("WhatsApp and SMS honestly shown as not configured, with the missing names",
-    /Not set/.test(await text('[data-testid="st-whatsapp"]')) && /TWILIO_WHATSAPP_FROM/.test(await text('[data-testid="st-whatsapp"]'))
-    && /Not set/.test(await text('[data-testid="st-sms"]')) && /TWILIO_AUTH_TOKEN/.test(await text('[data-testid="st-twilio"]')) && /Not set/.test(await text('[data-testid="st-recipient"]')));
+    /Missing/.test(await text('[data-testid="st-whatsapp"]')) && /TWILIO_WHATSAPP_FROM/.test(await text('[data-testid="st-whatsapp"]'))
+    && /Missing/.test(await text('[data-testid="st-sms"]')) && /TWILIO_AUTH_TOKEN/.test(await text('[data-testid="st-twilio"]')) && /Missing/.test(await text('[data-testid="st-recipient"]'))
+    && !/Configured/.test(await text('section[aria-label="WhatsApp / SMS"]')));
   check("Admin token shown as set, never its value", /Set/.test(await text('[data-testid="st-admin-token"]')) && !(await page.content()).includes(TOKEN));
   const sys = await text('[data-testid="st-system"]');
   const sysSel = (k) => page.locator(`[data-testid="st-sys-${k}-select"]`).inputValue();
@@ -229,9 +230,9 @@ if (mode === "offline") {
 
   // ---------------------------------------------------------------- WhatsApp / SMS test: honest result
   await clearToasts();
-  await page.getByRole("button", { name: "Send test" }).click();
+  await page.getByRole("button", { name: "Test SMS" }).click();
   await settle(1500);
-  check("Test message reports 'not configured' (not a fake success)", /Not sent: WhatsApp\/SMS is not configured/.test(await toastText()), await toastText());
+  check("Test message reports 'not configured' (not a fake success)", /SMS test not sent: not configured \(missing TWILIO_ACCOUNT_SID/.test(await toastText()), await toastText());
   check("Last delivery shows the recorded result", /not configured/.test(await text('[data-testid="st-last-delivery"]')), await text('[data-testid="st-last-delivery"]'));
   await snap("06-test-message");
 

@@ -320,3 +320,136 @@ def test_code_never_reaches_logs(client, tw, caplog):
     start(client)
     code = code_of(tw)
     assert code not in caplog.text
+
+
+# ---------------------------------------------------------------- saving, restart, status, independence
+TW_KEYS = ("TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_SMS_FROM", "TWILIO_WHATSAPP_FROM", "HOMEOWNER_PHONE", "TWILIO_WHATSAPP_CONTENT_SID",
+           "SHS_NOTIFY_CHANNEL")
+
+
+def test_saved_values_survive_a_restart(client, monkeypatch):
+    """What Settings saved is what the next start loads (the real load_settings / .env parser)."""
+    import os
+
+    from app import config
+
+    monkeypatch.setattr(os, "environ", dict(os.environ))  # loading .env must not leak into other tests
+    for k in TW_KEYS:
+        os.environ.pop(k, None)
+    monkeypatch.setenv("SHS_DATA_DIR", str(client.env.parent))
+    config._load_dotenv(client.env)
+    s = config.load_settings()
+    assert (s.twilio_account_sid, s.twilio_auth_token, s.twilio_sms_from, s.twilio_whatsapp_from, s.homeowner_phone) == (
+        SID, TOKEN, "+15005550006", "+14155238886", HOME)
+    from app.notify import Notifier
+
+    n = Notifier(s, client.st.db, None)
+    assert n.channels() == {"whatsapp": True, "sms": True}
+
+
+def test_dotenv_written_by_windows_editors_is_read_correctly(tmp_path, monkeypatch):
+    import os
+
+    from app import config
+
+    monkeypatch.setattr(os, "environ", dict(os.environ))
+    p = tmp_path / ".env"
+    p.write_bytes("\ufeffTWILIO_ACCOUNT_SID=AC" .encode() + b"a1" * 16 + b"\r\nHOMEOWNER_PHONE=+919800000001   # my phone\r\n"
+                  b"TWILIO_SMS_FROM=\"+15005550006\"\r\nexport TWILIO_WHATSAPP_FROM=+14155238886\r\n")
+    got = config.parse_dotenv(p.read_text(encoding="utf-8"))
+    assert got == {"TWILIO_ACCOUNT_SID": SID, "HOMEOWNER_PHONE": HOME, "TWILIO_SMS_FROM": "+15005550006", "TWILIO_WHATSAPP_FROM": "+14155238886"}
+    os.environ["HOMEOWNER_PHONE"] = ""  # an empty variable set in Windows must not hide the saved value
+    config._load_dotenv(p)
+
+    assert os.environ["HOMEOWNER_PHONE"] == HOME
+
+
+def test_status_is_per_part_and_channels_are_independent(make_settings, clock, tw, tmp_path):
+    app, _ = make(make_settings, clock, tw, tmp_path)
+    with TestClient(app) as c:
+        st = lambda: c.get("/api/notifications/config", headers=ADMIN).json()["status"]  # noqa: E731
+        assert st() == {"account": False, "whatsapp": False, "sms": False, "homeowner": False, "whatsapp_sender": False, "sms_sender": False}
+        c.put("/api/notifications/config", json={"account_sid": SID, "auth_token": TOKEN, "homeowner_phone": HOME, "sms_from": "+15005550006"}, headers=ADMIN)
+        assert st() == {"account": True, "whatsapp": False, "sms": True, "homeowner": True, "whatsapp_sender": False, "sms_sender": True}
+        assert c.get("/api/settings").json()["notifications"]["status"]["sms"] is True  # the Settings card gets the same
+        r = c.post("/api/notifications/test/whatsapp", headers=ADMIN).json()
+        assert r["status"] == "not_configured" and r["missing"] == ["TWILIO_WHATSAPP_FROM"] and tw.sent == []
+        assert c.post("/api/notifications/test/sms", headers=ADMIN).json()["channel"] == "sms" and len(tw.sent) == 1  # SMS works alone
+        c.put("/api/notifications/config", json={"sms_from": "", "whatsapp_from": "+14155238886"}, headers=ADMIN)
+        assert st()["sms"] is False and st()["whatsapp"] is True  # and WhatsApp alone
+
+
+def test_a_save_that_cannot_be_written_changes_nothing(client, monkeypatch):
+    from app import main as main_mod
+
+    monkeypatch.setattr(main_mod, "update_env_file", lambda path, values: (_ for _ in ()).throw(PermissionError("read-only")))
+    r = client.put("/api/notifications/config", json={"homeowner_phone": "+919800000002"}, headers=ADMIN)
+    assert r.status_code == 500 and "nothing was changed" in r.json()["detail"]
+    assert client.get("/api/notifications/config", headers=ADMIN).json()["homeowner_phone"].endswith("0001")
+
+
+def test_env_injection_is_refused(client):
+    for bad in ({"homeowner_phone": "+919800000001\nSHS_ADMIN_TOKEN=x"}, {"account_sid": SID + "\r\nX=1"}, {"sms_from": "+1555=1"},
+                {"whatsapp_content_sid": "HX" + "0" * 32 + " #"}):
+        assert client.put("/api/notifications/config", json=bad, headers=ADMIN).status_code == 422, bad
+    env = client.env.read_text()
+    assert "SHS_ADMIN_TOKEN=x" not in env and "\nX=1" not in env and env.count("HOMEOWNER_PHONE=") == 1
+
+
+def test_wrong_token_from_another_device_is_refused_and_changes_nothing(client):
+    from conftest import remote
+
+    r = remote(client).put("/api/notifications/config", json={"homeowner_phone": "+919800000009"}, headers={"Authorization": "Bearer wrong"})
+    assert r.status_code == 401 and "9800000009" not in client.env.read_text()
+    assert remote(client).post("/api/notifications/test/sms").status_code == 401
+
+
+def test_test_credentials_and_permission_errors_are_explained(client, tw):
+    tw.post_reply = [(400, {"code": 20008, "message": "Resource not accessible with Test Account Credentials"}),
+                     (403, {"code": 20403, "message": "Permission denied"})]
+    a = client.post("/api/notifications/test/sms", headers=ADMIN).json()
+    b = client.post("/api/notifications/test/whatsapp", headers=ADMIN).json()
+    assert "TEST credentials" in a["errors"][0] and "no permission" in b["errors"][0]
+
+
+def test_whatsapp_fallback_to_sms_is_visible_and_only_in_that_mode(client, tw):
+    sid = "SM" + f"{1:032x}"
+    tw.status[sid] = ["queued", "undelivered"]
+    tw.errors[sid] = 63016
+    n = client.st.notifier
+    client.st.events.emit("unknown_person", "critical", "Unknown person detected", camera_id="front-door", data={"track_id": 4})
+    n.drain()
+    n.wait_idle()
+    assert [m["To"] for m in tw.sent][:2] == [f"whatsapp:{HOME}", HOME]
+    note = [e for e in client.st.events.list(limit=50) if e["type"] == "notification_failed" and (e["data"] or {}).get("fallback") == "sms"]
+    assert note and "24 h" in note[0]["message"] and "as chosen in Settings" in note[0]["message"]
+    # WhatsApp only: a confirmed WhatsApp failure is reported, never switched to SMS
+    client.put("/api/notifications/config", json={"channel": "whatsapp"}, headers=ADMIN)
+    before = len(tw.sent)
+    sid2 = "SM" + f"{tw.n + 1:032x}"
+    tw.status[sid2] = ["queued", "undelivered"]
+    client.st.events.emit("unknown_person", "critical", "Unknown person detected", camera_id="front-door", data={"track_id": 5})
+    n.drain()
+    n.wait_idle()
+    assert [m["To"] for m in tw.sent[before:]] == [f"whatsapp:{HOME}"]
+
+
+def test_door_and_access_engine_work_without_twilio(make_settings, clock, tw, tmp_path):
+    app, _ = make(make_settings, clock, tw, tmp_path)
+    with TestClient(app) as c:
+        m = c.post("/api/members", json={"name": "Amrutha S"}, headers=ADMIN).json()
+        from conftest import photo
+
+        c.post(f"/api/members/{m['id']}/faces", files=[("files", ("a.jpg", photo("amrutha"), "image/jpeg"))], headers=ADMIN)
+        with c.websocket_connect("/ws/camera", headers={"origin": "http://127.0.0.1:5173"}) as ws:
+            ws.send_json({"type": "hello", "camera_id": "front-door", "width": 640, "height": 360, "fps": 5})
+            ws.receive_json()
+            outs = []
+            for i in range(4):
+                clock.advance(0.2)
+                ws.send_bytes(pkt(i, frame("amrutha_close")))
+                outs.append(ws.receive_json())
+        assert any((f.get("decision") or {}).get("outcome") == "ALLOW" for o in outs for f in o["faces"])
+        assert c.get("/api/door").json()["state"] == "UNLOCKED" and tw.sent == []
+        app.state.notifier.drain()
+        assert c.get("/api/notifications/history", headers=ADMIN).json()["latest_error"]["status"] == "not_configured"

@@ -1053,6 +1053,7 @@ def create_app(
                 "missing": notifier.missing(),
                 "recipient": mask_phone(settings.homeowner_phone),
                 "last_delivery": notifier.last_delivery(),
+                "status": _notify_status(),
             },
             "admin": {
                 "admin_token_set": bool(settings.admin_token),
@@ -1536,6 +1537,9 @@ def create_app(
     def _notify_view() -> dict:
         s = settings
         return {
+            # each part on its own: WhatsApp and SMS are independent; both need the account and the homeowner number
+            "status": _notify_status(),
+            "env_file": {"name": "backend/.env", "exists": bool(s.env_file and s.env_file.is_file())} if s.env_file else None,
             "account_sid": (s.twilio_account_sid[:2] + "…" + s.twilio_account_sid[-4:]) if s.twilio_account_sid else None,
             "auth_token_set": bool(s.twilio_auth_token),
             "sms_from": s.twilio_sms_from, "whatsapp_from": s.twilio_whatsapp_from,  # sender numbers are public
@@ -1545,6 +1549,12 @@ def create_app(
             "alerts": alert_prefs.get().to_dict(),
             "latest_error": notifier.latest_error(), "last_delivery": notifier.last_delivery(),
         }
+
+    def _notify_status() -> dict:
+        s = settings
+        return {"account": bool(s.twilio_account_sid and s.twilio_auth_token), "whatsapp": notifier.whatsapp_configured,
+                "sms": notifier.sms_configured, "homeowner": bool(s.homeowner_phone),
+                "whatsapp_sender": bool(s.twilio_whatsapp_from), "sms_sender": bool(s.twilio_sms_from)}
 
     @app.get("/api/notifications/config", dependencies=[Depends(require_admin)])
     def get_notify_config():
@@ -1583,7 +1593,16 @@ def create_app(
             env = {"twilio_account_sid": "TWILIO_ACCOUNT_SID", "twilio_auth_token": "TWILIO_AUTH_TOKEN", "twilio_sms_from": "TWILIO_SMS_FROM",
                    "twilio_whatsapp_from": "TWILIO_WHATSAPP_FROM", "homeowner_phone": "HOMEOWNER_PHONE",
                    "twilio_whatsapp_content_sid": "TWILIO_WHATSAPP_CONTENT_SID", "notify_channel": "SHS_NOTIFY_CHANNEL"}
-            update_env_file(settings.env_file, {env[f]: getattr(updated, f) or "" for f in new})
+            values = {env[f]: getattr(updated, f) or "" for f in new}
+            try:
+                update_env_file(settings.env_file, values)
+                from .config import parse_dotenv
+
+                back = parse_dotenv(settings.env_file.read_text(encoding="utf-8"))  # read back: "Configured" only if it was saved
+            except OSError as e:
+                raise HTTPException(500, f"could not save backend/.env ({type(e).__name__}); nothing was changed")
+            if any(back.get(k, "") != v for k, v in values.items()):
+                raise HTTPException(500, "backend/.env did not keep the new values (is it read-only?); nothing was changed")
         settings = updated
         app.state.settings = updated
         notifier.s = updated

@@ -86,7 +86,7 @@ if (canLock) await lockBtn.click();
 await page.waitForTimeout(1200);
 check("Lock now locks the virtual door", canLock && (await api("/api/door")).state === "LOCKED", `enabled=${canLock}`);
 // ---- Send test: honest result without Twilio
-await page.getByRole("button", { name: "Send test" }).click({ timeout: 5000 });
+await page.getByRole("button", { name: "Test SMS" }).click({ timeout: 5000 });
 await page.waitForTimeout(1500);
 const sendToast = (await page.locator(".am-toast").allInnerTexts()).join(" | ");
 check("Send test reports the real result (not configured), not a fake success", /not configured/i.test(sendToast), sendToast);

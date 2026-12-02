@@ -1760,3 +1760,6 @@ button.se-ai-alert:hover {
 @media not ((min-width: 900px) and (min-aspect-ratio: 5/4)) {
   .family-card .am-head, .family-card .am-head > span { flex-wrap: wrap; }
 }
+
+/* WhatsApp / SMS card: the two test buttons share one compact line with the last message */
+.st-notify-tests .am-btn-sm { height: 1.375rem; font-size: 0.6875rem; }

@@ -9,17 +9,37 @@ from pathlib import Path
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
 
 
-def _load_dotenv(path: Path) -> None:
-    """Minimal .env loader (KEY=VALUE lines). Existing environment variables win."""
-    if not path.is_file():
-        return
-    for raw in path.read_text(encoding="utf-8").splitlines():
+def parse_dotenv(text: str) -> dict[str, str]:
+    """KEY=VALUE lines. Tolerates what Windows editors produce: a UTF-8 byte-order mark (Notepad), CRLF line ends,
+    'export KEY=...', and a trailing ' # comment' after an unquoted value (that comment used to become part of the value,
+    e.g. a phone number, which then failed validation and looked like 'not set')."""
+    out: dict[str, str] = {}
+    for raw in text.lstrip("\ufeff").splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, value = line.split("=", 1)
-        key, value = key.strip(), value.strip().strip('"').strip("'")
-        os.environ.setdefault(key, value)
+        key = key.strip()
+        if key.startswith("export "):
+            key = key[len("export "):].strip()
+        value = value.strip()
+        if value[:1] in ('"', "'") and value.count(value[0]) >= 2:
+            value = value[1:value.index(value[0], 1)]
+        else:
+            value = value.split(" #", 1)[0].split("\t#", 1)[0].strip()
+        if key:
+            out[key] = value
+    return out
+
+
+def _load_dotenv(path: Path) -> None:
+    """Load backend/.env. Existing environment variables win, except empty ones (an empty TWILIO_* set in Windows
+    would otherwise hide the value saved in .env)."""
+    if not path.is_file():
+        return
+    for key, value in parse_dotenv(path.read_text(encoding="utf-8")).items():
+        if not os.environ.get(key):
+            os.environ[key] = value
 
 
 def _f(name: str, default: float) -> float:

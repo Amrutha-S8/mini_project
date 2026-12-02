@@ -113,18 +113,20 @@ export function Settings({ theme, onThemeChange }: { theme: Theme; onThemeChange
         onLock={() => save("lock", "virtual door locked", () => api.lockDoor(), (door) => d.setData((x) => (x ? { ...x, door } : x)))} />
       <CameraCard ctx={ctx} onFrameRate={(fps) => save("fps", `recognition frame rate ${fps} fps`, () => api.updateCameraPrefs({ frame_rate: fps }),
         (r) => d.setData((x) => (x ? { ...x, camera: { ...x.camera, ...r } } : x)))} onDevice={(label) => toasts.push("ok", `Saved in this browser: ${label}. Live Monitoring uses it the next time the camera starts.`)} />
-      <NotifyCard ctx={ctx} onTest={async () => {
-        setBusy("test");
+      <NotifyCard ctx={ctx} onTest={async (channel) => {
+        setBusy(`test-${channel}`);
+        const name = channel === "sms" ? "SMS" : "WhatsApp";
         try {
-          const r = await api.testNotification();
-          // Twilio first only queues a message; "Last message" below updates when Twilio reports delivery
-          if (r.status === "accepted") toasts.push("ok", `Twilio accepted the test message for ${r.channel?.toUpperCase()}. Delivery is not confirmed yet; Last message updates when Twilio reports it.`, 10000);
-          else if (r.status === "delivered" || r.status === "sent") toasts.push("ok", `Test message ${r.status === "delivered" ? "delivered" : "sent, delivery not confirmed,"} by ${r.channel?.toUpperCase()}.`);
-          else if (r.status === "not_configured") toasts.push("warn", "Not sent: WhatsApp/SMS is not configured. Add the Twilio values to backend/.env and restart the backend.", 10000);
-          else toasts.push("bad", `Not sent: ${r.errors?.join(" · ") ?? "every channel failed"}`, 12000);
+          const r = await api.notifyTest(channel);
+          // what Twilio has said so far: accepted is not delivered. The history in Configure follows the status.
+          if (r.status === "not_configured") toasts.push("warn", `${name} test not sent: not configured (missing ${r.missing?.join(", ")}). Click Set up / Configure.`, 10000);
+          else if (r.status === "delivered") toasts.push("ok", `${name} test delivered (confirmed by Twilio).`);
+          else if (r.status === "sent") toasts.push("ok", `${name} test sent by Twilio to the carrier; delivery not confirmed yet.`, 10000);
+          else if (r.status === "accepted") toasts.push("ok", `${name} test accepted by Twilio. Delivery is not confirmed yet: see Configure > Delivery history.`, 10000);
+          else toasts.push("bad", `${name} test failed: ${r.errors?.join(" · ") ?? "not sent"}`, 14000);
           d.load();
         } catch (e) {
-          toasts.push("bad", `Test not sent: ${errText(e)}`, 9000);
+          toasts.push("bad", `${name} test not sent: ${errText(e)}`, 9000);
         } finally {
           setBusy(null);
         }
@@ -352,38 +354,52 @@ function CameraCard({ ctx, onFrameRate, onDevice }: { ctx: Ctx; onFrameRate: (fp
 
 /* ------------------------------------------------------------------ 5. WhatsApp / SMS */
 
-function NotifyCard({ ctx, onTest }: { ctx: Ctx; onTest: () => void }) {
+function NotifyCard({ ctx, onTest }: { ctx: Ctx; onTest: (channel: "sms" | "whatsapp") => void }) {
   const now = useClock().getTime();
   const [open, setOpen] = useState(false);
   const n = ctx.s?.notifications;
   const any = !!n && (n.channels.whatsapp || n.channels.sms);
   const { account, own } = n ? splitMissing(n.missing) : { account: [], own: { whatsapp: [], sms: [] } };
-  const channel = (key: "whatsapp" | "sms", name: string, sender: string) => (
+  // what the backend has loaded and uses right now; never assumed here
+  const st = n?.status ?? (n ? { account: !account.length, whatsapp: n.channels.whatsapp, sms: n.channels.sms, homeowner: !!n.recipient } : null);
+  const status = (ok: boolean | undefined) => n && <State ok={!!ok}>{ok ? "Configured" : "Missing"}</State>;
+  const channel = (key: "whatsapp" | "sms", name: string) => (
     <Row title={name} testid={`st-${key}`}
-      sub={!n ? <Unknown ctx={ctx} /> : n.channels[key] ? (key === "sms" && n.channels.whatsapp ? "Used if WhatsApp fails" : "Ready")
-        : own[key].length ? `Missing ${own[key].join(", ")}` : `Sender set (${sender}); needs the values above`}>
-      {n && <State ok={n.channels[key]}>{n.channels[key] ? "Configured" : "Not set"}</State>}
+      sub={!n ? <Unknown ctx={ctx} /> : n.channels[key] ? "Ready"
+        : own[key].length ? `Missing sender (${own[key].join(", ")})`
+        : `Sender saved; needs ${[!st?.account && "the account", !st?.homeowner && "the homeowner number"].filter(Boolean).join(" and ")}`}>
+      {status(st?.[key])}
     </Row>
+  );
+  const testBtn = (key: "whatsapp" | "sms") => (
+    <button type="button" class="am-btn am-btn-sm shrink-0" disabled={!n || ctx.locked || ctx.busy === `test-${key}`} onClick={() => onTest(key)}
+      data-testid={`st-test-${key}`} title={`Send one test ${key === "sms" ? "SMS" : "WhatsApp message"} to the homeowner number (no fallback)`}>
+      {ctx.busy === `test-${key}` ? "Sending…" : `Test ${key === "sms" ? "SMS" : "WhatsApp"}`}</button>
   );
   return (
     <SCard cls="st-notify-card" icon="mail" title="WhatsApp / SMS" delay={130} ctx={ctx}
-      right={n ? <State ok={any}>{any ? "Alerts can be sent" : "Alerts not sent"}</State> : null}>
+      right={n ? (
+        <button type="button" class={`am-btn am-btn-sm shrink-0 ${any ? "" : "am-btn-primary"}`} disabled={ctx.locked} onClick={() => setOpen(true)}
+          data-testid="st-notify-configure" title={`${any ? "Alerts can be sent. " : "Alerts are not sent yet. "}Enter the Twilio account, senders and your phone number`}>
+          {any ? "Configure…" : "Set up…"}</button>) : null}>
       <Row title="Twilio account" testid="st-twilio"
-        sub={!n ? <Unknown ctx={ctx} /> : account.length ? `Missing ${account.join(", ")}` : "SID and auth token set, never shown"}>
-        {n && <State ok={!account.length}>{account.length ? "Not set" : "Set"}</State>}
-        <button type="button" class="am-btn am-btn-sm shrink-0" disabled={ctx.locked} onClick={() => setOpen(true)} data-testid="st-notify-configure">Configure…</button>
+        sub={!n ? <Unknown ctx={ctx} /> : account.length ? `Missing ${account.join(", ")}` : "Saved, token never shown"}>
+        {status(st?.account)}
       </Row>
-      {channel("whatsapp", "WhatsApp", "TWILIO_WHATSAPP_FROM")}
-      {channel("sms", "SMS", "TWILIO_SMS_FROM")}
-      <Row title="Homeowner number" testid="st-recipient" sub={!n ? <Unknown ctx={ctx} /> : n.recipient ? `${n.recipient} (last digits only)` : "Not set (HOMEOWNER_PHONE)"}>
-        <button type="button" class="am-btn am-btn-sm shrink-0" disabled={!n || ctx.locked || ctx.busy === "test"} onClick={onTest}>
-          {ctx.busy === "test" ? "Sending…" : "Send test"}
-        </button>
+      {channel("whatsapp", "WhatsApp")}
+      {channel("sms", "SMS")}
+      <Row title="Homeowner number" testid="st-recipient" sub={!n ? <Unknown ctx={ctx} /> : n.recipient ? `${n.recipient} (last digits only)` : "Missing (HOMEOWNER_PHONE)"}>
+        {status(st?.homeowner)}
       </Row>
-      <p class="st-wrap m-0 mt-auto pt-3 text-10 text-(color:--text-muted)" data-testid="st-last-delivery" title={n?.last_delivery?.detail ?? ""}>
-        Last message: {n ? deliveryText(n.last_delivery, now) : "–"}
-      </p>
-      {open && <NotifyDialog onClose={() => { setOpen(false); ctx.reload?.(); }} onChanged={(t) => ctx.toast?.(t)} />}
+      <div class="st-notify-tests mt-auto flex min-w-0 shrink-0 items-center gap-6 pt-2">
+        {testBtn("whatsapp")}
+        {testBtn("sms")}
+        <p class="m-0 min-w-0 flex-1 truncate text-10 text-(color:--text-muted)" data-testid="st-last-delivery"
+          title={`Last message: ${n ? deliveryText(n.last_delivery, now) : "–"}${n?.last_delivery?.detail ? ` · ${n.last_delivery.detail}` : ""}`}>
+          Last: {n ? deliveryText(n.last_delivery, now) : "–"}
+        </p>
+      </div>
+      {open && <NotifyDialog onClose={() => { setOpen(false); ctx.reload?.(); }} onChanged={(t) => { ctx.toast?.(t); ctx.reload?.(); }} />}
     </SCard>
   );
 }

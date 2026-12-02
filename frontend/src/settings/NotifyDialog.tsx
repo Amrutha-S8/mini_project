@@ -96,6 +96,14 @@ export function NotifyDialog({ onClose, onChanged }: { onClose: () => void; onCh
       <div class="notify-dialog grid min-w-0 gap-12 text-12 [&>*]:min-w-0" data-testid="notify-dialog">
         <p class="m-0 text-11 text-(color:--text-muted)">Messages go through your Twilio account. Values are saved in backend\.env on this laptop; the Auth Token is
           never shown again. A message counts as delivered only when Twilio reports it.</p>
+        {cfg?.status && (
+          <div class="flex flex-wrap gap-6 text-11" data-testid="n-status">
+            {([["account", "Twilio account"], ["whatsapp", "WhatsApp"], ["sms", "SMS"], ["homeowner", "Homeowner number"]] as const).map(([k, label]) => (
+              <span key={k} class={`am-outcome rounded-4 px-6 py-1 font-semibold ${cfg.status[k] ? "am-outcome-allow" : "am-outcome-deny"}`} data-part={k}>
+                {label}: {cfg.status[k] ? "Configured" : "Missing"}</span>
+            ))}
+          </div>
+        )}
         <div class="grid grid-cols-2 gap-10 [&>div]:min-w-0">
           {input("account_sid", `Account SID${cfg?.account_sid ? ` (saved: ${cfg.account_sid})` : ""}`, cfg?.account_sid ? "Saved · type to replace" : "AC…")}
           {input("auth_token", "Auth Token", cfg?.auth_token_set ? "Saved · type to replace" : "Not set", "password")}

@@ -405,6 +405,8 @@ export interface SettingsDto {
     missing: { whatsapp: string[]; sms: string[] };
     recipient: string | null;
     last_delivery: DeliveryDto | null;
+    /** what the backend has loaded: each part separately */
+    status?: { account: boolean; whatsapp: boolean; sms: boolean; homeowner: boolean; whatsapp_sender: boolean; sms_sender: boolean };
   };
   admin: { admin_token_set: boolean; remote_reads_need_token: boolean; allowed_origins: string[]; /** false in this laptop's browser */ changes_need_token: boolean };
   system: {
@@ -645,6 +647,8 @@ export type NotifyChannelMode = "whatsapp_then_sms" | "whatsapp" | "sms";
 export interface NotifyRecord { created_at: number; channel: string; status: string; detail: string | null }
 
 export interface NotifyConfigDto {
+  status: { account: boolean; whatsapp: boolean; sms: boolean; homeowner: boolean; whatsapp_sender: boolean; sms_sender: boolean };
+  env_file: { name: string; exists: boolean } | null;
   account_sid: string | null;
   auth_token_set: boolean;
   sms_from: string | null;

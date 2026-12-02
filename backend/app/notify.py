@@ -60,6 +60,11 @@ RETRY_DELAYS_S = (30.0, 120.0, 300.0)  # after a send that never reached Twilio
 # https://www.twilio.com/docs/api/errors
 TWILIO_ERRORS = {
     20003: "Twilio rejected the Account SID / Auth Token (wrong or rotated credentials)",
+    20005: "the Twilio account is suspended or closed",
+    20008: "these are Twilio TEST credentials: they never send real messages (use the live Account SID and Auth Token)",
+    20403: "this Twilio account has no permission for this action (check the account's permissions or upgrade it)",
+    21266: "the sender and the destination are the same number",
+    21612: "Twilio cannot send between this sender and this destination (unsupported route or country)",
     20404: "Twilio could not find this resource: check the Account SID",
     21211: "the destination number is not a valid phone number (use +country code, e.g. +919812345678)",
     21212: "the sender number is not valid",
@@ -406,7 +411,7 @@ class Notifier:
     def latest_error(self) -> dict | None:
         # the provider's reason (channel sms / whatsapp), not the summary note recorded after it (channel 'none')
         r = self.db.one("SELECT created_at, channel, status, detail FROM notifications WHERE status IN ('failed','not_configured') "
-                        "AND channel != 'none' ORDER BY id DESC LIMIT 1")
+                        "AND (channel != 'none' OR status = 'not_configured') ORDER BY id DESC LIMIT 1")
         return dict(r) if r else None
 
     def send_now(self, event_id: int | None, text: str, attempt: int = 0, job_id: int | None = None) -> dict:
@@ -614,6 +619,10 @@ class Notifier:
             # exactly one channel, so it never falls back.
             rest = [] if (j.get("dedupe") or "").startswith("test:") else self._attempts(skip=j["tried"])
             if rest:
+                # only in "WhatsApp, SMS if WhatsApp fails" mode (WhatsApp only / SMS only never switch), and never silently
+                if self.events:
+                    self.events.emit("notification_failed", "warning", f"Alert not delivered by {channel.upper()} ({detail}); sending it by "
+                                     f"{rest[0][0].upper()} as chosen in Settings", data={"for_event": event_id, "channel": channel, "fallback": rest[0][0]})
                 return self._send(job_id, event_id, text, rest, [f"{channel}: {detail}"], attempt=len(RETRY_DELAYS_S))  # no timed retry
             self._transition(job_id, ("sending",), "failed", last_error=detail)
             if self.events:
