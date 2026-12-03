@@ -266,6 +266,37 @@ def create_app(
             log.info("face recognition ready (%s), %d enrolled face(s)",
                      "TEST DOUBLE" if getattr(analyzer, "is_test_double", False) else f"models: {settings.models_dir}",
                      len(gallery))
+            enroll_pending(analyzer)
+
+    def enroll_pending(analyzer) -> None:
+        """Photos saved while face recognition was unavailable are enrolled as soon as it runs: same analyzer, same
+        quality rules as an upload. A member counts as enrolled only after the embedding is stored."""
+        from .vision.runtime import enrol_quality
+
+        rows = db.query("SELECT m.id, m.name FROM members m WHERE m.photo IS NOT NULL "
+                        "AND NOT EXISTS (SELECT 1 FROM face_embeddings f WHERE f.member_id = m.id)")
+        done = 0
+        for m in rows:
+            path = photos.resolve(settings.photos_dir, member_photo_file(db, m["id"]))
+            if path is None:
+                continue
+            try:
+                faces = analyzer.analyze(path.read_bytes()).faces
+            except Exception as e:  # noqa: BLE001 - one bad photo must not stop the others
+                db.set_enroll_error(m["id"], f"photo not enrolled: {e}")
+                continue
+            face = faces[0] if len(faces) == 1 else None
+            err = (f"expected exactly one face, found {len(faces)}" if face is None else enrol_quality(face, settings.min_sharpness))
+            if err:
+                db.set_enroll_error(m["id"], f"photo not enrolled: {err}")
+                continue
+            db.add_face(m["id"], face.embedding, face.det_score, "profile", replace_source=True)
+            db.set_enroll_error(m["id"], None)
+            events.emit("enrollment", "info", f"Saved photo enrolled for {m['name']} now that face recognition runs", member_id=m["id"])
+            done += 1
+        if done:
+            reload_gallery()
+            log.info("enrolled %d saved photo(s) that were waiting for face recognition", done)
 
     def cleanup_snapshots():
         cutoff = time.time() - settings.snapshot_retention_days * 86400

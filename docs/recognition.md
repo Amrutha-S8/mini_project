@@ -104,3 +104,28 @@ and determinism; they run only on a machine with the packages and photos in `tes
 * The head-turn limits in `vision/pose.py` come from a simulated head. On the real photos, slight turns gave
   \|yaw\| 0.11–0.14, just under the scan's 0.15 turn limit, so a person may need to turn a little further.
 * Small evaluation set (5 + 8 people, celebrity photos): it shows the problems and fixes, not a false-accept rate.
+
+## Models missing / "photos saved but not enrolled" (Dec 2026)
+
+* The model files are not in Git (about 190 MB, InsightFace licence). `start-windows.bat` downloads them on every start
+  where they are missing or damaged; by hand: `backend\.venv\Scripts\python.exe backend\scripts\download_models.py`.
+* `download_models.py`:
+  * It resolves paths from the project folder, so it works from any directory.
+  * It keeps models that are already correct, and an interrupted download continues where it stopped (HTTP Range).
+  * Every file is checked by size and SHA-256.
+  * Exit code 0 means both models are present and verified, and only then.
+* Photos saved while recognition was unavailable are now enrolled automatically when the models load. The same quality
+  rules apply as for an upload. A photo that fails them keeps the reason in `enroll_error` and is never enrolled.
+* Slow computers: with about 1 s per frame (several faces, slow CPU), the fixed 2 s evidence window could never hold the
+  3 frames needed, so nobody was ever confirmed.
+  * The window now stretches to fit 3 frames at the observed frame rate, capped at 8 s.
+  * Tracks survive about 2.5 frame gaps, capped at 5 s.
+  * The frame rule is unchanged: 3 matching frames of the last 5.
+* End-to-end run with the real model files through the real backend: 17/17, plus a restart.
+  * Inference ran in ONNX Runtime for Node, because the sandbox has no OpenCV / ONNX Runtime for Python.
+  * A photo saved while recognition was down was enrolled after the fix.
+  * More angles were added for one member, and a 2-face photo was refused.
+  * All stored embeddings have 512 values and L2 norm 1.
+  * A different photo of each enrolled person gave ALLOW (similarity 0.98 and 0.60).
+  * Unknown people gave DENY (≤ 0.08), with one event each.
+  * In a group photo, both members were recognised separately and the third person was Unknown.

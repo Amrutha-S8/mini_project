@@ -103,7 +103,12 @@ def test_faces_are_enrolled_only_by_explicit_admin_upload_endpoints():
             if fn.name not in storing and calls(fn, storing):
                 storing.add(fn.name)
                 changed = True
-    routes = [fn for fn in funcs if fn.name in storing and fn.decorator_list]
+    # start-up: photos the homeowner uploaded through those routes while recognition was down are enrolled once it
+    # runs (enroll_pending <- load_vision <- lifespan). It reads only stored member photos, never camera frames.
+    pending = next(fn for fn in funcs if fn.name == "enroll_pending")
+    psrc = ast.get_source_segment(main, pending)
+    assert "photos.resolve(settings.photos_dir, member_photo_file(" in psrc and "camera" not in psrc and "frame" not in psrc
+    routes = [fn for fn in funcs if fn.name in storing and fn.decorator_list and fn.name != "lifespan"]
     assert {fn.name for fn in routes} == {"enroll_faces", "register_member", "set_member_photo", "retry_enrollment", "set_face_scan"}
     for fn in routes:
         src = ast.get_source_segment(main, fn.decorator_list[0])

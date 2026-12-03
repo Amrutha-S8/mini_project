@@ -103,9 +103,24 @@ def classify_frame(obs: Observation, policy: AccessPolicy) -> FrameLabel:
     return FrameLabel.UNKNOWN
 
 
+WINDOW_CAP_S = 8.0
+
+
+def _window(history, policy: AccessPolicy) -> float:
+    """Time window for the evidence of one tracked face. On a slow computer (or with several faces in view) frames
+    arrive ~1 s apart, and a fixed 2 s window could never hold the 3 frames needed, so nobody was ever confirmed.
+    The window therefore stretches to fit confirm_frames at the FASTEST frame interval seen on this track, never
+    beyond WINDOW_CAP_S. The frame count rule (3 matching of the last 5) is unchanged."""
+    ts = [o.ts for o in history][-policy.window_frames:]
+    gaps = [b - a for a, b in zip(ts, ts[1:]) if b > a]
+    if not gaps:
+        return policy.window_seconds
+    return min(WINDOW_CAP_S, max(policy.window_seconds, policy.confirm_frames * min(gaps) * 1.25))
+
+
 def assess(history: Iterable[Observation], now: float, policy: AccessPolicy) -> Assessment:
     """Combine the recent frames of one tracked face into a recognition status."""
-    recent = [o for o in history if now - o.ts <= policy.window_seconds][-policy.window_frames :]
+    recent = [o for o in history if now - o.ts <= _window(history, policy)][-policy.window_frames :]
     usable = [o for o in recent if o.quality_ok]
     if not usable:
         reason = recent[-1].quality_reason if recent else "no frames yet"

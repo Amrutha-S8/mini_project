@@ -58,6 +58,8 @@ class IouTracker:
         self.iou_threshold = iou_threshold
         self.max_age_s = max_age_s
         self.max_centre_shift = max_centre_shift  # centre distance, in units of the larger box side
+        self._last_update: float | None = None
+        self._gap: float | None = None  # typical time between frames (moving average)
         self.tracks: dict[int, Track] = {}
 
     def update(self, boxes: list[Box], now: float) -> tuple[list[Track], list[Track]]:
@@ -98,7 +100,15 @@ class IouTracker:
                 t = Track(_next_track_id(), b, now, now)
                 self.tracks[t.id] = t
                 assigned[bi] = t
-        expired = [t for t in self.tracks.values() if now - t.last_seen > self.max_age_s]
+        # a track ends when its face was missing for max_age_s, or for about 2.5 frames when frames come slowly
+        # (a slow computer), never longer than 5 s
+        if self._last_update is not None:
+            g = now - self._last_update
+            if 0 < g <= 5.0:
+                self._gap = g if self._gap is None else 0.7 * self._gap + 0.3 * g
+        self._last_update = now
+        age = min(5.0, max(self.max_age_s, 2.5 * (self._gap or 0.0)))
+        expired = [t for t in self.tracks.values() if now - t.last_seen > age]
         for t in expired:
             del self.tracks[t.id]
         return [assigned[i] for i in range(len(boxes))], expired

@@ -345,3 +345,43 @@ def test_cosine_similarity_direction_and_best_sample_per_person():
     assert m.member_id == 2 and abs(m.similarity - 1.0) < 1e-9
     assert g.match([-x for x in EMB["ravi"]]).similarity < 0.35  # opposite vector: never a match
     assert Gallery().match(unit(3)).member_id is None
+
+
+# ------------------------------------------------------------ slow computer (found with the real models: ~1 s per frame)
+def test_slow_frames_still_confirm_a_member_and_an_unknown():
+    for gap in (0.9, 1.6):
+        h = [obs(1, 0.8, second=0.1, ts=T + i * gap) for i in range(3)]
+        assert assess(h, T + 2 * gap, P).status is FaceStatus.RECOGNIZED, gap
+        u = [obs(None, -1.0, ts=T + i * gap) for i in range(3)]
+        assert assess(u, T + 2 * gap, P).status is FaceStatus.UNKNOWN, gap
+    # but frames far apart in time never add up: a capped window, not unlimited
+    h = [obs(1, 0.8, ts=T), obs(1, 0.8, ts=T + 20), obs(1, 0.8, ts=T + 40)]
+    assert assess(h, T + 40, P).status is FaceStatus.ANALYZING
+
+
+def test_tracker_keeps_faces_when_frames_are_slow_but_drops_them_after_a_pause():
+    t = IouTracker()
+    ids = []
+    for i in range(4):
+        (tr,), _ = t.update([(100, 100, 120, 120)], i * 1.6)  # 1.6 s per frame: older than max_age_s (1.5)
+        ids.append(tr.id)
+    assert len(set(ids)) == 1
+    _, gone = t.update([], 4 * 1.6 + 6.0)  # nobody for 6 s
+    assert [g.id for g in gone] == ids[:1]
+
+
+def test_photos_saved_while_recognition_was_down_are_enrolled_when_it_runs(settings, clock):
+    from conftest import FakeAnalyzer, photo
+
+    down = create_app(settings, analyzer_factory=lambda s: (None, "face models could not be loaded: model file missing"), clock=clock, background=False)
+    with TestClient(down) as c:
+        r = c.post("/api/members/register", data={"name": "Asha"}, files={"photo": ("a.jpg", photo("amrutha"), "image/jpeg")}, headers=ADMIN)
+        assert r.status_code == 201 and r.json()["enrollment"]["enrolled"] is False
+        bad = c.post("/api/members/register", data={"name": "Two"}, files={"photo": ("b.jpg", photo("ravi", "stranger"), "image/jpeg")}, headers=ADMIN)
+        assert bad.status_code == 201  # saved: nothing can be checked without the models
+    up = create_app(settings, analyzer_factory=lambda s: (FakeAnalyzer(), None), clock=clock, background=False)
+    with TestClient(up) as c:
+        ms = {m["name"]: m for m in c.get("/api/members", headers=ADMIN).json()["items"]}
+        assert ms["Asha"]["enrolled"] and ms["Asha"]["face_count"] == 1 and not ms["Asha"]["enroll_error"]
+        assert not ms["Two"]["enrolled"] and "exactly one face" in ms["Two"]["enroll_error"]  # never enrolled from a 2-face photo
+        assert len(up.state.gallery) == 1

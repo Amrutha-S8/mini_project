@@ -8,9 +8,12 @@ Models go to SHS_MODELS_DIR from backend\\.env, by default backend\\models\\buff
     det_10g.onnx     SCRFD face detector       16,923,827 bytes
     w600k_r50.onnx   ArcFace face recognition  174,383,860 bytes
 
-Every file is checked against the official size and SHA-256 (app/vision/models.py). A missing, truncated or
-corrupted model is replaced. Files are written to a .part file first and renamed only after the check, so an
-interrupted download never leaves a broken model behind.
+Every file is checked against the official size and SHA-256 (app/vision/models.py). A model that is already correct is
+kept; a missing, truncated or corrupted one is replaced. Paths come from the project folder, never from the folder the
+command is started in. The archive is downloaded to <models folder>\buffalo_l.zip.part: an interrupted download
+continues where it stopped on the next run (HTTP Range), and a failed check deletes it. Models are written to a .part
+file and renamed only after the check, so a broken model is never left behind. Exit code 0 only when both models are
+present and verified.
 
 Source: https://github.com/deepinsight/insightface/releases/tag/v0.7 (buffalo_l.zip).
 Licence: InsightFace pretrained models are for non-commercial research purposes only.
@@ -20,9 +23,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import socket
 import sys
-import tempfile
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -32,37 +36,59 @@ from app.config import load_settings  # noqa: E402  (reads backend/.env for SHS_
 from app.vision.models import MODEL_FILES, ZIP_SHA256, ZIP_SIZE, ZIP_URL, problems  # noqa: E402
 
 URL = ZIP_URL
-ATTEMPTS = 3
+ATTEMPTS = 5
 
 
-def download(url: str, dest_zip: Path, attempts: int = ATTEMPTS) -> None:
-    """Download with a few retries; the archive must have the official size and SHA-256."""
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def download(url: str, dest_zip: Path, attempts: int = ATTEMPTS, timeout: float = 60) -> None:
+    """Download to dest_zip, continuing an earlier partial file (HTTP Range) and retrying network errors.
+    The finished archive must have the official size and SHA-256, otherwise it is deleted and an error raised."""
     last: Exception | None = None
     for n in range(1, attempts + 1):
+        have = dest_zip.stat().st_size if dest_zip.exists() else 0
+        if have > ZIP_SIZE:  # not our file
+            dest_zip.unlink()
+            have = 0
         try:
-            print(f"downloading {url} (attempt {n} of {attempts}) ...")
-            h = hashlib.sha256()
-            with urllib.request.urlopen(url, timeout=60) as resp, open(dest_zip, "wb") as out:
-                total = int(resp.headers.get("Content-Length") or 0)
-                done = 0
-                while True:
-                    chunk = resp.read(1 << 20)
-                    if not chunk:
-                        break
-                    out.write(chunk)
-                    h.update(chunk)
-                    done += len(chunk)
-                    if total:
-                        print(f"\r  {done * 100 // total}% ({done / 1e6:.0f} of {total / 1e6:.0f} MB)", end="", flush=True)
-            print()
-            if done != ZIP_SIZE or h.hexdigest() != ZIP_SHA256:
-                raise OSError(f"downloaded archive is not the official buffalo_l.zip ({done:,} bytes, expected {ZIP_SIZE:,})")
+            if have < ZIP_SIZE:
+                print(f"downloading {url} (attempt {n} of {attempts})" + (f", continuing at {have / 1e6:.0f} MB" if have else "") + " ...")
+                req = urllib.request.Request(url, headers={"Range": f"bytes={have}-"} if have else {})
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    if have and resp.status != 206:  # the server ignored Range: start again
+                        have = 0
+                    with open(dest_zip, "ab" if have else "wb") as out:
+                        done = have
+                        while True:
+                            chunk = resp.read(1 << 20)
+                            if not chunk:
+                                break
+                            out.write(chunk)
+                            done += len(chunk)
+                            print(f"\r  {done * 100 // ZIP_SIZE}% ({done / 1e6:.0f} of {ZIP_SIZE / 1e6:.0f} MB)", end="", flush=True)
+                print()
+            size = dest_zip.stat().st_size
+            if size < ZIP_SIZE:
+                raise OSError(f"the download stopped early ({size:,} of {ZIP_SIZE:,} bytes)")
+            if size != ZIP_SIZE or _sha256(dest_zip) != ZIP_SHA256:
+                dest_zip.unlink()
+                raise ValueError(f"the downloaded file is not the official buffalo_l.zip ({size:,} bytes, SHA-256 differs); deleted")
+            print("  archive verified (size and SHA-256)")
             return
-        except OSError as e:
+        except ValueError as e:  # a wrong file: retrying from zero is worthwhile once more, but report it
             last = e
             print(f"\n  failed: {e}", file=sys.stderr)
-            if n < attempts:
-                time.sleep(min(10, 2 * n))
+        except (OSError, urllib.error.URLError, socket.timeout) as e:  # network: keep the partial file and continue later
+            last = e
+            print(f"\n  failed: {e}", file=sys.stderr)
+        if n < attempts:
+            time.sleep(min(15, 2 * n))
     raise OSError(f"download failed after {attempts} attempts: {last}")
 
 
@@ -74,6 +100,10 @@ def extract(zpath: Path, dest: Path) -> list[str]:
             if name not in MODEL_FILES:
                 continue
             _, size, digest = MODEL_FILES[name]
+            target = dest / name
+            if target.is_file() and target.stat().st_size == size and _sha256(target) == digest:
+                print(f"  kept {name} (already correct)")
+                continue
             part = dest / (name + ".part")
             h = hashlib.sha256()
             with z.open(info) as src, open(part, "wb") as dst:  # zipfile checks the CRC while reading
@@ -94,7 +124,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--check", action="store_true", help="only check the installed models (exit 0 = correct)")
     ap.add_argument("--url", default=URL, help=argparse.SUPPRESS)  # a mirror of the same official archive
     args = ap.parse_args(argv)
-    dest = load_settings().models_dir
+    dest = Path(load_settings().models_dir).resolve()  # SHS_MODELS_DIR (relative = relative to backend\), default backend\models\buffalo_l
     found = problems(dest)
     if args.check:
         for p in found:
@@ -109,12 +139,14 @@ def main(argv: list[str] | None = None) -> int:
     dest.mkdir(parents=True, exist_ok=True)
     try:
         if args.zip:
+            if not args.zip.is_file():
+                raise OSError(f"{args.zip} not found")
             missing = extract(args.zip, dest)
         else:
-            with tempfile.TemporaryDirectory() as tmp:
-                zpath = Path(tmp) / "buffalo_l.zip"
-                download(args.url, zpath)
-                missing = extract(zpath, dest)
+            zpath = dest / "buffalo_l.zip.part"  # kept between runs, so an interrupted download continues
+            download(args.url, zpath)
+            missing = extract(zpath, dest)
+            zpath.unlink(missing_ok=True)
     except (OSError, zipfile.BadZipFile) as e:
         print(f"ERROR: {e}", file=sys.stderr)
         print(f"If the download keeps failing, download buffalo_l.zip in a browser from\n  {URL}\nand run:\n"
@@ -123,7 +155,7 @@ def main(argv: list[str] | None = None) -> int:
     if missing:
         print("ERROR: " + "; ".join(missing), file=sys.stderr)
         return 1
-    print(f"done: {dest}")
+    print(f"SUCCESS: both models are present and verified in {dest}")
     return 0
 
 

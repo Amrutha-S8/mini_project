@@ -237,6 +237,14 @@ function MemberCard({ member, index, onEdit, onAccess, onRemove, onRetry }: {
 
 /* ------------------------------------------------------------------ enrollment status */
 
+/** The backend's reason plus what to do about it. */
+function visionFix(reason: string | null): string | null {
+  if (!reason) return null;
+  if (/model file|models could not be loaded/i.test(reason)) return `${reason}. Fix: run start-windows.bat (it downloads the models), or backend\.venv\Scripts\python.exe scripts\download_models.py, then restart.`;
+  if (/dependency/i.test(reason)) return `${reason}. Fix: run start-windows.bat (it installs the packages), then restart.`;
+  return reason;
+}
+
 function EnrollmentStatusCard({ members, status, error }: { members: MemberDto[] | null; status: SystemStatusDto | null; error: string | null }) {
   const known = members !== null && !error;
   const count = (f: (m: MemberDto) => boolean) => (known ? String(members!.filter(f).length) : "–");
@@ -250,8 +258,8 @@ function EnrollmentStatusCard({ members, status, error }: { members: MemberDto[]
     error || !status
       ? { ok: false, text: error ? "Unknown: backend unavailable" : "Checking…", reason: null }
       : status.vision.ready
-        ? { ok: true, text: "Running: new photos are enrolled", reason: null }
-        : { ok: false, text: "Not running: photos are saved but not enrolled", reason: status.vision.reason };
+        ? { ok: true, text: "Running: photos are enrolled when they are saved", reason: null }
+        : { ok: false, text: "Not running. Photos are kept and enrolled automatically once it runs.", reason: visionFix(status.vision.reason) };
   return (
     <Card label="Enrollment status" class="am-enroll-card flex min-h-0 flex-col px-16 pt-14 pb-12" delay={100}>
       <CardTitle icon="scanFace">Enrollment Status</CardTitle>
