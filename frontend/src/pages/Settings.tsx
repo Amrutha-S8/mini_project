@@ -21,7 +21,7 @@ import { OverrideDialog } from "../access/sections";
 import { AiSettingsDialog, ProfileDialog, publishProfile, useProfile } from "../settings/ProfileAndAi";
 import { Field, fieldClass } from "../settings/Field";
 import { fmtFull } from "../events/logic";
-import { useClock, type Theme } from "../lib/hooks";
+import { navigate, useClock, type Theme } from "../lib/hooks";
 import { getCameraDevice, setCameraDevice } from "../live/cameraDevice";
 import { ALERT_LEVEL_TEXT, choices, COOLDOWN_CHOICES, deliveryText, durationText, emailError, normalizePhone, phoneError, RELOCK_CHOICES,
   serviceText } from "../settings/logic";
@@ -88,6 +88,7 @@ export function Settings({ theme, onThemeChange }: { theme: Theme; onThemeChange
   const [advanced, setAdvanced] = useState(false);
   const [focusConnect, setFocusConnect] = useState(0);
   const [override, setOverride] = useState(false);
+  const [cameraOpen, setCameraOpen] = useState(false);
   const s = d.data;
   const local = !!s && !s.admin.changes_need_token;
   const locked = !!s && !local && !s.admin.admin_token_set;
@@ -116,26 +117,39 @@ export function Settings({ theme, onThemeChange }: { theme: Theme; onThemeChange
     setFocusConnect((n) => n + 1);
   };
 
+  const health = useHealth(!!d.error);
+  const draftCtl = useDraft(s, toasts, d);
+
   return (
     <>
-      {d.error && (
-        <p class="st2-offline am-error m-0 rounded-8 px-10 py-6 text-11" role="alert" data-testid="st-basis">
-          Backend offline: settings can't be loaded or changed. <span data-testid="st-offline-help">{d.error === "Backend offline" ? offlineHelp() : d.error}</span>
-        </p>
+      <StatusBanner ctx={ctx} h={health} offlineText={d.error ? (d.error === "Backend offline" ? offlineHelp() : d.error) : null} />
+      <FaceCard ctx={ctx} dc={draftCtl} />
+      <CameraSettingsCard ctx={ctx} onOpen={() => setCameraOpen(true)} />
+      <NotificationsCard ctx={ctx} dc={draftCtl} onConfigure={openConnect} />
+      <AutoLockCard ctx={ctx} dc={draftCtl} />
+      {cameraOpen && (
+        <Modal title="Camera settings" icon="camera" onClose={() => setCameraOpen(false)}>
+          <CameraBody ctx={ctx} onDevice={(label) => toasts.push("ok", `Saved in this browser: ${label}. Live Monitoring uses it the next time the camera starts.`)} />
+        </Modal>
       )}
-      <AccessCard ctx={ctx} onSave={(key, label, c) => save(key, label, () => api.updateAccessSettings(c), (r) => { d.setData((x) => (x ? { ...x, access: r } : x)); d.load(); })}
-        onOverride={() => setOverride(true)}
-        onLock={() => save("lock", "virtual door locked", () => api.lockDoor(), (door) => d.setData((x) => (x ? { ...x, door } : x)))} />
       {override && (
         <OverrideDialog seconds={s?.access.auto_relock_enabled ? s.access.relock_seconds : null} onClose={() => setOverride(false)}
           onDone={(msg) => { toasts.push("ok", msg, 9000); d.load(); }} />
       )}
-      <CameraCard ctx={ctx} onDevice={(label) => toasts.push("ok", `Saved in this browser: ${label}. Live Monitoring uses it the next time the camera starts.`)} />
-      <NotifyCard ctx={ctx} save={save} onConnect={openConnect} onTested={(text, tone) => toasts.push(tone, text, 12000)} />
-      <AlertsCard ctx={ctx} onSave={saveAlerts} />
-      <AdminCard ctx={ctx} />
-      <SystemCard ctx={ctx} theme={theme} onThemeChange={(t) => { onThemeChange(t); toasts.push("ok", `Saved in this browser: ${t === "dark" ? "Dark" : "Light"} theme`); }} />
       <Advanced ctx={ctx} open={advanced} onToggle={() => setAdvanced((x) => !x)} focusConnect={focusConnect} save={save} onSaveAlerts={saveAlerts}
+        extra={<>
+          <div class="grid min-w-0 content-start gap-12">
+            <DoorCard ctx={ctx} onSave={(key, label, c) => save(key, label, () => api.updateAccessSettings(c), (r) => { d.setData((x) => (x ? { ...x, access: r } : x)); d.load(); })}
+              onOverride={() => setOverride(true)}
+              onLock={() => save("lock", "virtual door locked", () => api.lockDoor(), (door) => d.setData((x) => (x ? { ...x, door } : x)))} />
+            <AlertsCard ctx={ctx} onSave={saveAlerts} />
+            <AdminCard ctx={ctx} />
+          </div>
+          <div class="grid min-w-0 content-start gap-12">
+            <NotifyCard ctx={ctx} save={save} onConnect={openConnect} onTested={(text, tone) => toasts.push(tone, text, 12000)} />
+            <SystemCard ctx={ctx} h={health} theme={theme} onThemeChange={(t) => { onThemeChange(t); toasts.push("ok", `Saved in this browser: ${t === "dark" ? "Dark" : "Light"} theme`); }} />
+          </div>
+        </>}
         onSystem={(key, label, changes) => save(key, label, () => api.updateSystemSettings(changes), (r) => d.setData((x) => (x ? { ...x, system: r } : x)))}
         onBackup={async () => {
           try {
@@ -160,18 +174,265 @@ export function Settings({ theme, onThemeChange }: { theme: Theme; onThemeChange
           }
           d.load();
         }} />
+      <ActionsBar ctx={ctx} dc={draftCtl} />
       <Toasts items={toasts.items} dismiss={toasts.dismiss} />
     </>
   );
 }
 
-/* ------------------------------------------------------------------ building blocks */
+/* ------------------------------------------------------------------ main-page changes: staged, then Save Changes */
 
-function SCard({ cls, icon, title, sub, delay, ctx, right, children }: {
-  cls: string; icon: IconName; title: string; sub: string; delay: number; ctx: Ctx; right?: ComponentChildren; children: ComponentChildren;
+type DraftKey = "face_access_enabled" | "auto_relock_enabled" | "relock_seconds" | "alerts_enabled";
+type Draft = Partial<Record<DraftKey, boolean | number>>;
+/** The backend's defaults (access/settings.py, prefs.py) for the settings on the main page. */
+const DEFAULTS: Record<DraftKey, boolean | number> = { face_access_enabled: true, auto_relock_enabled: true, relock_seconds: 5, alerts_enabled: true };
+const DRAFT_TEXT: Record<DraftKey, (v: boolean | number) => string> = {
+  face_access_enabled: (v) => `Face Recognition ${v ? "on" : "off"}`,
+  auto_relock_enabled: (v) => `Automatic Relock ${v ? "on" : "off"}`,
+  relock_seconds: (v) => `relock after ${relockText(v as number)}`,
+  alerts_enabled: (v) => `Security Alerts ${v ? "on" : "off"}`,
+};
+const relockText = (n: number) => (n % 60 === 0 ? `${n / 60} min` : `${n} sec`);
+
+interface DraftCtl {
+  value: <K extends DraftKey>(k: K) => boolean | number | undefined;
+  set: (k: DraftKey, v: boolean | number) => void;
+  changed: DraftKey[];
+  reset: () => void;
+  commit: () => Promise<void>;
+  busy: boolean;
+}
+
+/** Main-page switches are staged and sent together with Save Changes (each change is still a separate, logged backend
+ *  change through the existing endpoints). The values shown are the backend's until then, plus the staged ones. */
+function useDraft(s: SettingsDto | null, toasts: ReturnType<typeof useToasts>, d: ReturnType<typeof useSettingsData>): DraftCtl {
+  const [draft, setDraft] = useState<Draft>({});
+  const [busy, setBusy] = useState(false);
+  const saved = (k: DraftKey): boolean | number | undefined => (!s ? undefined : k === "alerts_enabled" ? s.alerts.alerts_enabled : s.access[k]);
+  const value = (k: DraftKey) => (k in draft ? draft[k] : saved(k));
+  const set = (k: DraftKey, v: boolean | number) =>
+    setDraft((x) => { const n = { ...x }; if (saved(k) === v) delete n[k]; else n[k] = v; return n; });
+  const changed = (Object.keys(draft) as DraftKey[]).filter((k) => draft[k] !== saved(k));
+  const reset = () => setDraft(() => {
+    const n: Draft = {};
+    for (const k of Object.keys(DEFAULTS) as DraftKey[]) if (saved(k) !== DEFAULTS[k]) n[k] = DEFAULTS[k];
+    return n;
+  });
+  const commit = async () => {
+    if (busy || !changed.length) return;
+    setBusy(true);
+    const access: Partial<Record<"face_access_enabled" | "auto_relock_enabled" | "relock_seconds", boolean | number>> = {};
+    for (const k of changed) if (k !== "alerts_enabled") access[k] = draft[k]!;
+    const done: string[] = [];
+    try {
+      if (Object.keys(access).length) {
+        const r = await api.updateAccessSettings(access as Parameters<typeof api.updateAccessSettings>[0]);
+        d.setData((x) => (x ? { ...x, access: r } : x));
+        done.push(...Object.entries(access).map(([k, v]) => DRAFT_TEXT[k as DraftKey](v!)));
+      }
+      if (changed.includes("alerts_enabled")) {
+        const r = await api.updateAlertPrefs({ alerts_enabled: draft.alerts_enabled as boolean });
+        d.setData((x) => (x ? { ...x, alerts: r } : x));
+        done.push(DRAFT_TEXT.alerts_enabled(draft.alerts_enabled!));
+      }
+      setDraft({});
+      toasts.push("ok", `Saved: ${done.join(", ")}`);
+    } catch (e) {
+      toasts.push("bad", `Not saved${done.length ? ` (saved before the error: ${done.join(", ")})` : ""}: ${errText(e)}`, 9000);
+    }
+    d.load();
+    setBusy(false);
+  };
+  return { value, set, changed, reset, commit, busy };
+}
+
+function useHealth(offline: boolean): HealthDto | null | undefined {
+  const [h, setH] = useState<HealthDto | null | undefined>(undefined);
+  useEffect(() => {
+    // while the page already knows the backend is offline, the header's back-off does the checking
+    if (offline) { setH(null); return; }
+    const load = () => checkHealth(4000).then(setH);
+    load();
+    const t = window.setInterval(load, 10000);
+    return () => window.clearInterval(t);
+  }, [offline]);
+  return h;
+}
+
+/* ------------------------------------------------------------------ A. System status */
+
+function StatusBanner({ ctx, h, offlineText }: { ctx: Ctx; h: HealthDto | null | undefined; offlineText: string | null }) {
+  const backend = offlineText ? false : h === undefined ? null : !!h;
+  const database = h ? h.database !== false : null;
+  const vision = ctx.s?.camera.vision;
+  const recReady = !!h?.recognition?.ready && !!vision?.ready; // "Active" only when both models loaded and passed their self-test
+  const camOn = !!ctx.s?.camera.status.active_sessions.length;
+  const tone = backend === false || database === false ? "bad" : backend === null || !ctx.s ? "muted" : recReady && camOn ? "ok" : "warn";
+  const title = backend === false ? "Backend offline" : backend === null || !ctx.s ? "Checking…" : database === false ? "Database unavailable"
+    : !recReady ? "Face recognition is not running" : !camOn ? "Camera not connected" : "System Status";
+  const sub = backend === false ? `Settings can't be loaded or changed. ${offlineText}`
+    : backend === null || !ctx.s ? "Reading the backend status…"
+    : database === false ? "The backend runs, but its database does not answer."
+    : !recReady ? visionFix(vision?.reason ?? h?.recognition?.reason ?? null) ?? "The face models are not loaded."
+    : !camOn ? "Recognition is ready. Open Live Monitoring to start the camera."
+    : "All systems are running smoothly";
+  const recText = !ctx.s ? "–" : recReady ? (vision?.test_double ? "Test double" : "Active") : "Not running";
+  return (
+    <Card label="System status" class={`st3-status st3-tone-${tone} flex items-center gap-14 px-18 py-12`} delay={40}>
+      <span class="st3-status-icon grid h-46 w-46 shrink-0 place-items-center rounded-full">
+        <Icon name={tone === "ok" ? "check" : tone === "bad" ? "x" : "circleAlert"} size="1.5rem" strokeWidth={3} />
+      </span>
+      <div class="st3-status-text min-w-0 flex-1" data-testid="st-overall" role={tone === "bad" ? "alert" : undefined}>
+        <h2 class="m-0 text-17 leading-tight font-semibold">{title}</h2>
+        <p class="st3-status-sub m-0 mt-2 text-12 leading-snug" data-testid={offlineText ? "st-basis" : undefined}>
+          {offlineText ? <>Backend offline: settings can't be loaded or changed. <span data-testid="st-offline-help">{offlineText}</span></> : sub}</p>
+      </div>
+      <div class="st3-chips flex shrink-0 gap-10">
+        <Chip icon="scanFace" label="Face Recognition" value={recText} tone={!ctx.s ? "muted" : recReady ? "ok" : "bad"} testid="st-chip-recognition"
+          title={recReady ? `${ctx.s?.camera.enrolled_faces ?? 0} enrolled face sample(s)` : vision?.reason ?? undefined} />
+        <Chip icon="camera" label="Camera" value={!ctx.s ? "–" : camOn ? "Connected" : "Disconnected"} tone={!ctx.s ? "muted" : camOn ? "ok" : "warn"}
+          testid="st-camera-live" title={camOn ? ctx.s?.camera.status.active_sessions[0]?.label ?? undefined : "Live Monitoring connects the camera"} />
+      </div>
+    </Card>
+  );
+}
+
+function Chip({ icon, label, value, tone, testid, title }: { icon: IconName; label: string; value: string; tone: "ok" | "warn" | "bad" | "muted"; testid: string; title?: string }) {
+  return (
+    <div class="st3-chip flex items-center gap-10 rounded-10 px-12 py-7" data-testid={testid} title={title}>
+      <Icon name={icon} size="1.35rem" class="glow-icon shrink-0 text-[#4aa8ff]" />
+      <span class="leading-tight">
+        <span class="block text-11 text-(color:--text-muted)">{label}</span>
+        <span class={`flex items-center gap-5 text-12 font-semibold st3-t-${tone}`}><span class="status-dot inline-block h-7 w-7 rounded-full" />{value}</span>
+      </span>
+    </div>
+  );
+}
+
+/** The backend's reason plus what to do about it. */
+function visionFix(reason: string | null): string | null {
+  if (!reason) return null;
+  if (/model file|models could not be loaded/i.test(reason)) return `${reason}. Run start-windows.bat (it downloads the models), then restart.`;
+  if (/dependency/i.test(reason)) return `${reason}. Run start-windows.bat (it installs the packages), then restart.`;
+  return reason;
+}
+
+/* ------------------------------------------------------------------ B-E. main cards */
+
+function MainCard({ cls, icon, title, children, right, delay, testid }: {
+  cls: string; icon: IconName; title: string; children: ComponentChildren; right?: ComponentChildren; delay: number; testid?: string;
 }) {
   return (
-    <Card label={title} class={`${cls} st2-card flex flex-col px-16 pt-7 pb-6`} delay={delay}>
+    <Card label={title} class={`${cls} st3-card flex items-center gap-14 px-18 py-12`} delay={delay}>
+      <span class="st3-card-icon grid h-58 w-58 shrink-0 place-items-center rounded-12"><Icon name={icon} size="2rem" strokeWidth={1.8} class="glow-icon text-[#4aa8ff]" /></span>
+      <div class="min-w-0 flex-1" data-testid={testid}>
+        <h2 class="m-0 text-16 leading-tight font-semibold">{title}</h2>
+        {children}
+      </div>
+      {right && <div class="flex shrink-0 items-center gap-8 self-start pt-2">{right}</div>}
+    </Card>
+  );
+}
+
+const Desc = ({ children }: { children: ComponentChildren }) => <p class="m-0 mt-4 text-12 leading-snug text-(color:--text-muted)">{children}</p>;
+const Line = ({ tone, children, testid }: { tone: "ok" | "warn" | "bad" | "muted"; children: ComponentChildren; testid?: string }) => (
+  <p class={`st3-line m-0 mt-6 flex min-w-0 items-center gap-6 text-11 st3-t-${tone}`} data-testid={testid}>
+    <span class="status-dot inline-block h-7 w-7 shrink-0 rounded-full" /><span class="min-w-0">{children}</span></p>
+);
+const Staged = ({ on }: { on: boolean }) => (on ? <span class="st3-staged rounded-4 px-5 text-9 font-semibold" title="Not saved yet: press Save Changes">unsaved</span> : null);
+
+function FaceCard({ ctx, dc }: { ctx: Ctx; dc: DraftCtl }) {
+  const v = ctx.s?.camera.vision;
+  const on = dc.value("face_access_enabled") as boolean | undefined;
+  const off = !ctx.s || ctx.locked || dc.busy;
+  return (
+    <MainCard cls="st3-face" icon="scanFace" title="Face Recognition" delay={80} testid="st-face"
+      right={<><Staged on={dc.changed.includes("face_access_enabled")} />
+        <Toggle label="Face Recognition access" checked={!!on} disabled={off} onChange={(x) => dc.set("face_access_enabled", x)} /></>}>
+      <Desc>{on === false ? "Off: recognised people wait for your approval (HOLD)." : "Enable or disable face recognition for secure access."}</Desc>
+      {!ctx.s ? <Line tone="muted"><Unknown ctx={ctx} /></Line>
+        : v?.ready ? <Line tone="ok" testid="st-face-engine">Engine running{v.test_double ? " (test double)" : ""} · {ctx.s.camera.enrolled_faces} enrolled face sample{ctx.s.camera.enrolled_faces === 1 ? "" : "s"}</Line>
+        : <Line tone="bad" testid="st-face-engine"><span class="st3-clamp" title={v?.reason ?? ""}>Engine not running: {v?.reason ?? "unknown reason"}</span></Line>}
+    </MainCard>
+  );
+}
+
+function CameraSettingsCard({ ctx, onOpen }: { ctx: Ctx; onOpen: () => void }) {
+  const c = ctx.s?.camera;
+  const on = !!c?.status.active_sessions.length;
+  const device = getCameraDevice();
+  return (
+    <MainCard cls="st3-camera" icon="camera" title="Camera Settings" delay={110}
+      right={<button type="button" class="am-btn st3-open" data-testid="st-camera-open" onClick={onOpen}>Open <Icon name="chevronRight" size="0.9rem" /></button>}>
+      <Desc>Configure the camera for live monitoring.</Desc>
+      {!c ? <Line tone="muted"><Unknown ctx={ctx} /></Line>
+        : <Line tone={on ? "ok" : "warn"} testid="st-camera-line">{on ? `Connected · ${c.status.active_sessions[0]?.label ?? "camera"}` : "Disconnected · Live Monitoring connects it"}
+          {device ? " · chosen camera saved in this browser" : ""}</Line>}
+    </MainCard>
+  );
+}
+
+function NotificationsCard({ ctx, dc, onConfigure }: { ctx: Ctx; dc: DraftCtl; onConfigure: () => void }) {
+  const on = dc.value("alerts_enabled") as boolean | undefined;
+  const n = ctx.s?.notifications;
+  const svc = serviceText(n?.status);
+  const method = n?.status.method === "both" ? "SMS + Email" : n?.status.method === "email" ? "Email" : "SMS";
+  return (
+    <MainCard cls="st3-notify" icon="bell" title="Notifications" delay={140} testid="st-alerts-main"
+      right={<><Staged on={dc.changed.includes("alerts_enabled")} />
+        <Toggle label="Security Alerts" checked={!!on} disabled={!ctx.s || ctx.locked || dc.busy} onChange={(x) => dc.set("alerts_enabled", x)} /></>}>
+      <Desc>{on === false ? "Off: events are still recorded in the app." : "Get alerts for security events (SMS / Email)."}</Desc>
+      <div class="mt-6 flex min-w-0 flex-wrap items-center gap-x-8 gap-y-2">
+        {n ? <Line tone={svc.tone === "ok" ? "ok" : svc.tone === "bad" ? "bad" : "warn"} testid="st-n-summary">{svc.connect ? "Service not connected" : `${method} · ${svc.tone === "bad" ? "last message refused" : "connected"}`}</Line>
+          : <Line tone="muted"><Unknown ctx={ctx} /></Line>}
+        <button type="button" class="am-link mt-6 inline-flex shrink-0 cursor-pointer items-center gap-2 whitespace-nowrap border-0 bg-transparent p-0 text-11 font-semibold" data-testid="st-notify-configure"
+          onClick={onConfigure}>Configure <Icon name="chevronRight" size="0.7rem" /></button>
+      </div>
+    </MainCard>
+  );
+}
+
+function AutoLockCard({ ctx, dc }: { ctx: Ctx; dc: DraftCtl }) {
+  const on = dc.value("auto_relock_enabled") as boolean | undefined;
+  const secs = dc.value("relock_seconds") as number | undefined;
+  const off = !ctx.s || ctx.locked || dc.busy;
+  return (
+    <MainCard cls="st3-lock" icon="lock" title="Auto Lock" delay={170} testid="st-relock"
+      right={<><Staged on={dc.changed.includes("auto_relock_enabled") || dc.changed.includes("relock_seconds")} />
+        {secs !== undefined && (
+          <Select label="Relock duration" testid="st-relock-seconds" value={String(secs)} disabled={off || !on}
+            options={choices(RELOCK_CHOICES, secs).map((x) => ({ value: String(x), label: relockText(x) }))}
+            onChange={(x) => dc.set("relock_seconds", Number(x))} />)}
+        <Toggle label="Automatic Relock" checked={!!on} disabled={off} onChange={(x) => dc.set("auto_relock_enabled", x)} /></>}>
+      <Desc>{on === false ? <span class="am-warn-text">Off: the door stays open until it is locked.</span> : "Automatically lock the door after a set time."}</Desc>
+    </MainCard>
+  );
+}
+
+/* ------------------------------------------------------------------ F. bottom actions */
+
+function ActionsBar({ ctx, dc }: { ctx: Ctx; dc: DraftCtl }) {
+  const n = dc.changed.length;
+  return (
+    <div class="st3-actions flex flex-wrap items-center justify-end gap-12" data-testid="st-actions">
+      <span class="mr-auto text-11 text-(color:--text-muted)" data-testid="st-unsaved">
+        {n ? `${n} unsaved change${n === 1 ? "" : "s"} in the cards above` : "Cards above: changes are saved with Save Changes. More settings save at once."}</span>
+      <button type="button" class="am-btn st3-act" data-testid="st-reset" disabled={!ctx.s || ctx.locked || dc.busy} onClick={dc.reset}
+        title="Face Recognition on, Notifications on, Auto Lock on after 5 sec (not saved until Save Changes)">
+        <Icon name="refreshCw" size="1rem" /> Reset Defaults</button>
+      <button type="button" class="am-btn am-btn-primary st3-act" data-testid="st-save" disabled={!n || ctx.locked || dc.busy} onClick={dc.commit}>
+        <Icon name="check" size="1rem" strokeWidth={2.6} /> {dc.busy ? "Saving…" : "Save Changes"}</button>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ building blocks */
+
+function SCard({ cls, icon, title, sub, delay, ctx, right, children, id }: {
+  cls: string; icon: IconName; title: string; sub: string; delay: number; ctx: Ctx; right?: ComponentChildren; children: ComponentChildren; id?: string;
+}) {
+  return (
+    <Card label={title} class={`${cls} st2-card flex flex-col px-16 pt-10 pb-10`} delay={delay} id={id}>
       <div class="flex flex-wrap items-start justify-between gap-8">
         <div class="flex min-w-0 items-start gap-10">
           <Icon name={icon} size="1.6rem" strokeWidth={2} class="glow-icon mt-1 shrink-0 text-[#4aa8ff]" />
@@ -235,7 +496,7 @@ function Seg<T extends string>({ label, value, options, onChange, disabled, test
 
 /* ------------------------------------------------------------------ A. Access Control */
 
-function AccessCard({ ctx, onSave, onOverride, onLock }: {
+function DoorCard({ ctx, onSave, onOverride, onLock }: {
   ctx: Ctx; onSave: (key: string, label: string, c: Parameters<typeof api.updateAccessSettings>[0]) => void; onOverride: () => void; onLock: () => void;
 }) {
   const now = useClock().getTime();
@@ -256,27 +517,12 @@ function AccessCard({ ctx, onSave, onOverride, onLock }: {
     </span>
   );
   return (
-    <SCard cls="st2-access" icon="shieldCheck" title="Access Control" sub="Face recognition and door access" delay={60} ctx={ctx}>
-      <Row title={<span class="flex items-center gap-8 whitespace-nowrap"><Icon name="scanFace" size="1rem" class="text-(color:--text-muted)" />Face Recognition</span>} testid="st-face"
-        sub={a && !a.face_access_enabled ? "Off: recognised people wait for your approval" : undefined}>
-        <Toggle label="Face Recognition access" checked={!!a?.face_access_enabled} disabled={off} busy={ctx.busy === "face"}
-          onChange={(v) => onSave("face", `Face Recognition ${v ? "on" : "off"}`, { face_access_enabled: v })} />
-      </Row>
+    <SCard cls="st3-sub-card" icon="tabletDoor" title="Door & Manual Override" sub="Open the door by hand, lock it now" delay={0} ctx={ctx}>
       <Row title={<span class="flex items-center gap-8 whitespace-nowrap"><Icon name="lock" size="1rem" class="text-(color:--text-muted)" />Manual Override</span>} testid="st-override"
         sub={a && !a.manual_override_enabled ? "Off: nobody can open the door by hand" : undefined}>
         {doorChip}
         <Toggle label="Manual Override" checked={!!a?.manual_override_enabled} disabled={off} busy={ctx.busy === "manual"}
           onChange={(v) => onSave("manual", `Manual Override ${v ? "on" : "off"}`, { manual_override_enabled: v })} />
-      </Row>
-      <Row title={<span class="flex items-center gap-8 whitespace-nowrap"><Icon name="refreshCw" size="1rem" class="text-(color:--text-muted)" />Automatic Relock</span>} testid="st-relock"
-        sub={a && !a.auto_relock_enabled ? <span class="am-warn-text">Off: the door stays open until locked</span> : undefined}>
-        {a?.auto_relock_enabled && (
-          <Select label="Relock duration" testid="st-relock-seconds" value={String(a.relock_seconds)} disabled={off || ctx.busy === "secs"}
-            options={choices(RELOCK_CHOICES, a.relock_seconds).map((n) => ({ value: String(n), label: `${n} sec` }))}
-            onChange={(v) => onSave("secs", `relock after ${v} sec`, { relock_seconds: Number(v) })} />
-        )}
-        <Toggle label="Automatic Relock" checked={!!a?.auto_relock_enabled} disabled={off} busy={ctx.busy === "relock"}
-          onChange={(v) => onSave("relock", `Automatic Relock ${v ? "on" : "off"}`, { auto_relock_enabled: v })} />
       </Row>
     </SCard>
   );
@@ -284,7 +530,7 @@ function AccessCard({ ctx, onSave, onOverride, onLock }: {
 
 /* ------------------------------------------------------------------ B. Camera */
 
-function CameraCard({ ctx, onDevice }: { ctx: Ctx; onDevice: (label: string) => void }) {
+function CameraBody({ ctx, onDevice }: { ctx: Ctx; onDevice: (label: string) => void }) {
   const c = ctx.s?.camera;
   const connected = !!c?.status.active_sessions.length;
   const [devices, setDevices] = useState<{ id: string; label: string }[] | null>(null);
@@ -299,7 +545,8 @@ function CameraCard({ ctx, onDevice }: { ctx: Ctx; onDevice: (label: string) => 
   }, []);
   useEffect(() => { listDevices(); }, []);
   return (
-    <SCard cls="st2-camera" icon="camera" title="Camera" sub="Select your camera" delay={90} ctx={ctx}>
+    <div class="grid gap-10 text-12" data-testid="st-camera-dialog">
+      <p class="m-0 text-11 text-(color:--text-muted)">Live Monitoring opens this camera (saved in this browser; device names only mean something here).</p>
       <div class="flex items-center gap-8" data-testid="st-device">
         <Icon name="camera" size="1rem" class="shrink-0 text-(color:--text-muted)" />
         {devices && devices.length > 0 ? (
@@ -316,12 +563,17 @@ function CameraCard({ ctx, onDevice }: { ctx: Ctx; onDevice: (label: string) => 
           </select>
         ) : <span class="text-12 text-(color:--text-muted)">{devices === null ? "Looking for cameras…" : "No camera found in this browser"}</span>}
       </div>
-      <div class="mt-10 flex items-center gap-8 text-12" data-testid="st-camera-live">
+      <div class="flex items-center gap-8 text-12" data-testid="st-camera-status">
         <span class={`status-dot inline-block h-9 w-9 rounded-full ${!c ? "bg-hold text-hold" : connected ? "bg-ok text-ok" : "bg-bad text-bad"}`} />
         {!c ? <Unknown ctx={ctx} /> : connected ? "Camera Connected" : "Camera Disconnected"}
         {c && !connected && <span class="text-10 text-(color:--text-muted)">· Live Monitoring connects it</span>}
       </div>
-    </SCard>
+      <div class="flex justify-end gap-8">
+        <button type="button" class="am-btn am-btn-sm" onClick={() => void listDevices()}><Icon name="refreshCw" size="0.8rem" /> Find cameras</button>
+        <button type="button" class="am-btn am-btn-sm am-btn-primary" data-testid="st-camera-live-open" onClick={() => navigate("live-monitoring")}>
+          <Icon name="video" size="0.8rem" /> Open Live Monitoring</button>
+      </div>
+    </div>
   );
 }
 
@@ -381,7 +633,7 @@ function NotifyCard({ ctx, save, onConnect, onTested }: {
   };
   const off = !n || ctx.locked;
   return (
-    <SCard cls="st2-notify" icon="bell" title="Notifications" sub="Alerts by SMS and email" delay={120} ctx={ctx}
+    <SCard cls="st3-sub-card" id="st-notify-details" icon="bell" title="Notification details" sub="Your contact and the message type" delay={0} ctx={ctx}
       right={<Seg label="Notification method" testid="st-n-method" value={vMethod} disabled={off}
         options={[["sms", "SMS"], ["email", "Email"], ["both", "SMS + Email"]]} onChange={(v) => setMethod(v)} />}>
       <div class="st2-details grid gap-8" data-testid="st-notify-form">
@@ -432,30 +684,21 @@ const CATEGORIES: [CatKey, string][] = [
 
 function AlertsCard({ ctx, onSave }: { ctx: Ctx; onSave: (key: string, label: string, c: Partial<AlertPrefsDto>) => void }) {
   const p = ctx.s?.alerts;
-  const [open, setOpen] = useState(false);
   const off = !p || ctx.locked;
-  const on = CATEGORIES.filter(([k]) => p?.[k]).length;
   return (
-    <SCard cls="st2-alerts" icon="shieldAlert" title="Alert Preferences" sub="Choose what alerts you want" delay={150} ctx={ctx}>
-      <Row title={<span class="flex items-center gap-8"><Icon name="bell" size="1rem" class="text-(color:--text-muted)" />Security Alerts</span>} testid="st-alerts-main"
-        sub={!p ? <Unknown ctx={ctx} /> : p.alerts_enabled ? `${on} of ${CATEGORIES.length} alert types on` : "Off: events are still recorded in the app"}>
-        <button type="button" class="am-btn am-btn-sm shrink-0" aria-expanded={open} aria-controls="st-alert-types" data-testid="st-alerts-expand"
-          disabled={!p} onClick={() => setOpen((x) => !x)}>{open ? "Hide types" : "Alert types"}
-          <Icon name="chevronDown" size="0.75rem" class={`ml-4 transition-transform ${open ? "rotate-180" : ""}`} /></button>
-        <Toggle label="Security Alerts" checked={!!p?.alerts_enabled} disabled={off} busy={ctx.busy === "alerts_enabled"}
-          onChange={(v) => onSave("alerts_enabled", `Security Alerts ${v ? "on" : "off"}`, { alerts_enabled: v })} />
-      </Row>
-      {open && p ? (
-        <div id="st-alert-types" class="st2-types grid" data-testid="st-alert-types">
-          {CATEGORIES.map(([k, label]) => (
-            <Row key={k} title={<span class="whitespace-nowrap text-11">{label}</span>} testid={`st-${k}`}>
-              <Toggle label={`Alert: ${label}`} checked={!!p[k]} disabled={off || !p.alerts_enabled} busy={ctx.busy === k}
-                onChange={(v) => onSave(k, `${label} alerts ${v ? "on" : "off"}`, { [k]: v })} />
-            </Row>
-          ))}
-        </div>
-      ) : (
-        <p class="m-0 mt-2 text-11 text-(color:--text-muted)">Includes unknown faces, denied entries, repeated failed attempts, camera and system alerts.</p>
+    <SCard cls="st3-sub-card" icon="shieldAlert" title="Security event alerts" sub="Which events send a message" delay={0} ctx={ctx}>
+      {!p ? <Unknown ctx={ctx} /> : (
+        <>
+          {!p.alerts_enabled && <p class="m-0 text-11 am-warn-text" data-testid="st-alerts-off">Notifications are off (main page): no messages are sent.</p>}
+          <div id="st-alert-types" class="st2-types grid" data-testid="st-alert-types">
+            {CATEGORIES.map(([k, label]) => (
+              <Row key={k} title={<span class="text-11 leading-tight">{label}</span>} testid={`st-${k}`}>
+                <Toggle label={`Alert: ${label}`} checked={!!p[k]} disabled={off || !p.alerts_enabled} busy={ctx.busy === k}
+                  onChange={(v) => onSave(k, `${label} alerts ${v ? "on" : "off"}`, { [k]: v })} />
+              </Row>
+            ))}
+          </div>
+        </>
       )}
     </SCard>
   );
@@ -469,7 +712,7 @@ function AdminCard({ ctx }: { ctx: Ctx }) {
   const a = ctx.s?.admin;
   const token = !!getAdminToken();
   return (
-    <SCard cls="st2-admin" icon="users" title="Admin & Security" sub="Manage your profile and access" delay={180} ctx={ctx}>
+    <SCard cls="st3-sub-card" icon="users" title="Admin & Security" sub="Your profile and admin access" delay={0} ctx={ctx}>
       <Row title={<span class="flex items-center gap-8"><Icon name="users" size="1rem" class="text-(color:--text-muted)" />Homeowner Profile</span>} testid="st-profile"
         sub={!p ? <Unknown ctx={ctx} /> : p.name ? `${p.name}${p.home ? ` · ${p.home}` : ""}` : "Not set yet"}>
         <button type="button" class="am-btn am-btn-sm shrink-0" disabled={!p || ctx.locked} onClick={() => setOpen(true)} data-testid="st-profile-edit">
@@ -486,26 +729,16 @@ function AdminCard({ ctx }: { ctx: Ctx }) {
 
 /* ------------------------------------------------------------------ F. System */
 
-function SystemCard({ ctx, theme, onThemeChange }: { ctx: Ctx; theme: Theme; onThemeChange: (t: Theme) => void }) {
-  const [h, setH] = useState<HealthDto | null | undefined>(undefined);
-  const offline = !!ctx.error;
-  useEffect(() => {
-    // while the page already knows the backend is offline, the header's back-off does the checking
-    if (offline) { setH(null); return; }
-    const load = () => checkHealth(4000).then(setH);
-    load();
-    const t = window.setInterval(load, 10000);
-    return () => window.clearInterval(t);
-  }, [offline]);
+function SystemCard({ ctx, h, theme, onThemeChange }: { ctx: Ctx; h: HealthDto | null | undefined; theme: Theme; onThemeChange: (t: Theme) => void }) {
   const backend = h === undefined ? null : !!h;
   const database = h ? h.database !== false : h === null ? false : null;
   const allOk = backend && database && h?.recognition?.ready;
   const overall = backend === null ? "Checking…" : !backend ? "Backend offline" : !database ? "Database problem" : allOk ? "All Systems OK"
     : "Face recognition not running";
   return (
-    <SCard cls="st2-system" icon="settings" title="System" sub="Theme and status" delay={210} ctx={{ ...ctx, error: null }}
+    <SCard cls="st3-sub-card" icon="settings" title="Theme & system" sub="Appearance and component status" delay={0} ctx={{ ...ctx, error: null }}
       right={<span class={`flex shrink-0 items-center gap-6 text-12 font-semibold ${allOk ? "text-ok" : backend === false || database === false ? "text-bad" : "am-warn-text"}`}
-        data-testid="st-overall"><Icon name={allOk ? "circleCheck" : "circleAlert"} size="1rem" /> {overall}</span>}>
+        data-testid="st-sys-overall"><Icon name={allOk ? "circleCheck" : "circleAlert"} size="1rem" /> {overall}</span>}>
       <div class="flex flex-wrap items-center gap-10">
         <span class="flex items-center gap-8 text-12"><Icon name="sun" size="1rem" class="text-(color:--text-muted)" />Theme:</span>
         <span data-testid="st-theme"><Seg label="Theme" value={theme} options={[["dark", "Dark"], ["light", "Light"]]} onChange={onThemeChange} /></span>
@@ -525,25 +758,26 @@ const UNCERTAIN_CHOICES = [0.25, 0.3, 0.35, 0.4, 0.45, 0.5];
 const HOLD_CHOICES = [30, 60, 120, 300, 600, 1800];
 const RETENTION_CHOICES = [7, 14, 30, 60, 90, 180, 365];
 
-function Advanced({ ctx, open, onToggle, focusConnect, save, onSaveAlerts, onSystem, onBackup, onRestore }: {
-  ctx: Ctx; open: boolean; onToggle: () => void; focusConnect: number; save: Save;
+function Advanced({ ctx, open, onToggle, focusConnect, save, onSaveAlerts, onSystem, onBackup, onRestore, extra }: {
+  ctx: Ctx; open: boolean; onToggle: () => void; focusConnect: number; save: Save; extra: ComponentChildren;
   onSaveAlerts: (key: string, label: string, c: Partial<AlertPrefsDto>) => void;
   onSystem: (key: string, label: string, changes: Partial<Record<SystemSettingKey, number>>) => void;
   onBackup: () => void; onRestore: (file: File | null) => void;
 }) {
   const ref = useRef<HTMLElement>(null);
   useEffect(() => {
-    if (open && focusConnect) setTimeout(() => ref.current?.querySelector("#st-connect")?.scrollIntoView({ block: "start", behavior: "smooth" }), 50);
+    if (open && focusConnect) setTimeout(() => ref.current?.querySelector("#st-notify-details")?.scrollIntoView({ block: "start", behavior: "smooth" }), 50);
   }, [focusConnect, open]);
   return (
-    <section aria-label="Advanced Settings" class={`st2-advanced glass-card rise-in ${open ? "st2-advanced-open" : ""}`} style={{ "--d": "240ms" }} ref={ref}>
+    <section aria-label="More settings" class={`st2-advanced glass-card rise-in ${open ? "st2-advanced-open" : ""}`} style={{ "--d": "240ms" }} ref={ref}>
       <button type="button" class="st2-adv-toggle flex w-full cursor-pointer items-center gap-10 border-0 bg-transparent px-16 py-7 text-left text-13 font-semibold"
         aria-expanded={open} aria-controls="st-advanced-body" data-testid="st-advanced-toggle" onClick={onToggle}>
-        <Icon name="chevronDown" size="1rem" class={`transition-transform ${open ? "rotate-180" : ""}`} /> Advanced Settings
-        {!open && <span class="st2-adv-hint truncate text-11 font-normal text-(color:--text-muted)">Recognition, HOLD, snapshots, backup, notification service, AI</span>}
+        <Icon name="chevronDown" size="1rem" class={`shrink-0 transition-transform ${open ? "rotate-180" : ""}`} /> <span class="shrink-0 whitespace-nowrap">More settings</span>
+        {!open && <span class="st2-adv-hint truncate text-11 font-normal text-(color:--text-muted)">Manual override, notification details and SMS / Email service, alert types, profile and admin, theme, thresholds, HOLD, backup, AI</span>}
       </button>
       {open && (
         <div id="st-advanced-body" class="st2-adv-grid grid gap-12 px-16 pb-14" data-testid="st-advanced">
+          {extra}
           <div class="grid min-w-0 content-start gap-12">
             <AdvSystem ctx={ctx} onSystem={onSystem} onBackup={onBackup} onRestore={onRestore} />
             <MoreAlerts ctx={ctx} onSave={onSaveAlerts} />

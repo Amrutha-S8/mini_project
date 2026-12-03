@@ -45,14 +45,26 @@ const clearToasts = async () => {
   for (const b of await page.locator(".am-toast button[aria-label=Dismiss]").all()) await b.click().catch(() => {});
 };
 const methodShown = async () => (await tid("st-n-method").locator("[aria-checked=true]").textContent())?.trim();
-const cardsText = async () => (await page.locator(".st2-card").allTextContents()).join(" ");
+const cardsText = async () => (await page.locator(".st3-status, .st3-card, .st2-card").allTextContents()).join(" ");
+const closeAdvanced = async () => {
+  if ((await tid("st-advanced-toggle").getAttribute("aria-expanded")) === "true") await tid("st-advanced-toggle").click();
+  await settle(900);
+};
 const openAdvanced = async () => {
   if ((await tid("st-advanced-toggle").getAttribute("aria-expanded")) !== "true") await tid("st-advanced-toggle").click();
   await settle(1200);
 };
-const openTypes = async () => {
-  if ((await tid("st-alerts-expand").getAttribute("aria-expanded")) !== "true") await tid("st-alerts-expand").click();
-  await settle(300);
+/** main-page cards (Face Recognition, Notifications, Auto Lock) stage a change; Save Changes sends it to the backend */
+const saveChanges = async () => {
+  await tid("st-save").click();
+  await settle(1300);
+};
+const unsaved = async () => Number(((await ttext("st-unsaved")).match(/^(\d+) unsaved/) ?? [0, 0])[1]);
+const withCamera = async (fn) => {
+  await tid("st-camera-open").click();
+  await tid("st-camera-dialog").waitFor({ timeout: 3000 }).catch(() => {});
+  await settle(400);
+  try { return await fn(); } finally { await page.keyboard.press("Escape"); await settle(400); }
 };
 /** layout at the current window: no card scrolls inside, nothing is cut off, the page needs no scrollbar */
 const layout = () => page.evaluate(() => {
@@ -61,7 +73,7 @@ const layout = () => page.evaluate(() => {
     const cs = getComputedStyle(el);
     if (/(auto|scroll)/.test(cs.overflowY) && el.scrollHeight > el.clientHeight + 1) bad.push(`inner scroll ${String(el.className).slice(0, 30)}`);
   }
-  for (const c of document.querySelectorAll(".st2-card")) {
+  for (const c of document.querySelectorAll(".st2-card, .st3-card, .st3-status")) {
     const r = c.getBoundingClientRect();
     for (const k of c.querySelectorAll("button, input, select")) {
       const q = k.getBoundingClientRect();
@@ -78,8 +90,12 @@ await settle(3000);
 if (mode === "offline") {
   await snap("settings-offline");
   check("Header says Backend Offline", (await ttext("backend-status")) === "Backend Offline");
+  check("Status banner says the backend is offline, not Active", /Backend offline/.test(await ttext("st-overall")) && !/Active/.test(await ttext("st-chip-recognition")), await ttext("st-overall"));
+  const mainOff = await page.locator(".st3-card").allTextContents();
+  check("Every main card says the backend is offline", mainOff.length === 4 && mainOff.filter((t) => /Backend offline/.test(t)).length === 3 && (await tid("st-save").isDisabled()) && (await tid("st-reset").isDisabled()), mainOff.join(" | "));
+  await openAdvanced();
   const chips = await page.locator(".st2-card .am-chip-warn").count();
-  check("Every settings section says the backend is offline", chips === 5 && /Backend offline/.test(await ttext("st-overall")) && /Backend offline/.test(await ttext("st-system")), `${chips} chips`);
+  check("Every More settings section says the backend is offline", chips === 4 && /Backend offline/.test(await ttext("st-system")), `${chips} chips`);
   const sws = await page.getByRole("switch").evaluateAll((xs) => xs.map((x) => [x.disabled, x.getAttribute("aria-checked")]));
   check("No switch can be used or is shown as on", sws.length >= 4 && sws.every(([d, c]) => d && c === "false"), JSON.stringify(sws));
   check("No saved value is shown; plain offline message", (await tid("st-relock-seconds").count()) === 0 && /Backend offline/.test(await ttext("st-basis"))
@@ -103,14 +119,15 @@ if (mode === "offline") {
   await snap("settings-no-admin-token");
   const v = await apiGet("/api/settings");
   check("Backend reports no admin token", v.admin.admin_token_set === false);
+  await openAdvanced();
   check("Admin Access says this laptop has full access", /Full access/.test(await ttext("st-local")), await ttext("st-local"));
-  const sws = await page.getByRole("switch").evaluateAll((xs) => xs.map((x) => x.disabled));
-  check("Every switch is usable on this laptop", sws.length === 4 && sws.every((x) => !x), JSON.stringify(sws));
+  const sws = await Promise.all(["Face Recognition access", "Security Alerts", "Automatic Relock", "Manual Override"].map((n) => sw(n).isDisabled()));
+  check("Every switch is usable on this laptop", sws.every((x) => !x), JSON.stringify(sws));
   await sw("Automatic Relock").click();
-  await settle(900);
+  await saveChanges();
   check("A change saves without any token", (await apiGet("/api/settings")).access.auto_relock_enabled === false && (await page.locator("#am-token").count()) === 0);
   await sw("Automatic Relock").click();
-  await settle(900);
+  await saveChanges();
 } else if (mode === "msg91") {
   const dir = process.env.SHS_TEST_DIR;
   const outbox = () => (existsSync(`${dir}/outbox.jsonl`) ? readFileSync(`${dir}/outbox.jsonl`, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
@@ -124,6 +141,10 @@ if (mode === "offline") {
   }
   const AUTHKEY = `fakeauthkey${Math.random().toString(36).slice(2, 14)}`;
   const PASSWORD = `app-pass-${Math.random().toString(36).slice(2, 12)}`;
+  check("Notifications card: service not connected, Configure link", /Service not connected/.test(await ttext("st-n-summary")) && (await tid("st-notify-configure").count()) === 1, await ttext("st-n-summary"));
+  await tid("st-notify-configure").click();
+  await settle(1300);
+  check("Configure opens More settings at the notification details", (await tid("st-advanced-toggle").getAttribute("aria-expanded")) === "true" && (await page.locator("#st-notify-details").isVisible()));
   check("Before connecting: one plain line and a Connect Service link",
     /Notification service needs to be connected\./.test(await ttext("st-n-status")) && (await tid("st-n-connect").count()) === 1 && (await tid("st-n-test").isDisabled()));
   // your details: SMS + Email
@@ -158,7 +179,8 @@ if (mode === "offline") {
   const hook = await ttext("st-c-webhook");
   const url = (hook.match(/https:\/\/\S+/) ?? [""])[0];
   check("Delivery webhook URL shown for the MSG91 panel", /\/api\/notifications\/msg91-dlr\/\S{20,}/.test(url), hook);
-  check("Main card: connected, Connect Service gone", /Connected\. Send a test message/.test(await ttext("st-n-status")) && (await tid("st-n-connect").count()) === 0, await ttext("st-n-status"));
+  check("Details card: connected, Connect Service gone", /Connected\. Send a test message/.test(await ttext("st-n-status")) && (await tid("st-n-connect").count()) === 0, await ttext("st-n-status"));
+  check("Notifications card: SMS + Email connected", /SMS \+ Email · connected/.test(await ttext("st-n-summary")), await ttext("st-n-summary"));
   await tid("st-c-check-email").click();
   await settle(900);
   check("Check email server logs in without sending", /Email server OK/.test(await ttext("st-c-check")) && outbox().length === 0, await ttext("st-c-check"));
@@ -204,7 +226,8 @@ if (mode === "offline") {
   await settle(5500);
   hist = await tid("st-c-history").locator("li").evaluateAll((xs) => xs.map((x) => x.dataset.status));
   check("History shows Failed", hist[0] === "failed", hist.join(","));
-  check("Main card: the last message was refused", /last message was refused/.test(await ttext("st-n-status")), await ttext("st-n-status"));
+  check("Details card: the last message was refused", /last message was refused/.test(await ttext("st-n-status")), await ttext("st-n-status"));
+  check("Notifications card: last message refused", /last message refused/.test(await ttext("st-n-summary")), await ttext("st-n-summary"));
   rmSync(`${dir}/fail_sms`);
   await snap("m3-failed");
   const html = await page.content();
@@ -212,6 +235,7 @@ if (mode === "offline") {
   // reload: details and method come back
   await page.reload({ waitUntil: "load" });
   await settle(3000);
+  await openAdvanced();
   check("After a reload: saved name, phone, email and method", (await page.locator("#st-n-name").inputValue()) === "Asha Rao" && (await page.locator("#st-n-phone").inputValue()) === "+919812345678"
     && (await page.locator("#st-n-email").inputValue()) === "asha@example.com" && (await methodShown()) === "SMS");
 } else {
@@ -219,9 +243,19 @@ if (mode === "offline") {
   check("Settings is highlighted in the sidebar", (await text('nav a[aria-current="page"]')) === "Settings");
   check("Header says System Online with the backend running", (await ttext("backend-status")).replace(" · recognition off", "") === "System Online");
   await snap("01-settings");
-  const titles = await page.locator(".st2-card h2").allTextContents();
-  check("Six sections in order", JSON.stringify(titles) === JSON.stringify(["Access Control", "Camera", "Notifications", "Alert Preferences", "Admin & Security", "System"]), titles.join(","));
-  check("Advanced Settings collapsed by default", (await tid("st-advanced-toggle").getAttribute("aria-expanded")) === "false" && (await tid("st-advanced").count()) === 0);
+  const titles = await page.locator(".st3-card h2").allTextContents();
+  check("Status banner, then four cards in order", (await page.locator(".st3-status").count()) === 1
+    && JSON.stringify(titles) === JSON.stringify(["Face Recognition", "Camera Settings", "Notifications", "Auto Lock"]), titles.join(","));
+  check("Reset Defaults and Save Changes at the bottom, nothing unsaved", (await tid("st-reset").isEnabled()) && (await tid("st-save").isDisabled()) && (await unsaved()) === 0);
+  check("More settings collapsed by default", (await tid("st-advanced-toggle").getAttribute("aria-expanded")) === "false" && (await tid("st-advanced").count()) === 0);
+  const h0 = await apiGet("/api/health");
+  const v0 = await apiGet("/api/settings");
+  const ready0 = !!h0.recognition?.ready && !!v0.camera.vision.ready;
+  check("Status banner: Active only when the face models are loaded", ready0
+    ? /Active|Test double/.test(await ttext("st-chip-recognition"))
+    : /Not running/.test(await ttext("st-chip-recognition")) && /Face recognition is not running/.test(await ttext("st-overall")) && !/Active/.test(await ttext("st-overall")),
+    `ready=${ready0} chip=${await ttext("st-chip-recognition")} banner=${await ttext("st-overall")}`);
+  check("Face Recognition card shows the real engine status", ready0 ? /Engine running/.test(await ttext("st-face-engine")) : /Engine not running/.test(await ttext("st-face-engine")), await ttext("st-face-engine"));
   let lay = await layout();
   check("1366x768: everything fits, no inner scrollbars, nothing cut off", lay.bad.length === 0 && lay.over <= 0, JSON.stringify(lay));
   const main = await cardsText();
@@ -230,7 +264,7 @@ if (mode === "offline") {
   // ---------------------------------------------------------------- shown values = saved values
   let v = await apiGet("/api/settings");
   const shownMatches = async (v) => {
-    await openTypes();
+    await openAdvanced();
     const got = {
       face: await checked("Face Recognition access"), manual: await checked("Manual Override"), relock: await checked("Automatic Relock"),
       secs: v.access.auto_relock_enabled ? Number(await tid("st-relock-seconds").inputValue()) : null,
@@ -249,9 +283,9 @@ if (mode === "offline") {
   };
   check("Every control shows the saved backend value", ...(await shownMatches(v)));
   lay = await layout();
-  check("Alert types expanded: still fits without inner scrollbars", lay.bad.length === 0 && lay.over <= 0, JSON.stringify(lay));
-  await snap("02-alert-types");
-  check("Relock choices are 5 / 10 / 30 / 60 sec", (await tid("st-relock-seconds").locator("option").allTextContents()).join(",").startsWith("5 sec,10 sec,30 sec,60 sec"));
+  check("More settings open: no inner scrollbars, nothing cut off", lay.bad.length === 0, JSON.stringify(lay));
+  await snap("02-more-settings");
+  check("Relock choices are 5 / 10 / 30 sec / 1 min", (await tid("st-relock-seconds").locator("option").allTextContents()).join(",").startsWith("5 sec,10 sec,30 sec,1 min"));
   check("Notifications: missing service shown as one plain line with Connect Service",
     (await ttext("st-n-status")).startsWith("Notification service needs to be connected.") && (await tid("st-n-connect").count()) === 1 && (await tid("st-n-test").isDisabled()), await ttext("st-n-status"));
   check("Phone field starts with +91", (await page.locator("#st-n-phone").inputValue()).startsWith("+91"));
@@ -259,19 +293,27 @@ if (mode === "offline") {
   // ---------------------------------------------------------------- change on this laptop: no token prompt
   check("Admin Access: this laptop has full access", /Full access/.test(await ttext("st-local")));
   await sw("Face Recognition access").click();
+  await settle(500);
+  check("A main-card switch is staged: shown as unsaved, backend unchanged", (await unsaved()) === 1 && (await tid("st-save").isEnabled())
+    && (await apiGet("/api/settings")).access.face_access_enabled === true && !(await checked("Face Recognition access")), await ttext("st-unsaved"));
+  await sw("Face Recognition access").click();
+  await settle(300);
+  check("Switching back clears the unsaved change", (await unsaved()) === 0 && (await tid("st-save").isDisabled()));
+  await sw("Face Recognition access").click();
+  await tid("st-save").click();
   const promptShown = await page.locator("#am-token").waitFor({ state: "visible", timeout: 2500 }).then(() => true, () => false);
   await settle(800);
   v = await apiGet("/api/settings");
-  check("A change on this laptop saves without asking for the token", !promptShown && v.access.face_access_enabled === false && !(await checked("Face Recognition access")), `prompt=${promptShown}`);
+  check("Save Changes on this laptop saves without asking for the token", !promptShown && v.access.face_access_enabled === false && !(await checked("Face Recognition access")) && (await unsaved()) === 0, `prompt=${promptShown}`);
   check("Success message names the change", /Saved: Face Recognition off/.test(await toastText()), await toastText());
   check("Face Recognition off explains the HOLD", /wait for your approval/.test(await ttext("st-face")));
   await clearToasts();
   await sw("Face Recognition access").click();
-  await settle(900);
+  await saveChanges();
 
   // ---------------------------------------------------------------- access control
   await tid("st-relock-seconds").selectOption("30");
-  await settle(900);
+  await saveChanges();
   await sw("Manual Override").click();
   await settle(900);
   v = await apiGet("/api/settings");
@@ -280,11 +322,33 @@ if (mode === "offline") {
   await sw("Manual Override").click();
   await settle(900);
   await sw("Automatic Relock").click();
-  await settle(900);
-  check("Automatic Relock off hides the duration and warns", (await apiGet("/api/settings")).access.auto_relock_enabled === false && (await tid("st-relock-seconds").count()) === 0
+  await saveChanges();
+  check("Automatic Relock off: duration locked and a warning", (await apiGet("/api/settings")).access.auto_relock_enabled === false && (await tid("st-relock-seconds").isDisabled())
     && /stays open/.test(await ttext("st-relock")));
   await sw("Automatic Relock").click();
-  await settle(900);
+  await saveChanges();
+
+  // ---------------------------------------------------------------- Reset Defaults (staged) + Save Changes
+  await sw("Face Recognition access").click();
+  await saveChanges();
+  await clearToasts();
+  await tid("st-reset").click();
+  await settle(500);
+  v = await apiGet("/api/settings");
+  check("Reset Defaults stages the defaults without saving", (await unsaved()) === 2 && (await checked("Face Recognition access")) && (await tid("st-relock-seconds").inputValue()) === "5"
+    && v.access.face_access_enabled === false && v.access.relock_seconds === 30, `${await ttext("st-unsaved")} ${JSON.stringify(v.access)}`);
+  await page.reload({ waitUntil: "load" });
+  await settle(3000);
+  check("A reload drops unsaved changes and shows the saved values", (await unsaved()) === 0 && !(await checked("Face Recognition access")) && (await tid("st-relock-seconds").inputValue()) === "30");
+  await tid("st-reset").click();
+  await saveChanges();
+  v = await apiGet("/api/settings");
+  check("Reset Defaults + Save Changes saves the defaults", v.access.face_access_enabled === true && v.access.auto_relock_enabled === true && v.access.relock_seconds === 5 && v.alerts.alerts_enabled === true
+    && /Saved: .*Face Recognition on.*relock after 5 sec/.test(await toastText()), `${JSON.stringify(v.access)} ${await toastText()}`);
+  await tid("st-relock-seconds").selectOption("30");
+  await saveChanges();
+  await clearToasts();
+  await openAdvanced();
 
   // manual override: AccessEngine records it and unlocks; Lock now locks
   const before = (await apiGet("/api/access/decisions?limit=50")).items.length;
@@ -295,9 +359,11 @@ if (mode === "offline") {
   const dec = (await apiGet("/api/access/decisions?limit=50")).items;
   check("Unlock now: AccessEngine records a MANUAL ALLOW, then the door unlocks", dec.length === before + 1 && dec[0].kind === "MANUAL" && dec[0].outcome === "ALLOW"
     && (await apiGet("/api/door")).state === "UNLOCKED" && (await ttext("st-door-state")) === "UNLOCKED" && /\d+ s/.test(await ttext("st-door-relock")));
+  await closeAdvanced();
   lay = await layout();
   check("Door unlocked: the page still fits", lay.bad.length === 0 && lay.over <= 0, JSON.stringify(lay));
   await snap("02b-door-unlocked");
+  await openAdvanced();
   await page.getByRole("button", { name: "Lock now", exact: true }).click();
   await settle(1200);
   check("Lock now locks the virtual door", (await apiGet("/api/door")).state === "LOCKED" && (await ttext("st-door-state")) === "LOCKED");
@@ -308,12 +374,12 @@ if (mode === "offline") {
   await settle(800);
   check("Entry Denied alerts off saved", (await apiGet("/api/settings")).alerts.notify_access_denied === false);
   await sw("Security Alerts").click();
-  await settle(900);
+  await saveChanges();
   v = await apiGet("/api/settings");
   check("Security Alerts off: saved, types locked, events still recorded", v.alerts.alerts_enabled === false && (await sw("Alert: Unknown Face Detected").isDisabled())
     && /still recorded/.test(await ttext("st-alerts-main")));
   await sw("Security Alerts").click();
-  await settle(900);
+  await saveChanges();
   await sw("Alert: Entry Denied").click();
   await settle(800);
 
@@ -341,23 +407,28 @@ if (mode === "offline") {
   check("Sidebar shows the saved name", /Ravi Kumar/.test(await text("aside, .sidebar")), await text("aside, .sidebar"));
 
   // ---------------------------------------------------------------- camera
-  const devs = await tid("st-device-select").locator("option").allTextContents();
-  check("Camera devices listed from this browser", devs.length >= 2 && devs[0] === "Default Camera", devs.join(" | "));
-  if (devs.length >= 2) {
-    await tid("st-device-select").selectOption({ index: 1 });
-    await settle(400);
-  }
+  const devs = await withCamera(async () => {
+    const d = await tid("st-device-select").locator("option").allTextContents();
+    if (d.length >= 2) {
+      await tid("st-device-select").selectOption({ index: 1 });
+      await settle(400);
+    }
+    await snap("02c-camera-dialog");
+    return d;
+  });
+  check("Camera Open shows the devices from this browser", devs.length >= 2 && devs[0] === "Default Camera", devs.join(" | "));
+  check("Camera dialog closes", (await tid("st-camera-dialog").count()) === 0);
   check("Camera choice saved in this browser", !!(await page.evaluate(() => localStorage.getItem("shs-camera-device"))));
-  check("Camera shows Disconnected while no camera streams", /Camera Disconnected/.test(await ttext("st-camera-live")));
+  check("Camera shows Disconnected while no camera streams", /Disconnected/.test(await ttext("st-camera-live")));
   const cam = await context.newPage();
   await cam.goto(`${base}/#/live-monitoring`, { waitUntil: "load" });
   await cam.waitForTimeout(6000);
   await settle(5500); // Settings refreshes every 5 s
-  check("Camera shows Connected while Live Monitoring streams (from the backend session)", /Camera Connected/.test(await ttext("st-camera-live")), await ttext("st-camera-live"));
+  check("Camera shows Connected while Live Monitoring streams (from the backend session)", /Connected/.test((await ttext("st-camera-live")).replace("Disconnected", "")), await ttext("st-camera-live"));
   await snap("03-camera-connected");
   await cam.close();
   await settle(7000);
-  check("Camera shows Disconnected after the camera stops", /Camera Disconnected/.test(await ttext("st-camera-live")), await ttext("st-camera-live"));
+  check("Camera shows Disconnected after the camera stops", /Disconnected/.test(await ttext("st-camera-live")), await ttext("st-camera-live"));
 
   // ---------------------------------------------------------------- admin & security, system
   await tid("st-profile-edit").click();
@@ -370,14 +441,16 @@ if (mode === "offline") {
   check("Profile saved and shown", (await apiGet("/api/profile")).home === "Rao Villa" && /Ravi Kumar · Rao Villa/.test(await ttext("st-profile")), await ttext("st-profile"));
   check("System: backend and database connected", /Backend connected/.test(await ttext("st-system")) && /Database connected/.test(await ttext("st-system")));
   const h = await apiGet("/api/health");
-  check("System overall status follows /api/health", (await ttext("st-overall")).includes(h.recognition?.ready ? "All Systems OK" : "Face recognition not running"), await ttext("st-overall"));
+  check("System overall status follows /api/health", h.recognition?.ready ? !/not running/.test(await ttext("st-overall")) : /Face recognition is not running/.test(await ttext("st-overall")), await ttext("st-overall"));
   await tid("st-theme").getByRole("radio", { name: "Light" }).click();
   await settle(800);
   check("Theme switch applies and is saved in this browser",
     (await page.evaluate(() => document.documentElement.dataset.theme)) === "light" && (await page.evaluate(() => localStorage.getItem("shs-theme"))) === "light");
+  await closeAdvanced();
   lay = await layout();
   check("Light theme: fits too", lay.bad.length === 0 && lay.over <= 0, JSON.stringify(lay));
   await snap("04-light-theme");
+  await openAdvanced();
   await tid("st-theme").getByRole("radio", { name: "Dark" }).click();
   await settle(600);
 
@@ -386,7 +459,7 @@ if (mode === "offline") {
   await openAdvanced();
   v = await apiGet("/api/settings");
   const sysSel = (k) => tid(`st-sys-${k}-select`).inputValue();
-  check("Advanced: thresholds, HOLD timeout and retention from the backend",
+  check("More settings: thresholds, HOLD timeout and retention from the backend",
     Number(await sysSel("recognized_at_similarity")) === v.system.recognized_at_similarity && Number(await sysSel("unknown_below_similarity")) === v.system.unknown_below_similarity
     && Number(await sysSel("hold_timeout_s")) === v.system.hold_timeout_s && Number(await sysSel("snapshot_retention_days")) === v.system.snapshot_retention_days);
   await tid("st-sys-hold_timeout_s-select").selectOption("120");
@@ -421,7 +494,7 @@ if (mode === "offline") {
   // phone layout
   await page.setViewportSize({ width: 390, height: 844 });
   await settle(800);
-  const mob = await page.evaluate(() => ({ x: document.documentElement.scrollWidth - innerWidth, cards: [...document.querySelectorAll(".st2-card")].map((c) => Math.round(c.getBoundingClientRect().width)) }));
+  const mob = await page.evaluate(() => ({ x: document.documentElement.scrollWidth - innerWidth, cards: [...document.querySelectorAll(".st3-card")].map((c) => Math.round(c.getBoundingClientRect().width)) }));
   check("Phone (390 px): one column, no sideways scrolling", mob.x <= 0 && mob.cards.every((w) => w === mob.cards[0]) && (await layout()).bad.length === 0, JSON.stringify(mob));
   await page.screenshot({ path: `${out}/06-phone.png`, fullPage: true });
   await page.setViewportSize({ width: 1366, height: 768 });

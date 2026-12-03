@@ -213,20 +213,26 @@ await page.locator("nav a", { hasText: "Settings" }).click();
 await page.waitForTimeout(1500);
 const s0 = await apiGet("/api/access/settings");
 await page.locator('[data-testid="st-relock-seconds"]').selectOption("10");
-await page.waitForTimeout(800);
 await page.getByRole("switch", { name: "Face Recognition access", exact: true }).click();
-await page.waitForTimeout(800);
+await page.waitForTimeout(300);
+const s0b = await apiGet("/api/access/settings");
+await page.locator('[data-testid="st-save"]').click(); // main-page cards are saved with Save Changes
+await page.waitForTimeout(1200);
 const s1 = await apiGet("/api/access/settings");
-const faceOffText = await page.locator(".st2-access").textContent();
+const faceOffText = await page.locator(".st3-face").textContent();
 await page.getByRole("switch", { name: "Face Recognition access", exact: true }).click();
-await page.waitForTimeout(800);
+await page.locator('[data-testid="st-save"]').click(); // main-page cards are saved with Save Changes
+await page.waitForTimeout(1200);
 const s2 = await apiGet("/api/access/settings");
+check("Main-card changes wait for Save Changes", s0b.relock_seconds === s0.relock_seconds && s0b.face_access_enabled === s0.face_access_enabled, JSON.stringify(s0b));
 check("Auto Lock seconds saved in backend", s0.relock_seconds === 5 && s1.relock_seconds === 10 && (await apiGet("/api/door")).relock_seconds === 10, `${s0.relock_seconds} -> ${s1.relock_seconds}`);
 check("Face Recognition switch saved in backend (off, then on)", s1.face_access_enabled === false && s2.face_access_enabled === true && /wait for your approval/.test(faceOffText));
 const settingEvents = (await apiGet("/api/events?type=settings&limit=10")).items.length;
 check("Setting changes are logged as events", settingEvents >= 3, `${settingEvents} settings events`);
 
-// manual override: unlock now
+// manual override: unlock now (More settings)
+await page.locator('[data-testid="st-advanced-toggle"]').click();
+await page.waitForTimeout(1200);
 await page.getByRole("button", { name: "Unlock now…" }).click();
 await page.locator("#am-note").fill("browser test of manual override");
 await snap("manual-override-dialog");

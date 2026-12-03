@@ -107,9 +107,11 @@ await snap("dashboard-after");
 await go("Settings", 3500);
 const before = (await api("/api/settings")).access.face_access_enabled;
 await page.getByRole("switch", { name: "Face Recognition access" }).click();
+await page.locator('[data-testid="st-save"]').click(); // main-page cards are saved with Save Changes
 await page.waitForTimeout(1500);
 check("Settings: a switch change is saved in the backend", (await api("/api/settings")).access.face_access_enabled === !before);
 await page.getByRole("switch", { name: "Face Recognition access" }).click();
+await page.locator('[data-testid="st-save"]').click(); // main-page cards are saved with Save Changes
 await page.waitForTimeout(1500);
 check("Settings: switching back is saved too", (await api("/api/settings")).access.face_access_enabled === before);
 const evs = (await api("/api/events?type=settings&limit=10")).items;

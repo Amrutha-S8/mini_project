@@ -58,13 +58,19 @@ await page.waitForTimeout(3500);
 const header = () => page.locator('[data-testid="backend-status"]').innerText();
 check("Header says System Online", (await header()).replace(" · recognition off", "") === "System Online", await header());
 check("Settings load from the backend (no offline notice)", (await page.locator('[data-testid="st-basis"]').count()) === 0 && (await page.locator('[data-testid="st-relock-seconds"]').count()) === 1);
-// show everything: the alert types and Advanced Settings (both collapsed by default)
+// show everything: More settings (collapsed by default)
 const expandAll = async () => {
-  for (const id of ["st-alerts-expand", "st-advanced-toggle"]) {
-    const b = page.locator(`[data-testid="${id}"]`);
-    if ((await b.getAttribute("aria-expanded")) !== "true") await b.click();
-  }
+  const b = page.locator('[data-testid="st-advanced-toggle"]');
+  if ((await b.getAttribute("aria-expanded")) !== "true") await b.click();
   await page.waitForTimeout(1500);
+};
+// the main-page cards stage a change: Save Changes sends it (More settings save at once)
+const saveIfStaged = async () => {
+  const b = page.locator('[data-testid="st-save"]');
+  if (!(await b.isEnabled())) return true;
+  await b.click();
+  await page.waitForTimeout(1300);
+  return /^Cards above/.test(await page.locator('[data-testid="st-unsaved"]').innerText());
 };
 await expandAll();
 check("No admin token prompt on this laptop", (await page.locator("#am-token").count()) === 0);
@@ -78,6 +84,7 @@ const pick = async (testid) => {
   const next = opts.find((o) => o !== cur);
   await sel.selectOption(next, { timeout: 5000 });
   await page.waitForTimeout(900);
+  if (!(await saveIfStaged())) return [testid, next, "not saved"];
   return [testid, next, await sel.inputValue()];
 };
 const picked = [];
@@ -104,14 +111,16 @@ for (let i = 0; i < count; i++) {
   if (await s.isDisabled()) { check(`Switch "${label}" is usable`, false, "disabled"); continue; }
   await s.click({ timeout: 5000 });
   await page.waitForTimeout(900);
+  const ok = await saveIfStaged();
   const now = (await s.getAttribute("aria-checked")) === "true";
   labels.push(`${label}:${was}->${now}`);
-  check(`Switch "${label}" changes and saves`, now === !was, `${was} -> ${now}`);
+  check(`Switch "${label}" changes and saves`, ok && now === !was, `${was} -> ${now} saved=${ok}`);
 }
 {
   const s = page.getByRole("switch", { name: "Security Alerts", exact: true });
   await s.click();
   await page.waitForTimeout(900);
+  await saveIfStaged();
   check(`Switch "Security Alerts" changes and saves`, (await s.getAttribute("aria-checked")) === "false" && (await api("/api/settings")).alerts.alerts_enabled === false);
 }
 const saved = await api("/api/settings");

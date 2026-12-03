@@ -43,6 +43,8 @@ const toasts = async () => (await page.locator(".am-toast").allInnerTexts()).joi
 try {
   await page.goto(`${base}/#/settings`, { waitUntil: "load" });
   await sleep(2500);
+  await tid("st-notify-configure").click(); // Notifications card -> More settings, notification details
+  await sleep(1300);
   check("Not connected: one plain line, Send Test off", /^Notification service needs to be connected\./.test(await tid("st-n-status").innerText()) && (await tid("st-n-test").isDisabled()));
   await page.locator("#st-n-name").fill("Asha");
   await page.locator("#st-n-phone").fill("9812345678");
@@ -90,6 +92,8 @@ try {
   be = await startBackend();
   await page.goto(`${base}/#/settings`, { waitUntil: "load" });
   await sleep(3000);
+  if ((await tid("st-advanced-toggle").getAttribute("aria-expanded")) !== "true") await tid("st-advanced-toggle").click();
+  await sleep(1300);
   check("After a restart: service still connected, details kept", !/needs to be connected/.test(await tid("st-n-status").innerText())
     && (await page.locator("#st-n-phone").inputValue()) === "+919812345678" && (await tid("st-n-method").locator("[aria-checked=true]").innerText()) === "SMS + Email");
   const after = await (await fetch(base + "/api/notifications/config")).json();

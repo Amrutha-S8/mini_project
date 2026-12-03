@@ -31,7 +31,7 @@ const PAGE_MARK = {
   "Access Management": ".family-card",
   "Security Events": ".se-grid .se-table-card",
   Analytics: ".an-trend-card",
-  Settings: ".st-grid .st2-access",
+  Settings: ".st-grid .st3-face",
 };
 const noAssistantLinks = () =>
   page.evaluate(() => ![...document.querySelectorAll("a[href], button")].some((el) => /ai-assistant|AI Assistant/i.test((el.getAttribute("href") ?? "") + el.textContent)));
@@ -66,10 +66,13 @@ await page.waitForTimeout(400);
 const settingsText = async () => {
   await page.locator("nav a", { hasText: "Settings" }).click();
   await page.waitForTimeout(1500);
-  return page.locator(".st2-access").textContent();
+  await page.locator('[data-testid="st-advanced-toggle"]').click(); // Manual Override is in More settings
+  await page.waitForTimeout(1200);
+  return page.locator(".st-grid").textContent();
 };
 const st = await settingsText();
-check("Settings holds Face Recognition, Manual Override and Automatic Relock", /Face Recognition/.test(st) && /Manual Override/.test(st) && /Automatic Relock/.test(st));
+const stSw = await Promise.all(["Face Recognition access", "Manual Override", "Automatic Relock"].map((n) => page.getByRole("switch", { name: n, exact: true }).count()));
+check("Settings holds Face Recognition, Manual Override and Automatic Relock", /Face Recognition/.test(st) && /Manual Override/.test(st) && /Auto Lock/.test(st) && stSw.every((c) => c === 1), JSON.stringify(stSw));
 
 check("No page errors", errors.length === 0, errors.join(" | "));
 console.log(JSON.stringify({ results }, null, 1));
