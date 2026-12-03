@@ -15,7 +15,6 @@ from dataclasses import replace
 
 import pytest
 
-from app import media
 from app.config import _https_or_none
 from app.db import Database
 from app.events import EventLog
@@ -370,10 +369,8 @@ def test_public_base_must_be_https():
         _https_or_none("http://door.example.net")
 
 
-def test_signed_snapshot_link_checks():
-    url = media.signed_snapshot_url("https://door.example.net", "admin-token-123456", 7, 1000.0)
-    from urllib.parse import parse_qs, urlparse
+def test_snapshot_links_were_removed_with_whatsapp():
+    """SMS and email carry text only; the signed public snapshot link (WhatsApp media) is gone, module and route."""
+    import importlib.util
 
-    q = parse_qs(urlparse(url).query)
-    assert media.check("admin-token-123456", 7, int(q["exp"][0]), q["sig"][0], 1000.0)
-    assert not media.check("admin-token-123456", 8, int(q["exp"][0]), q["sig"][0], 1000.0)
+    assert importlib.util.find_spec("app.media") is None

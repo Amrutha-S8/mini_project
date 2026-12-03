@@ -252,7 +252,7 @@ function visionBannerText(rec: ReturnType<typeof useRecognition>): { text: strin
     // A page opened from disk has origin "null"; the backend rejects it on purpose (other sites' sandboxed
     // iframes also send "null"). The backend serves this app itself, so point the user there.
     return { text: "This file was opened from disk, so it cannot connect to the backend. Start the backend and open http://127.0.0.1:8000/#/live-monitoring", tone: "bad" };
-  if (rec.link === "offline") return { text: "Recognition backend offline: start it with  python -m uvicorn app.main:app  (retrying…)", tone: "bad" };
+  if (rec.link === "offline") return { text: "Recognition backend offline: start it with start-windows.bat (retrying automatically…)", tone: "bad" };
   if (rec.vision && !rec.vision.ready) return { text: `Face recognition unavailable: ${rec.vision.reason ?? "unknown reason"}`, tone: "bad" };
   if (rec.link === "ready" && rec.enrolledFaces === 0) return { text: "No family members enrolled yet: every face will be treated as unknown.", tone: "hold" };
   return null;

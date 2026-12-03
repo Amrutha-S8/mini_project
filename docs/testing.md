@@ -76,3 +76,24 @@ the full Windows install.
 
 Intermittent failure found by the 10x loop and fixed: `test_manual_unlock_is_recorded_then_relocks` read the event log
 before the notifier thread had written its event. The test now waits for the notifier (same assertion).
+
+## Release-candidate round (Dec 2026)
+
+Separate kinds of evidence:
+
+* **Unit and API tests (pytest, bun test):** run on every change.
+  * `test_analytics_verification.py` recomputes every Analytics figure with **independent SQL** over the same
+    database: ranges Today / 24 h / 7 / 30 / 90 days / all / custom, filters, rates, manual overrides, notifications,
+    repeated failures, peaks (only with ≥ 20 attempts), local-midnight "today", a daylight-saving change, monthly
+    buckets, empty data, a damaged timestamp (found a real crash, fixed), camera downtime, CSV = page, and the
+    Security Events type / severity filters.
+  * `test_recognition_pipeline.py` covers the recognition logic with synthetic embeddings at the similarities
+    measured with the real models.
+* **Browser tests (headless Chromium, real backend, fake camera):**
+  * Dashboard: live picture from the real backend stream, door unlock through Manual Override with the MANUAL
+    ALLOW recorded first, Lock now, alert-service tile.
+  * Security Events: type and severity filters equal the API.
+  * Analytics: Today / 90 days.
+  * Every other page suite listed in README.
+* **Real models on sample photos (not a camera):** `docs/recognition.md`.
+* **Not run:** Windows, a real webcam, real MSG91 / SMTP delivery.

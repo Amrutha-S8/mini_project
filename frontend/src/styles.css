@@ -1386,7 +1386,17 @@ button.se-ai-alert:hover {
   font: revert-layer;
 }
 .an-kpis {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+}
+.an-kpis > .se-stat {
+  padding-left: 0.625rem;
+  padding-right: 0.5rem;
+  gap: 0.5rem;
+}
+@media (max-width: 1700px) {
+  .an-kpis .se-stat-icon {
+    display: none;
+  }
 }
 .an-seg {
   background: rgba(8, 30, 80, 0.5);
@@ -1636,6 +1646,19 @@ button.se-ai-alert:hover {
 }
 
 /* ---------------------------------------------------------------- Page 1 Dashboard additions */
+.dash-preview {
+  width: 13rem;
+  height: 7.3rem;
+  align-self: flex-end;
+  border-radius: 0.625rem;
+}
+.se-filters {
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1.2fr) minmax(0, 0.8fr);
+}
+.se-filters > .se-select {
+  max-width: none;
+  width: 100%;
+}
 .dash-recent {
   flex: 1 1 auto;
   min-height: 9rem;
@@ -1721,7 +1744,7 @@ button.se-ai-alert:hover {
   width: 100%;
   max-width: 44rem;
   min-width: 0;
-  grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)) !important; /* 4 across when wide, 2 x 2 when narrow */
+  grid-template-columns: repeat(auto-fit, minmax(8.4rem, 1fr)); /* 3 + 2 or 5 across, by width; 2 columns on narrow screens (below) */
 }
 .dash-tile {
   border-radius: 0.625rem;

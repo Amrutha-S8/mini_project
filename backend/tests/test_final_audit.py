@@ -11,7 +11,7 @@ from app.db import SCHEMA_VERSION
 from app.db import Database
 
 APP = Path(__file__).resolve().parent.parent / "app"
-ADVISORY = [*(APP / "intel").glob("*.py"), *(APP / "security").glob("*.py"), APP / "notify.py", APP / "streaming.py", APP / "media.py",
+ADVISORY = [*(APP / "intel").glob("*.py"), *(APP / "security").glob("*.py"), APP / "notify.py", APP / "streaming.py", APP / "providers.py",
             APP / "events.py", APP / "prefs.py"]
 
 

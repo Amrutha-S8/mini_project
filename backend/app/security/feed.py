@@ -20,7 +20,7 @@ from ..db import Database
 from ..events import event_row
 
 CATEGORIES = ("all", "access", "suspicious", "alerts", "notifications", "guests")
-RANGES = {"24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400}
+RANGES = {"24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400, "90d": 90 * 86400}  # "today" = since local midnight (main.py)
 NOISE = ("face_detected", "member_recognized")  # one per camera track; the decision row says the same thing
 NOTIFICATION_TYPES = ("notification_sent", "notification_failed", "notification_not_configured", "notification_accepted", "notification_unconfirmed")
 UNKNOWN_DENY = ("(type = 'access_decision' AND member_id IS NULL AND json_extract(data_json, '$.guest_id') IS NULL "
@@ -38,6 +38,23 @@ CATEGORY_SQL = {
 }
 
 
+# Event type filter (inside any tab). Decisions are read from the AccessEngine record carried by the event.
+_DEC = "type = 'access_decision' AND json_extract(data_json, '$.outcome') = "
+KIND_SQL = {
+    "granted": f"({_DEC}'ALLOW')",
+    "denied": f"({_DEC}'DENY' AND NOT {UNKNOWN_DENY})",
+    "unknown": f"(type = 'unknown_person' OR {UNKNOWN_DENY})",
+    "hold": f"({_DEC}'HOLD')",
+    "guest": GUEST_SQL,
+    "manual": f"({_DEC}'ALLOW' AND json_extract(data_json, '$.kind') = 'MANUAL' AND json_extract(data_json, '$.guest_id') IS NULL "
+              "AND json_extract(data_json, '$.parent_id') IS NULL)",
+    "door": "type = 'door_state'",
+    "camera": "(type IN ('camera_connected','camera_disconnected') OR (type = 'security_alert' AND json_extract(data_json, '$.source') = 'security-monitor'))",
+    "system": "type = 'system'",
+    "notify_failed": "type IN ('notification_failed','notification_not_configured','notification_unconfirmed')",
+}
+SEVERITIES = ("info", "warning", "critical")
+
 SEARCH_MAX = 100
 SEARCH_FIELDS = ("message", "type", "IFNULL(camera_id, '')", "IFNULL(json_extract(data_json, '$.member_name'), '')",
                  "IFNULL(json_extract(data_json, '$.guest_name'), '')",
@@ -49,10 +66,20 @@ def _like(text: str) -> str:
 
 
 def _where(category: str, since: Optional[float], member: Optional[str], after_id: Optional[int] = None,
-           until: Optional[float] = None, q: Optional[str] = None) -> tuple[str, list]:
+           until: Optional[float] = None, q: Optional[str] = None, kind: Optional[str] = None,
+           severity: Optional[str] = None) -> tuple[str, list]:
     if category not in CATEGORY_SQL:
         raise ValueError(f"category must be one of {', '.join(CATEGORIES)}")
     sql, params = [CATEGORY_SQL[category]], []
+    if kind:
+        if kind not in KIND_SQL:
+            raise ValueError(f"kind must be one of {', '.join(KIND_SQL)}")
+        sql.append(KIND_SQL[kind])
+    if severity:
+        if severity not in SEVERITIES:
+            raise ValueError(f"severity must be one of {', '.join(SEVERITIES)}")
+        sql.append("severity = ?")
+        params.append(severity)
     if since is not None:
         sql.append("created_at >= ?")
         params.append(since)
@@ -105,8 +132,9 @@ def _enrich(db: Database, items: list[dict]) -> list[dict]:
 
 
 def list_events(db: Database, category: str, since: Optional[float], member: Optional[str], page: int, page_size: int,
-                after_id: Optional[int] = None, until: Optional[float] = None, q: Optional[str] = None) -> dict:
-    where, params = _where(category, since, member, after_id, until, q)
+                after_id: Optional[int] = None, until: Optional[float] = None, q: Optional[str] = None,
+                kind: Optional[str] = None, severity: Optional[str] = None) -> dict:
+    where, params = _where(category, since, member, after_id, until, q, kind, severity)
     total = db.one(f"SELECT COUNT(*) AS n FROM events WHERE {where}", tuple(params))["n"]
     rows = db.query(f"SELECT * FROM events WHERE {where} ORDER BY id DESC LIMIT ? OFFSET ?",
                     tuple(params + [page_size, (page - 1) * page_size]))
@@ -158,8 +186,8 @@ def _safe_cell(value) -> str:
 
 
 def export_csv(db: Database, category: str, since: Optional[float], member: Optional[str], limit: int = 10000,
-               until: Optional[float] = None, q: Optional[str] = None) -> str:
-    where, params = _where(category, since, member, until=until, q=q)
+               until: Optional[float] = None, q: Optional[str] = None, kind: Optional[str] = None, severity: Optional[str] = None) -> str:
+    where, params = _where(category, since, member, until=until, q=q, kind=kind, severity=severity)
     rows = [event_row(r) for r in db.query(f"SELECT * FROM events WHERE {where} ORDER BY id DESC LIMIT ?", tuple(params + [limit]))]
     _enrich(db, rows)
     buf = io.StringIO()

@@ -9,7 +9,8 @@ import { AuthedImg } from "../components/AuthedImg";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { Icon } from "../components/Icon";
 import { MemberAvatar } from "../components/Avatar";
-import { api } from "../api/client";
+import { api, subscribeEvents } from "../api/client";
+import { backendState } from "../lib/backend";
 import type { MemberDto, SystemStatusDto } from "../api/types";
 import { navigate, useDismiss } from "../lib/hooks";
 import { enrollBadge } from "../access/logic";
@@ -32,8 +33,14 @@ export function AccessManagement() {
     const ctl = new AbortController();
     const load = () => api.visitorRequests("pending", ctl.signal).then((r) => setWaiting(r.length), () => setWaiting(null));
     load();
-    const t = window.setInterval(load, 5000);
-    return () => { ctl.abort(); window.clearInterval(t); };
+    // new visitor requests arrive as live events; the slow timer only covers a missed event. No requests while the
+    // backend is known to be offline or the tab is hidden.
+    const unsub = subscribeEvents((e) => { if (e.type === "visitor" || e.type === "guest") load(); }, (connected) => { if (connected) load(); });
+    const t = window.setInterval(() => { if (!document.hidden && backendState() !== "offline") load(); }, 15000);
+    return () => { ctl.abort(); window.clearInterval(t); unsub(); };
+  }, []);
+  useEffect(() => {
+    if (dialog === null) api.visitorRequests("pending").then((r) => setWaiting(r.length), () => {}); // counts after a dialog closes
   }, [dialog]);
 
   return (
@@ -194,10 +201,7 @@ function MemberCard({ member, index, onEdit, onAccess, onRemove, onRetry }: {
         {open && (
           <div role="menu" class="menu pop absolute top-24 right-0 z-30 w-180 rounded-10 p-6">
             <button type="button" role="menuitem" class={item} onClick={() => { setOpen(false); onEdit(member); }}>
-              <Icon name="pencil" size="0.875rem" /> Edit details
-            </button>
-            <button type="button" role="menuitem" class={item} onClick={() => { setOpen(false); onEdit(member); }}>
-              <Icon name="image" size="0.875rem" /> {member.has_photo ? "Update photo" : "Add photo"}
+              <Icon name="pencil" size="0.875rem" /> {member.has_photo ? "Edit details, photo or face scan" : "Edit details / add photo"}
             </button>
             <button type="button" role="menuitem" class={item} onClick={() => { setOpen(false); onAccess(member); }}>
               <Icon name="keyRound" size="0.875rem" /> Access &amp; schedule
@@ -285,7 +289,7 @@ const PHOTO_RULES = [
   "JPEG, PNG or WebP. Resized to 1280 px, location data removed.",
 ];
 const ENROLL_RULES = [
-  "The backend checks for exactly one clear face before saving.",
+  "With face recognition running, only a clear single face is saved; otherwise the photo is kept and enrolled later.",
   "Photos and face data stay on this computer, served only via the API.",
   "Cartoon avatars are never used for face recognition.",
   "Unknown visitors are never auto-enrolled. Only an admin registers members.",

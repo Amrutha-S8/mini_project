@@ -154,7 +154,7 @@ await snap("four-members");
 // ---------------------------------------------------------------- 9-10. edit details and update photo (webcam)
 const rohan = ms.find((m) => m.name === "Rohan S");
 await page.getByRole("button", { name: "Actions for Rohan S" }).click();
-await page.getByRole("menuitem", { name: "Edit details" }).click();
+await page.getByRole("menuitem", { name: /^Edit details/ }).click();
 await page.locator("#am-name").fill("Rohan Sharma");
 await page.locator("#am-rel").selectOption("Other");
 await page.getByLabel("Relationship (other)").fill("Cousin");
@@ -172,7 +172,7 @@ check("Profile photo updated from webcam", rohan2?.has_photo === true && (await 
 
 // remove current photo
 await page.getByRole("button", { name: "Actions for Rohan Sharma" }).click();
-await page.getByRole("menuitem", { name: "Update photo" }).click();
+await page.getByRole("menuitem", { name: /^Edit details/ }).click();
 await page.getByRole("button", { name: "Remove Current Photo" }).click();
 await page.getByRole("button", { name: "Save Changes" }).click();
 await page.waitForTimeout(1200);

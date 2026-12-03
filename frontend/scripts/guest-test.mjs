@@ -115,7 +115,8 @@ try {
   who("guest_close"); // the same person, another day: a different picture of them
   const allow = await until(async () => (await api("/api/access/decisions?limit=5")).items.find((d) => d.id > decisionsBefore && d.guest_id === guest.id), 20000);
   check("Second visit: recognised as the guest, AccessEngine ALLOW by face", allow?.outcome === "ALLOW" && allow.kind === "AUTO" && allow.evidence === "face", JSON.stringify(allow));
-  check("The virtual door opened", (await api("/api/door")).state === "UNLOCKED");
+  // AccessEngine records the ALLOW first, then unlocks: wait briefly for the door (the unlock window is 5 s)
+  check("The virtual door opened", !!(await until(async () => (await api("/api/door")).state === "UNLOCKED", 3000)));
   const label = await until(async () => { const t = await door.locator('.face-box[data-status="recognized"]').first().innerText(); return /Priya Visitor \(Guest\)/.test(t) ? t : null; }, 5000);
   check("Live Monitoring labels the face as the guest with ALLOW", !!label && /ALLOW/.test(label), label);
   check("No code sent and no approval asked on the second visit", toGuest() === smsBefore && (await api("/api/guests/requests")).items.length === 0);
@@ -132,6 +133,7 @@ try {
   check("Guest detail shows the visit history", !!(await until(async () => (await owner.locator('[data-testid="guest-visits"] li').count()) >= 2, 6000)));
   await owner.screenshot({ path: `${out}/8-guest-detail.png` });
   await owner.locator('[data-testid="guest-revoke"]').click();
+  await owner.locator('[data-testid="guest-confirm-yes"]').click();
   check("Revoke takes effect in the backend", !!(await until(async () => (await api(`/api/guests/${guest.id}`)).status === "revoked", 5000)));
   await until(async () => (await api("/api/door")).state === "LOCKED", 10000);
   await sleep(2500);

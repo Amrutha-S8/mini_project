@@ -1275,11 +1275,15 @@ def create_app(
         return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
 
     # ------------------------------------------------------------ security events (read-only + advisory analysis)
-    RANGE_PATTERN = "^(24h|7d|30d|all|custom)$"
-    ANALYTICS_RANGE = "^(24h|7d|30d|all|custom)$"  # custom needs from_ts (to_ts defaults to now)
+    RANGE_PATTERN = "^(today|24h|7d|30d|90d|all|custom)$"
+    ANALYTICS_RANGE = RANGE_PATTERN  # custom needs from_ts (to_ts defaults to now)
+    KIND_PATTERN = "^(" + "|".join(feed.KIND_SQL) + ")$"
+    SEVERITY_PATTERN = "^(info|warning|critical)$"
     CATEGORY_PATTERN = "^(" + "|".join(feed.CATEGORIES) + ")$"
 
     def _since(rng: str) -> Optional[float]:
+        if rng == "today":
+            return _range_start("today")
         return None if rng in ("all", "custom") else clock() - feed.RANGES[rng]
 
     def _window(rng: str, from_ts: Optional[float], to_ts: Optional[float]) -> tuple[Optional[float], Optional[float]]:
@@ -1330,19 +1334,21 @@ def create_app(
     def security_events(range: str = Query("24h", pattern=RANGE_PATTERN), category: str = Query("all", pattern=CATEGORY_PATTERN),  # noqa: A002
                         member: Optional[str] = None, page: int = Query(1, ge=1, le=100000), page_size: int = Query(7, ge=1, le=100),
                         after_id: Optional[int] = None, q: Optional[str] = Query(None, max_length=feed.SEARCH_MAX),
-                        from_ts: Optional[float] = None, to_ts: Optional[float] = None):
+                        from_ts: Optional[float] = None, to_ts: Optional[float] = None,
+                        kind: Optional[str] = Query(None, pattern=KIND_PATTERN), severity: Optional[str] = Query(None, pattern=SEVERITY_PATTERN)):
         category, member = _feed_args(category, member)
         since, until = _window(range, from_ts, to_ts)
-        return {"range": range, "category": category, "q": q or None,
-                **feed.list_events(db, category, since, member, page, page_size, after_id, until, q)}
+        return {"range": range, "category": category, "q": q or None, "kind": kind, "severity": severity,
+                **feed.list_events(db, category, since, member, page, page_size, after_id, until, q, kind, severity)}
 
     @app.get("/api/security/export.csv", dependencies=[Depends(require_reader)])
     def security_export(range: str = Query("24h", pattern=RANGE_PATTERN), category: str = Query("all", pattern=CATEGORY_PATTERN),  # noqa: A002
                         member: Optional[str] = None, q: Optional[str] = Query(None, max_length=feed.SEARCH_MAX),
-                        from_ts: Optional[float] = None, to_ts: Optional[float] = None):
+                        from_ts: Optional[float] = None, to_ts: Optional[float] = None,
+                        kind: Optional[str] = Query(None, pattern=KIND_PATTERN), severity: Optional[str] = Query(None, pattern=SEVERITY_PATTERN)):
         category, member = _feed_args(category, member)
         since, until = _window(range, from_ts, to_ts)
-        body = feed.export_csv(db, category, since, member, until=until, q=q)
+        body = feed.export_csv(db, category, since, member, until=until, q=q, kind=kind, severity=severity)
         span = range if range != "custom" else f"{datetime.fromtimestamp(since).strftime('%Y%m%d%H%M')}-{datetime.fromtimestamp(until).strftime('%Y%m%d%H%M')}"
         name = f"security-events-{category}-{span}{'-search' if q and q.strip() else ''}-{datetime.fromtimestamp(clock()).strftime('%Y%m%d-%H%M')}.csv"
         return Response(body, media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{name}"'})
@@ -1407,7 +1413,8 @@ def create_app(
 
     def _analytics(rng: str, from_ts: Optional[float], to_ts: Optional[float], member: Optional[str] = None,
                    outcome: Optional[str] = None, q: Optional[str] = None) -> dict:
-        f = {"member": member, "outcome": outcome, "q": q}
+        f = {"member": member, "outcome": outcome, "q": q,
+             "active_sessions": tuple(x["session"] for x in camera.status()["active_sessions"])}
         if rng != "custom":
             if from_ts is not None or to_ts is not None:
                 raise HTTPException(422, "from_ts/to_ts need range=custom")
@@ -1419,8 +1426,11 @@ def create_app(
     def analytics_export(range: str = Query("7d", pattern=ANALYTICS_RANGE), from_ts: Optional[float] = None, to_ts: Optional[float] = None,  # noqa: A002
                          member: Optional[str] = Query(None, pattern=r"^(unknown|manual|guests|g?\d{1,12})$"),
                      outcome: Optional[str] = Query(None, pattern="^(allowed|denied|suspicious|hold)$"), q: Optional[str] = Query(None, max_length=100)):
-        body = analytics.report_csv(_analytics(range, from_ts, to_ts, member, outcome, q))
-        name = f"analytics-{range}-{datetime.fromtimestamp(clock()).strftime('%Y%m%d-%H%M')}.csv"
+        rep_ = _analytics(range, from_ts, to_ts, member, outcome, q)
+        body = analytics.report_csv(rep_)
+        span = range if range != "custom" else (f"{datetime.fromtimestamp(rep_['since']).strftime('%Y%m%d')}-"
+                                                 f"{datetime.fromtimestamp(rep_['until']).strftime('%Y%m%d')}")
+        name = f"analytics-{span}-{datetime.fromtimestamp(clock()).strftime('%Y%m%d-%H%M')}.csv"
         return Response(body, media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
     @app.get("/api/analytics/report.pdf", dependencies=[Depends(require_reader)])
@@ -1434,7 +1444,10 @@ def create_app(
                        "Counts come from AccessEngine's recorded decisions (one attempt = one decision that does not resolve an earlier HOLD).",
                        *([f"Filters: " + ", ".join(f"{k} = {v}" for k, v in r["filters"].items() if v)] if any(r["filters"].values()) else []),
                        ("h", "Access attempts"),
-                       f"Total {t['total']}   Allowed {t['authorized']}   Denied (registered member) {t['denied']}   Unknown face denied {t['suspicious']}   On hold {t['hold']}"]
+                       f"Total {t['total']}   Allowed {t['authorized']}   Denied (registered member) {t['denied']}   Unknown face denied {t['suspicious']}   On hold {t['hold']}",
+                       (f"Success rate {r['rates']['success_pct']} %   Denial rate {r['rates']['denial_pct']} %   On hold {r['rates']['hold_pct']} %"
+                        f"   (of {r['rates']['denominator']} attempts)") if r["rates"]["denominator"] else "No access attempts: no rates.",
+                       f"Manual overrides {r['manual_overrides']}   Repeated failed-attempt alerts {r['repeated_failures']}"]
         if r["previous"]:
             p = r["previous"]
             lines.append(f"Previous period of the same length: total {p['total']}, allowed {p['authorized']}, denied {p['denied']}, unknown {p['suspicious']}, hold {p['hold']}")
@@ -1447,14 +1460,24 @@ def create_app(
                   f"(camera {tm['camera']}, liveness failed {tm['liveness_failed']}, wrong admin tokens {tm['wrong_admin_tokens']})",
                   *(f"  {k}: {v}" for k, v in tm["by_kind"].items()),
                   ("h", "Camera and recognition"),
-                  f"Camera sessions {cam['sessions']}, disconnects {cam['disconnects']}, frames analysed {cam['frames']}",
+                  f"Camera sessions {cam['sessions']}, disconnects {cam['disconnects']}, frames analysed {cam['frames']}, "
+                  f"connected {cam['online_s'] // 3600} h {cam['online_s'] % 3600 // 60} min, not connected {cam['offline_s'] // 3600} h {cam['offline_s'] % 3600 // 60} min"
+                  + (f" ({cam['unclosed_sessions']} session(s) without a recorded end not counted)" if cam["unclosed_sessions"] else ""),
+                  ("h", "Notifications to the homeowner"),
+                  "Submitted {submitted}, delivered (provider report) {delivered}, failed {failed}, not configured {not_configured}, retrying {retrying}"
+                  .format(**r["notifications"]),
                   f"Faces decided {rec['decided_faces']}: recognized {rec['recognized']}, uncertain {rec['uncertain']}, unknown {rec['unknown']}"
                   + (f"; average match similarity {rec['avg_match_similarity']}" if rec["avg_match_similarity"] is not None else ""),
                   ("h", "By person")]
         lines += [f"{m['name']}: {m['total']} (allowed {m['authorized']}, denied {m['denied'] + m['suspicious']}, hold {m['hold']}), last {fmt(m['last_at'])}"
                   for m in r["members"]] or ["No access attempts in this period."]
-        busiest = sorted(r["by_hour"], key=lambda h: -h["total"])[:3]
-        lines += [("h", "Busiest hours"), ", ".join(f"{h['hour']:02d}:00 ({h['total']})" for h in busiest if h["total"]) or "No attempts."]
+        pk = r["peak"]
+        if pk["sufficient"]:
+            busiest = sorted(r["by_hour"], key=lambda h: -h["total"])[:3]
+            lines += [("h", "Peak activity"), "Busiest hours: " + ", ".join(f"{h['hour']:02d}:00 ({h['total']})" for h in busiest if h["total"]),
+                      *([f"Busiest day: {pk['weekday']['name']} ({pk['weekday']['total']}, {pk['weekday']['share_pct']} %)"] if pk["weekday"] else [])]
+        else:
+            lines += [("h", "Peak activity"), f"Not enough data for a conclusion ({pk['attempts']} attempts, at least {pk['min_attempts']} needed)."]
         body = pdf.build("Smart Home Security - Analytics report", lines)
         name = f"analytics-{range}-{datetime.fromtimestamp(clock()).strftime('%Y%m%d-%H%M')}.pdf"
         return Response(body, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{name}"'})
@@ -1518,7 +1541,13 @@ def create_app(
             "recognition": {"ready": analyzer is not None, "reason": reason, "test_double": bool(getattr(analyzer, "is_test_double", False)),
                             "enrolled_faces": len(gallery)},
             "door": door.snapshot(),
+            # alert service for the homeowner: connected yes/no per channel and the last recorded result (no numbers or keys)
+            "notifications": {**_notify_status(), "last": _last_delivery_public()},
         }
+
+    def _last_delivery_public() -> Optional[dict]:
+        d = notifier.last_delivery()
+        return {"created_at": d["created_at"], "channel": d["channel"], "status": d["status"]} if d else None
 
     # ------------------------------------------------------------ door
     @app.get("/api/door", dependencies=[Depends(require_reader)])
@@ -1712,24 +1741,6 @@ def create_app(
         return StreamingResponse(mjpeg(lambda: camera.latest_frame(camera_id), fps, viewers, limit=frames, lease=lease),
                                  media_type=f"multipart/x-mixed-replace; boundary={BOUNDARY}",
                                  headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
-
-    @app.get("/api/media/snapshot/{event_id}.jpg")
-    def media_snapshot(event_id: int, request: Request, exp: int = Query(...), sig: str = Query(..., min_length=64, max_length=64)):
-        """Signed 15-minute link to one alert snapshot (see app/media.py)."""
-        from . import media
-
-        host = _client(request)
-        if throttle.blocked(host):
-            raise HTTPException(429, "too many attempts")
-        if not settings.public_base_url or not media.check(settings.admin_token, event_id, exp, sig, clock()):
-            _bad_token(host)
-            raise HTTPException(404, "not found")
-        row = db.one("SELECT snapshot FROM events WHERE id = ?", (event_id,))
-        path = (settings.snapshots_dir / row["snapshot"]) if row and row["snapshot"] else None
-        if path is None or path.parent != settings.snapshots_dir or not path.is_file():
-            raise HTTPException(404, "not found")
-        audit(db, f"media@{host}", "snapshot_link_fetched", target=f"event #{event_id}", clock=clock)
-        return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
     @app.get("/api/system/health", dependencies=[Depends(require_reader)])
     def system_health(request: Request):

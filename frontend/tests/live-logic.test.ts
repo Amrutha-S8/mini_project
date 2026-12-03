@@ -78,3 +78,15 @@ describe("describeCameraError", () => {
     expect(describeCameraError({ name, message: "x" }).kind).toBe(kind as never);
   });
 });
+
+describe("quality labels on the face box", () => {
+  test("the backend's reason becomes a short instruction", async () => {
+    const { qualityLabel } = await import("../src/live/logic");
+    expect(qualityLabel("face too small (30 px): move closer")).toBe("Move closer");
+    expect(qualityLabel("face too dark (20/255): add light in front of the face")).toBe("Too dark: add light");
+    expect(qualityLabel("image too blurry (0.004): hold still")).toBe("Hold still");
+    expect(qualityLabel("face partly outside the picture: step into the middle of the camera view")).toBe("Step into the view");
+    expect(qualityLabel("head turned too far: look towards the camera")).toBe("Face the camera");
+    expect(qualityLabel(null)).toBe("Hold still / face the camera");
+  });
+});

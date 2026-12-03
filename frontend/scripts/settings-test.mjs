@@ -114,6 +114,14 @@ if (mode === "offline") {
 } else if (mode === "msg91") {
   const dir = process.env.SHS_TEST_DIR;
   const outbox = () => (existsSync(`${dir}/outbox.jsonl`) ? readFileSync(`${dir}/outbox.jsonl`, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
+  // safety: only ever type credentials into the fake test server (its settings file is SHS_TEST_DIR/test.env and it has
+  // a public base URL); never into a real backend that happens to listen on the port
+  const probe = await (await page.request.get(base + "/api/notifications/config", { headers: hdr })).json().catch(() => ({}));
+  if (!dir || !existsSync(dir) || !probe?.webhook?.public_base_url_set) {
+    console.log(JSON.stringify({ results: [{ test: "[msg91] connected to the fake test server", result: "FAIL", detail: "refusing to save test credentials" }] }));
+    await browser.close();
+    process.exit(1);
+  }
   const AUTHKEY = `fakeauthkey${Math.random().toString(36).slice(2, 14)}`;
   const PASSWORD = `app-pass-${Math.random().toString(36).slice(2, 12)}`;
   check("Before connecting: one plain line and a Connect Service link",

@@ -127,6 +127,18 @@ for (const [label, cat] of [["Access Decisions", "access"], ["Suspicious Activit
   }
 }
 
+// ---------------------------------------------------------------- event type and severity filters
+for (const [kind, sev] of [["unknown", ""], ["door", ""], ["", "critical"], ["denied", "warning"]]) {
+  await page.locator('[data-testid="se-kind"]').selectOption(kind);
+  await page.locator('[data-testid="se-severity"]').selectOption(sev);
+  await settle();
+  const k = await apiGet(`/api/security/events?range=24h&category=all&page=1&page_size=7${kind ? `&kind=${kind}` : ""}${sev ? `&severity=${sev}` : ""}`);
+  check(`Filter type=${kind || "any"} severity=${sev || "any"} shows exactly the backend's events`, same(await rowIds(), k.items.map((e) => e.id)), `${k.total} events`);
+}
+await page.locator('[data-testid="se-kind"]').selectOption("");
+await page.locator('[data-testid="se-severity"]').selectOption("");
+await settle();
+
 // ---------------------------------------------------------------- member filter + range
 const ms = (await apiGet("/api/members")).items;
 const rohan = ms.find((m) => m.name === "Rohan S");

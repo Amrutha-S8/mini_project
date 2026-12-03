@@ -51,3 +51,15 @@ packages, safer model download, database indexes, stale files and docs removed o
 | Real SMS / email delivery | REAL TEST PENDING (Windows guide K, L, M) |
 | Spline scene | PENDING (not supplied) — `docs/3d-integration.md` |
 | Admin accounts / roles | NOT IMPLEMENTED (single shared token; review in `docs/architecture.md`) |
+
+## Release-candidate audit (Dec 2026)
+
+| Item | Status |
+|---|---|
+| Real webcam, real face registration and recognition on Windows | NOT VERIFIED here (no camera, no OpenCV / ONNX Runtime for Python in the sandbox). Models verified on sample photos with ONNX Runtime for Node (`docs/recognition.md`) |
+| Real MSG91 SMS / SMTP email / MSG91 delivery reports | EXTERNALLY BLOCKED: needs your MSG91 account (DLT template), a mail account and internet |
+| `start-windows.bat` / `stop-windows.bat` on Windows | NOT RUN on Windows; `scripts/local_app.py` (address, already-running, other program on the port) tested on Linux |
+| Dashboard live picture | Shows the frames the backend receives while Live Monitoring runs (in another tab or window); the Dashboard does not open the camera itself |
+| Signed public snapshot links (`/api/media/snapshot`) | Removed: nothing creates them since WhatsApp was removed |
+| Programs on the laptop are trusted (loopback) | By design; `SHS_LOOPBACK_TRUSTED=0` requires the token everywhere |
+| Engine reads the member / guest row on every frame of a matched face | Small SQLite reads (< 1 ms); left as is |

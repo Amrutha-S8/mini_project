@@ -266,6 +266,9 @@ function GuestDetail({ id, onBack, onChanged }: { id: number; onBack: () => void
     }
     setBusy(false);
   };
+  // destructive actions ask once more, inside this dialog
+  const [confirm, setConfirm] = useState<{ text: string; label: string; run: () => void } | null>(null);
+  const ask = (text: string, label: string, run: () => void) => setConfirm({ text, label, run });
   if (!g || !perm) return <div>{err ?? "Loading…"}</div>;
   const invalid = permissionError(perm);
   return (
@@ -288,17 +291,28 @@ function GuestDetail({ id, onBack, onChanged }: { id: number; onBack: () => void
           onClick={() => act(() => api.updateGuest(g.id, perm), `${g.name}: permission saved.`)}>Save permission</button>
         {g.status === "active" ? (
           <>
-            <button type="button" class="am-btn" disabled={busy} data-testid="guest-deactivate" onClick={() => act(() => api.guestAction(g.id, "deactivate"), `${g.name} deactivated: AccessEngine denies them.`, "warn")}>Deactivate</button>
-            <button type="button" class="am-btn" disabled={busy} data-testid="guest-revoke" onClick={() => act(() => api.guestAction(g.id, "revoke", "revoked by the homeowner"), `${g.name}'s access was revoked immediately.`, "warn")}>Revoke access</button>
+            <button type="button" class="am-btn" disabled={busy} data-testid="guest-deactivate" onClick={() => ask(`Deactivate ${g.name}? AccessEngine will deny them until you re-enable them.`, "Deactivate",
+              () => act(() => api.guestAction(g.id, "deactivate"), `${g.name} deactivated: AccessEngine denies them.`, "warn"))}>Deactivate</button>
+            <button type="button" class="am-btn" disabled={busy} data-testid="guest-revoke" onClick={() => ask(`Revoke ${g.name}'s access now? Their permission ends immediately.`, "Revoke access",
+              () => act(() => api.guestAction(g.id, "revoke", "revoked by the homeowner"), `${g.name}'s access was revoked immediately.`, "warn"))}>Revoke access</button>
           </>
         ) : (
           <button type="button" class="am-btn" disabled={busy} data-testid="guest-reactivate" onClick={() => act(() => api.guestAction(g.id, "reactivate"), `${g.name} re-enabled (${g.describe}).`)}>Re-enable</button>
         )}
         {g.face_registered && (
-          <button type="button" class="am-btn" disabled={busy} data-testid="guest-delete-face" onClick={() => act(() => api.deleteGuestFaces(g.id), `${g.name}'s face data was deleted.`, "warn")}>Delete face data</button>
+          <button type="button" class="am-btn" disabled={busy} data-testid="guest-delete-face" onClick={() => ask(`Delete ${g.name}'s face data? They will no longer be recognised and must use a one-time code. Past records are kept.`,
+              "Delete face data", () => act(() => api.deleteGuestFaces(g.id), `${g.name}'s face data was deleted.`, "warn"))}>Delete face data</button>
         )}
         <button type="button" class="am-btn ml-auto" disabled={busy} onClick={onBack}>Back</button>
       </div>
+      {confirm && (
+        <div class="am-error flex flex-wrap items-center gap-8 rounded-8 px-10 py-8 text-11" role="alertdialog" data-testid="guest-confirm">
+          <span class="min-w-0 flex-1">{confirm.text}</span>
+          <button type="button" class="am-btn am-btn-sm" onClick={() => setConfirm(null)}>Cancel</button>
+          <button type="button" class="am-btn am-btn-sm am-btn-primary" data-testid="guest-confirm-yes"
+            onClick={() => { const r = confirm.run; setConfirm(null); r(); }}>{confirm.label}</button>
+        </div>
+      )}
       {err && <p class="am-error m-0 rounded-8 px-10 py-6" role="alert">{err}</p>}
       <div>
         <div class="mb-6 font-semibold">Visit history</div>

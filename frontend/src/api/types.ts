@@ -211,7 +211,10 @@ export interface AccessSettingsDto {
 
 /* ---------- Page 4: Security Events ---------- */
 
-export type SecurityRange = "24h" | "7d" | "30d" | "all";
+export type SecurityRange = "today" | "24h" | "7d" | "30d" | "90d" | "all";
+/** Security Events type filter (within any tab) */
+export type EventKind = "granted" | "denied" | "unknown" | "hold" | "guest" | "manual" | "door" | "camera" | "system" | "notify_failed";
+export type EventSeverity = "info" | "warning" | "critical";
 export type SecurityCategory = "all" | "access" | "suspicious" | "alerts" | "notifications" | "guests";
 
 /** An event from /api/security/events (an EventDto plus the decision's current HOLD state). */
@@ -299,6 +302,8 @@ export interface AnalyticsBucket extends AttemptCounts {
   end: number;
   alerts: number;
   alerts_high: number;
+  guests: number;
+  manual: number;
 }
 
 export interface AnalyticsPerson extends AttemptCounts {
@@ -312,7 +317,7 @@ export interface AnalyticsPerson extends AttemptCounts {
 
 export interface MonitoringStats {
   tamper: { total: number; camera: number; by_kind: Record<string, number>; liveness_failed: number; wrong_admin_tokens: number };
-  camera: { sessions: number; disconnects: number; frames: number };
+  camera: { sessions: number; disconnects: number; frames: number; online_s: number; offline_s: number; measured_from: number | null; unclosed_sessions: number };
   recognition: { decided_faces: number; recognized: number; uncertain: number; unknown: number; recognized_share: number | null;
     avg_match_similarity: number | null; min_match_similarity: number | null };
 }
@@ -339,12 +344,22 @@ export interface AnalyticsDto extends MonitoringStats {
   range: SecurityRange | "custom";
   since: number;
   until: number;
-  bucket: "hour" | "day" | "week";
+  bucket: "hour" | "day" | "week" | "month";
   first_record_at: number | null;
   totals: AttemptCounts;
   previous: AttemptCounts | null;
   trend: AnalyticsBucket[];
   by_hour: (AttemptCounts & { hour: number })[];
+  by_weekday: (AttemptCounts & { weekday: number; name: string })[];
+  /** shares of the attempts (null without attempts); the denominator is every counted attempt */
+  rates: { success_pct: number | null; denial_pct: number | null; hold_pct: number | null; denominator: number; definition: string };
+  /** busiest hour / weekday, only when there are at least min_attempts attempts */
+  peak: { sufficient: boolean; attempts: number; min_attempts: number; hour: { hour: number; total: number; share_pct: number } | null;
+    weekday: { weekday: number; name: string; total: number; share_pct: number } | null };
+  manual_overrides: number;
+  repeated_failures: number;
+  notifications: { submitted: number; delivered: number; failed: number; not_configured: number; retrying: number;
+    by_channel: Record<string, Record<string, number>> };
   hold_outcomes: { raised: number; approved: number; denied: number; expired: number; superseded: number; pending: number };
   members: AnalyticsPerson[];
   pending_holds_now: number;
@@ -544,6 +559,8 @@ export interface DashboardSummaryDto {
   camera: { connected: boolean; sessions: number; streaming: boolean; last_frame_at: number | null; label: string | null };
   recognition: { ready: boolean; reason: string | null; test_double: boolean; enrolled_faces: number };
   door: DoorDto;
+  /** alert service for the homeowner (no numbers or keys) */
+  notifications?: NotifyStatus & { last: { created_at: number; channel: string; status: string } | null };
 }
 
 /* ---------------------------------------------------------------- guests and visitor requests */

@@ -58,7 +58,7 @@ await snap("access-registered");
 
 // edit details through the UI: saved in the backend
 await page.getByRole("button", { name: "Actions for Amrutha S" }).click();
-await page.getByRole("menuitem", { name: "Edit details" }).click();
+await page.getByRole("menuitem", { name: /^Edit details/ }).click();
 await page.locator("#am-name").fill("Amrutha S.");
 await page.getByRole("button", { name: "Save Changes" }).click();
 await page.waitForTimeout(1500);

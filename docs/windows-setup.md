@@ -3,8 +3,13 @@
 This guide installs and starts the complete system on a Windows 10/11 laptop: the FastAPI backend with SQLite,
 OpenCV and the InsightFace `buffalo_l` models through ONNX Runtime, and the frontend, which the backend serves.
 
+**Fast way:** double-click `start-windows.bat` (it does A2–D3 for you: Python check, packages, `.env`, models,
+configuration check, start, browser) and `stop-windows.bat` to stop. The sections below are the manual way and the
+tests to run.
+
 **Status:** these commands match the project as delivered, but the full vision stack (OpenCV, ONNX Runtime, the
-real models and a real webcam) has **not run yet**: the development sandbox could not install those packages.
+real models and a real webcam) has **not run on Windows yet**: the development sandbox could not install those
+packages. The real model files were run on sample photos with ONNX Runtime for Node (`docs/recognition.md`).
 Your laptop run is that test. Do the sections in this order: A1, B, A2–A4, C, D1, D2, E, D3, F, G, H, I, J, then K–Q when you are ready. Do them one at a time and send me the output of any step that does not
 match "Expected".
 
@@ -271,7 +276,8 @@ The **database is created automatically** on this first start (`backend\data\shs
 initialisation step. The last two lines appear a few seconds later, when the models have loaded. If you see
 `face recognition unavailable: ...` instead, send me that line.
 
-Keep this window open. Ctrl+C stops the backend. To start it again later: new Command Prompt, the two lines
+Keep this window open. Ctrl+C stops the backend (or double-click `stop-windows.bat` in the project folder, which
+stops only this app's server). To start it again later: new Command Prompt, the two lines
 from A2, then this command.
 
 ## F. Open the application

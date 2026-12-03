@@ -18,12 +18,14 @@ import { Toasts, useToasts } from "../access/ui";
 import { fmtEventTime, fmtFull } from "../events/logic";
 import { useClock } from "../lib/hooks";
 import { HourBars, SuspiciousChart, TrendChart, TrendLegend } from "../analytics/charts";
-import { busiestHour, change, RANGE_TEXT, SERIES, share } from "../analytics/logic";
+import { change, hoursText, RANGE_TEXT, SERIES, share } from "../analytics/logic";
 
 const RANGES: { id: SecurityRange; label: string; long: string }[] = [
+  { id: "today", label: "Today", long: "period since midnight" },
   { id: "24h", label: "24H", long: "last 24 hours" },
   { id: "7d", label: "7D", long: "last 7 days" },
   { id: "30d", label: "30D", long: "last 30 days" },
+  { id: "90d", label: "90D", long: "last 90 days" },
   { id: "all", label: "All", long: "all time" },
 ];
 const LIVE = new Set(["access_decision", "security_alert"]);
@@ -70,11 +72,10 @@ function useAnalytics(range: SecurityRange, win: TimeWindow | null, f: Analytics
       },
       (connected) => (connected ? load() : setError((x) => x ?? "Backend offline")),
     );
-    const poll = window.setInterval(() => setError((x) => (x ? (load(), x) : x)), 10000); // retry while offline
+    // no polling while offline: the live-update connection reports when the backend is back, and then this reloads
     return () => {
       unsub();
       window.clearTimeout(timer);
-      window.clearInterval(poll);
     };
   }, []);
   return { data: error ? null : data, error, loading: !data && !error };
@@ -174,7 +175,7 @@ export function Analytics() {
         </div>
       </div>
 
-      <Kpis data={data} error={error} range={range} />
+      <Kpis data={data} error={error} range={win ? "custom" : range} />
 
       <ChartCard cls="an-trend-card" icon="chartNoAxesColumn" title="Access Activity Trend" delay={140} state={{ data, error, loading, empty, long }} right={data && !empty ? <TrendLegend /> : null}>
         {data && <TrendChart data={data} range={range} />}
@@ -220,8 +221,17 @@ function MonitoringStrip({ data }: { data: AnalyticsDto }) {
       <span title="Camera tampering (frozen, covered, interrupted), untrusted camera text, liveness failures, wrong-token bursts">
         <b>Tampering</b> <span data-testid="an-tamper">{t.total}</span> · camera {t.camera} · liveness {t.liveness_failed} · tokens {t.wrong_admin_tokens}
       </span>
-      <span title="Camera sessions started, disconnects and frames analysed by the backend">
+      <span title={`Camera sessions started, disconnects, frames analysed, and time with / without a connected camera${c.unclosed_sessions ? ` (${c.unclosed_sessions} session(s) without a recorded end are not counted)` : ""}`}>
         <b>Camera</b> <span data-testid="an-camera-sessions">{c.sessions}</span> sessions · {c.disconnects} disconnects · {c.frames} frames
+        {c.measured_from !== null && <> · connected <span data-testid="an-camera-online">{hoursText(c.online_s)}</span> · not connected {hoursText(c.offline_s)}</>}
+      </span>
+      <span title="Manual overrides: the homeowner opened the door by hand (recorded by AccessEngine)">
+        <b>Manual overrides</b> <span data-testid="an-manual">{data.manual_overrides}</span>
+      </span>
+      <span title="Messages to the homeowner. Delivered only when MSG91 reported it; email is never confirmed as delivered.">
+        <b>Notifications</b> {data.notifications.submitted} submitted · {data.notifications.delivered} delivered ·{" "}
+        <span class={data.notifications.failed ? "text-bad" : ""} data-testid="an-notify-failed">{data.notifications.failed}</span> failed
+        {data.notifications.not_configured ? ` · ${data.notifications.not_configured} not sent (service not connected)` : ""}
       </span>
       <span title="Faces AccessEngine decided on automatically">
         <b>Recognition</b> <span data-testid="an-recognized">{r.recognized}</span> recognized · {r.uncertain} uncertain · {r.unknown} unknown · {pct} recognized
@@ -233,37 +243,48 @@ function MonitoringStrip({ data }: { data: AnalyticsDto }) {
 
 /* ------------------------------------------------------------------ KPI cards */
 
-function Kpis({ data, error, range }: { data: AnalyticsDto | null; error: string | null; range: SecurityRange }) {
+function Kpis({ data, error, range }: { data: AnalyticsDto | null; error: string | null; range: SecurityRange | "custom" }) {
   const t = data?.totals;
   const denied = t ? t.denied + t.suspicious : 0;
-  const rate = t ? share(t.authorized, t.total) : null;
+  const rates = data?.rates;
+  const pct = (v: number | null | undefined) => (v === null || v === undefined ? "–" : `${Number.isInteger(v) ? v : v.toFixed(1)}%`);
   const ch = data ? change(data.totals.total, data.previous?.total) : null;
   const cards: { key: string; label: string; icon: IconName; color: string; value: string | null; sub: ComponentChildren }[] = [
     {
-      key: "total", label: "Total Attempts", icon: "users", color: "#4aa8ff", value: t ? String(t.total) : null,
+      key: "total", label: "Attempts", icon: "users", color: "#4aa8ff", value: t ? String(t.total) : null,
       sub: !data ? null : range === "all"
         ? data.first_record_at ? `Since ${fmtFull(data.first_record_at * 1000).slice(0, 11)}` : "No records yet"
-        : <span class={ch?.dir === "up" ? "text-[#4aa8ff]" : ch?.dir === "down" ? "text-[#8ea4d2]" : ""}>
-            {ch?.dir === "up" ? "▲ " : ch?.dir === "down" ? "▼ " : ""}{ch?.text} {ch?.dir !== "none" && `vs ${RANGE_TEXT[range]}`}
+        : <span class={ch?.dir === "up" ? "text-[#4aa8ff]" : ch?.dir === "down" ? "text-[#8ea4d2]" : ""}
+            title={ch?.dir !== "none" ? `${ch?.text} compared with ${RANGE_TEXT[range]}` : undefined}>
+            {ch?.dir === "up" ? "▲ " : ch?.dir === "down" ? "▼ " : ""}{ch?.text}{ch?.dir !== "none" && ch?.dir !== "flat" ? " vs before" : ""}
           </span>,
     },
     {
-      key: "rate", label: "Allowed", icon: "circleCheck", color: SERIES.authorized.color, value: t ? (rate === null ? "–" : `${rate}%`) : null,
-      sub: t ? (t.total ? `${t.authorized} of ${t.total} attempts` : "No attempts") : null,
+      key: "rate", label: "Success rate", icon: "circleCheck", color: SERIES.authorized.color, value: t ? pct(rates?.success_pct) : null,
+      sub: t ? (t.total ? `${t.authorized} of ${t.total} allowed` : "No attempts") : null,
     },
     {
       key: "denied", label: "Denied", icon: "circleX", color: SERIES.denied.color, value: t ? String(denied) : null,
-      sub: t ? `${t.suspicious} unknown face${t.suspicious === 1 ? "" : "s"} · ${t.denied} registered` : null,
+      sub: t ? `${pct(rates?.denial_pct)} · ${t.suspicious} unknown, ${t.denied} known` : null,
     },
     {
-      key: "alerts", label: "Security Alerts", icon: "triangleAlert", color: SERIES.suspicious.color, value: data ? String(data.alerts.total) : null,
-      sub: data ? `${data.alerts.high} high · ${data.alerts.medium} medium` : null,
+      key: "unknown", label: "Unknown faces", icon: "scanFace", color: "#ff7a3d", value: data ? String(data.unknown_visitors.visits) : null,
+      sub: data ? `visits · ${data.unknown_visitors.attempts} attempt${data.unknown_visitors.attempts === 1 ? "" : "s"}` : null,
+    },
+    {
+      key: "guests", label: "Guest entries", icon: "userCheck", color: "#b18cff", value: data ? String(data.guests.allowed) : null,
+      sub: data ? `of ${data.guests.attempts} · ${data.guests.first_time_visitors} new visitor${data.guests.first_time_visitors === 1 ? "" : "s"}` : null,
+    },
+    {
+      key: "alerts", label: "Alerts", icon: "triangleAlert", color: SERIES.suspicious.color, value: data ? String(data.alerts.total) : null,
+      sub: data ? `${data.alerts.high} high · ${data.alerts.medium} med · ${data.repeated_failures} repeated` : null,
     },
   ];
   return (
     <div class="an-kpis grid gap-10" role="list" aria-label="Key figures">
       {cards.map((c, i) => (
-        <section key={c.key} role="listitem" aria-label={c.label} class="glass-card se-stat rise-in flex items-center gap-10 px-12" style={{ "--d": `${60 + i * 30}ms`, "--c": c.color }}>
+        <section key={c.key} role="listitem" aria-label={c.label} title={c.key === "rate" ? data?.rates.definition : undefined}
+          class="glass-card se-stat rise-in flex items-center gap-10 px-12" style={{ "--d": `${60 + i * 30}ms`, "--c": c.color }}>
           <span class="se-stat-icon grid h-30 w-30 shrink-0 place-items-center rounded-8"><Icon name={c.icon} size="1.1rem" strokeWidth={2.3} /></span>
           <div class="min-w-0">
             <div class="truncate text-10 text-(color:--text-muted)">{c.label}</div>
@@ -271,7 +292,8 @@ function Kpis({ data, error, range }: { data: AnalyticsDto | null; error: string
               title={c.value === null ? (error ? `${error}: no figures available` : "Loading…") : undefined}>
               {c.value ?? <span class="text-(color:--text-muted)">–</span>}
             </div>
-            <div class="text-9 leading-tight text-(color:--text-muted)" data-testid={`an-kpi-${c.key}-sub`}>{c.sub ?? (error ? "Backend offline" : "")}</div>
+            <div class="truncate text-9 leading-tight text-(color:--text-muted)" data-testid={`an-kpi-${c.key}-sub`}
+              title={typeof c.sub === "string" ? c.sub : undefined}>{c.sub ?? (error ? "Backend offline" : "")}</div>
           </div>
         </section>
       ))}
@@ -362,13 +384,21 @@ function Distribution({ data }: { data: AnalyticsDto }) {
 
 /* ------------------------------------------------------------------ small legends */
 
+/** Peak hour and weekday: a conclusion only with enough attempts (backend `peak.min_attempts`). */
 function BusiestHour({ data }: { data: AnalyticsDto }) {
-  const b = busiestHour(data.by_hour);
-  return b ? (
+  const p = data.peak;
+  if (!p.sufficient || !p.hour)
+    return (
+      <span class="text-10 text-(color:--text-muted)" data-testid="an-busiest" title="A busiest hour or day is only named with enough attempts to mean something">
+        Peak: not enough data ({p.attempts}/{p.min_attempts})
+      </span>
+    );
+  return (
     <span class="text-10 text-(color:--text-muted)" data-testid="an-busiest">
-      Busiest: <b class="text-(color:--text)">{String(b.hour).padStart(2, "0")}:00</b> ({b.total})
+      Busiest: <b class="text-(color:--text)">{String(p.hour.hour).padStart(2, "0")}:00</b> ({p.hour.share_pct}%)
+      {p.weekday && <> · <b class="text-(color:--text)">{p.weekday.name}</b> ({p.weekday.share_pct}%)</>}
     </span>
-  ) : null;
+  );
 }
 
 function SuspiciousLegend() {

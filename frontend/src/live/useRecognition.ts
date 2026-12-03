@@ -101,8 +101,9 @@ export function useRecognition(videoRef: { current: HTMLVideoElement | null }, a
       const v = videoRef.current;
       if (!ready || !ws || ws.readyState !== WebSocket.OPEN || !v || v.readyState < 2 || !v.videoWidth || !ctx) return;
       if (inFlight && performance.now() - inFlight.at < 3000) return;
-      canvas.width = FRAME_WIDTH;
-      canvas.height = Math.round((FRAME_WIDTH * v.videoHeight) / v.videoWidth);
+      const w = Math.min(FRAME_WIDTH, v.videoWidth); // never upscale a smaller camera picture (it adds no detail)
+      canvas.width = w;
+      canvas.height = Math.round((w * v.videoHeight) / v.videoWidth);
       ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
       const mySeq = ++seq;
       inFlight = { seq: mySeq, at: performance.now() };

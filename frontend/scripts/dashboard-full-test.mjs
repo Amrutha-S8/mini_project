@@ -196,6 +196,28 @@ mode = "live";
   check("Security status is Protected only now: camera streaming, recognition active, no threats", st === (s.access.suspicious || s.pending_holds.count || s.tamper.total ? "alert" : "protected"),
     `${st}: ${await text('[data-testid="dash-status-text"]')}`);
   check("Sidebar shows the registered homeowner", (await text('[data-testid="sidebar-profile"]')).startsWith("Amrutha S"));
+  // live picture: the frames the backend receives from Live Monitoring (another tab), never a stand-in
+  const pic = await waitFor(page, async () => page.locator('[data-testid="dash-preview"] img').evaluate((i) => i.naturalWidth > 0).catch(() => false), 20000);
+  check("Dashboard live picture shows the real camera frames", pic && /LIVE/.test(await text('[data-testid="dash-preview"]')));
+  check("Alerts tile: real notification status (service not connected here)", (await text('[data-testid="dash-notify-value"]')) === "Not connected");
+  // door control: Unlock goes through Manual Override (AccessEngine records MANUAL ALLOW first), then Lock now
+  const before = (await api("/api/access/decisions?limit=100")).items.length;
+  await page.locator('[data-testid="dash-door"]').click();
+  await page.locator('[data-testid="door-dialog"]').waitFor();
+  await waitFor(page, async () => page.locator('[data-testid="door-unlock"]').isEnabled(), 5000);
+  await page.locator('[data-testid="door-unlock"]').click();
+  await page.locator("#am-note").fill("dashboard door test");
+  await page.getByRole("button", { name: "Unlock Door" }).click();
+  const unlocked = await waitFor(page, async () => (await api("/api/door")).state === "UNLOCKED", 5000);
+  const dec = (await api("/api/access/decisions?limit=100")).items;
+  check("Dashboard Unlock: AccessEngine recorded a MANUAL ALLOW with the reason, then the door unlocked", unlocked && dec.length === before + 1
+    && dec[0].kind === "MANUAL" && dec[0].outcome === "ALLOW" && /dashboard door test/.test(dec[0].reason), JSON.stringify(dec[0]).slice(0, 160));
+  await waitFor(page, async () => (await text('[data-testid="dash-door-value"]')) === "Unlocked", 12000);
+  await page.locator('[data-testid="dash-door"]').click();
+  await page.locator('[data-testid="door-lock"]').click();
+  const relocked = await waitFor(page, async () => (await api("/api/door")).state === "LOCKED", 5000);
+  check("Dashboard Lock now locks the door", relocked);
+  await page.keyboard.press("Escape");
   await page.screenshot({ path: `${out}/live-1-streaming.png` });
   await cam.context().close();
   const off = await waitFor(page, async () => (await text('[data-testid="dash-camera-value"]')) === "Disconnected"
@@ -204,6 +226,7 @@ mode = "live";
   check("Camera stopped: Disconnected, scanning off, no longer Protected", off, JSON.stringify({ cam: await text('[data-testid="dash-camera-value"]'),
     scan: await page.locator('[data-holo-status]').getAttribute("data-scanning"), status: await page.locator('[data-testid="dash-status"]').getAttribute("data-state"),
     pill: await text('[data-testid="dash-stage-status"]') }));
+  check("Camera stopped: the live picture says so", await waitFor(page, async () => /Camera not streaming/.test(await text('[data-testid="dash-preview"]')), 15000));
   await page.screenshot({ path: `${out}/live-2-camera-stopped.png` });
   check("No server errors (5xx) and no page errors", page.api5xx.length === 0 && page.errors.length === 0, [...page.api5xx, ...page.errors].join(" | "));
   await page.context().close();

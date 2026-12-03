@@ -21,6 +21,8 @@ import type {
   SecurityEventsPage,
   SecurityFinding,
   SecurityRange,
+  EventKind,
+  EventSeverity,
   SecuritySummaryDto,
   SystemStatusDto,
 } from "../api/types";
@@ -33,16 +35,31 @@ import { BADGE_COLOR, eventRow, fmtEventTime, fmtFull, pageWindow, pct, SEVERITY
 
 const PAGE_SIZE = 7;
 const RANGES: { id: SecurityRange; label: string }[] = [
+  { id: "today", label: "Today" },
   { id: "24h", label: "Last 24 Hours" },
   { id: "7d", label: "Last 7 Days" },
   { id: "30d", label: "Last 30 Days" },
+  { id: "90d", label: "Last 90 Days" },
   { id: "all", label: "All Time" },
+];
+const KINDS: { id: EventKind; label: string }[] = [
+  { id: "granted", label: "Entry granted" },
+  { id: "denied", label: "Entry denied (known)" },
+  { id: "unknown", label: "Unknown face" },
+  { id: "hold", label: "On hold" },
+  { id: "guest", label: "Guest entry / visitors" },
+  { id: "manual", label: "Manual override" },
+  { id: "door", label: "Door activity" },
+  { id: "camera", label: "Camera issues" },
+  { id: "system", label: "System issues" },
+  { id: "notify_failed", label: "Notification failures" },
 ];
 const QUIET = new Set(["face_detected", "member_recognized"]);
 
 /* ------------------------------------------------------------------ data */
 
-function useSecurityData(range: SecurityRange, category: SecurityCategory, member: string, page: number, search: string, win: TimeWindow | null) {
+function useSecurityData(range: SecurityRange, category: SecurityCategory, member: string, page: number, search: string, win: TimeWindow | null,
+  kind: EventKind | "", severity: EventSeverity | "") {
   const [list, setList] = useState<SecurityEventsPage | null>(null);
   const [summary, setSummary] = useState<SecuritySummaryDto | null>(null);
   const [analysis, setAnalysis] = useState<SecurityAnalysisDto | null>(null);
@@ -51,15 +68,16 @@ function useSecurityData(range: SecurityRange, category: SecurityCategory, membe
   const [status, setStatus] = useState<SystemStatusDto | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [tick, setTick] = useState(0); // bumps when something new was recorded
-  const q = useRef({ range, category, member, page, search, win });
-  q.current = { range, category, member, page, search, win };
+  const q = useRef({ range, category, member, page, search, win, kind, severity });
+  q.current = { range, category, member, page, search, win, kind, severity };
 
   // responses can arrive out of order: only the newest request for each part may update the page
   const seq = useRef({ list: 0, totals: 0 });
   const loadList = useCallback(async () => {
     const c = q.current;
     const my = ++seq.current.list;
-    const page = await api.securityEvents({ range: c.range, category: c.category, member: c.member || undefined, q: c.search, window: c.win, page: c.page, pageSize: PAGE_SIZE });
+    const page = await api.securityEvents({ range: c.range, category: c.category, member: c.member || undefined, q: c.search, window: c.win,
+      kind: c.kind, severity: c.severity, page: c.page, pageSize: PAGE_SIZE });
     if (my === seq.current.list) setList(page);
   }, []);
   const loadAll = useCallback(async () => {
@@ -81,7 +99,7 @@ function useSecurityData(range: SecurityRange, category: SecurityCategory, membe
   useEffect(() => {
     setList(null);
     loadList().then(() => setError(null), (e) => setError(errText(e)));
-  }, [category, member, page, search]);
+  }, [category, member, page, search, kind, severity]);
   useEffect(() => {
     setSummary(null);
     setAnalysis(null);
@@ -107,6 +125,7 @@ function useSecurityData(range: SecurityRange, category: SecurityCategory, membe
       },
     );
     const poll = window.setInterval(() => {
+      if (document.hidden) return;
       api.status().then(
         (s) => {
           setStatus(s);
@@ -141,8 +160,10 @@ export function SecurityEvents() {
   const [search, setSearch] = useState("");
   const [win, setWin] = useState<TimeWindow | null>(null);
   const [pickWindow, setPickWindow] = useState(false);
+  const [kind, setKind] = useState<EventKind | "">("");
+  const [severity, setSeverity] = useState<EventSeverity | "">("");
   const toasts = useToasts();
-  const d = useSecurityData(range, category, member, page, search, win);
+  const d = useSecurityData(range, category, member, page, search, win, kind, severity);
   const intel = useInvestigations(d.tick, !d.error);
   const aiError = (msg: string) => toasts.push("bad", `AI investigation: ${msg}`, 8000);
 
@@ -159,7 +180,7 @@ export function SecurityEvents() {
 
   const exportCsv = async () => {
     try {
-      const { blob, filename } = await api.securityExport({ range, category, member: member || undefined, q: search, window: win });
+      const { blob, filename } = await api.securityExport({ range, category, member: member || undefined, q: search, window: win, kind, severity });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -182,7 +203,8 @@ export function SecurityEvents() {
       <StatCards summary={d.summary} error={d.error} />
       <EventsTable list={d.list} error={d.error} page={page} onPage={setPage} onOpen={setDetail} category={category}
         member={member} members={d.members} onMember={(m) => { setMember(m); setPage(1); }}
-        search={search} onSearch={(s) => { setSearch(s); setPage(1); }} />
+        search={search} onSearch={(s) => { setSearch(s); setPage(1); }}
+        kind={kind} onKind={(k) => { setKind(k); setPage(1); }} severity={severity} onSeverity={(v) => { setSeverity(v); setPage(1); }} />
       <AnalysisCard analysis={d.analysis} error={d.error} range={range} win={win} onDetails={() => setFindingsOpen(true)} onOpen={setDetail} latest={intel.latest} />
 
       {findingsOpen && d.analysis && (
@@ -357,12 +379,16 @@ const EMPTY_TEXT: Record<SecurityCategory, string> = {
   guests: "No visitor requests or guest activity in this period.",
 };
 
-function EventsTable({ list, error, page, onPage, onOpen, category, member, members, onMember, search, onSearch }: {
+function EventsTable({ list, error, page, onPage, onOpen, category, member, members, onMember, search, onSearch, kind, onKind, severity, onSeverity }: {
   search: string;
   onSearch: (s: string) => void;
   member: string;
   members: MemberDto[];
   onMember: (m: string) => void;
+  kind: EventKind | "";
+  onKind: (k: EventKind | "") => void;
+  severity: EventSeverity | "";
+  onSeverity: (s: EventSeverity | "") => void;
   list: SecurityEventsPage | null;
   error: string | null;
   page: number;
@@ -380,11 +406,25 @@ function EventsTable({ list, error, page, onPage, onOpen, category, member, memb
       <div class="se-table-head flex items-center justify-between gap-x-10 gap-y-6">
         <CardTitle icon="shieldCheck">{category === "all" ? "Recent Security Events" : TABS.find((t) => t.id === category)!.label}</CardTitle>
         <SearchBox value={search} onChange={onSearch} />
-        <select class="am-input am-select-sm se-select w-auto" aria-label="Member or visitor" value={member} onChange={(e) => onMember((e.target as HTMLSelectElement).value)}>
+      </div>
+      <div class="se-filters mt-6 grid gap-6" data-testid="se-filters">
+        <select class="am-input am-select-sm se-select min-w-0" aria-label="Member or visitor" value={member} onChange={(e) => onMember((e.target as HTMLSelectElement).value)}>
           <option value="">All members and visitors</option>
           <option value="unknown">Unknown visitors</option>
           {members.map((m) => <option key={m.id} value={String(m.id)}>{m.name}</option>)}
           {member && member !== "unknown" && !members.some((m) => String(m.id) === member) && <option value={member}>Member #{member}</option>}
+        </select>
+        <select class="am-input am-select-sm se-select min-w-0" aria-label="Event type" data-testid="se-kind" value={kind}
+          onChange={(e) => onKind((e.target as HTMLSelectElement).value as EventKind | "")}>
+          <option value="">All event types</option>
+          {KINDS.map((k) => <option key={k.id} value={k.id}>{k.label}</option>)}
+        </select>
+        <select class="am-input am-select-sm se-select min-w-0" aria-label="Severity" data-testid="se-severity" value={severity}
+          onChange={(e) => onSeverity((e.target as HTMLSelectElement).value as EventSeverity | "")}>
+          <option value="">Any severity</option>
+          <option value="critical">Critical</option>
+          <option value="warning">Warning</option>
+          <option value="info">Info</option>
         </select>
       </div>
       <div class="se-table-wrap mt-8 min-h-0 flex-1 overflow-hidden">
@@ -412,7 +452,7 @@ function EventsTable({ list, error, page, onPage, onOpen, category, member, memb
               </tr>
             ) : rows.length === 0 ? (
               <tr class="se-empty-row">
-                <td colSpan={5} role="status"><div class="py-12 text-(color:--text-muted)">{search.trim() ? `No events match "${search.trim()}" with these filters.` : EMPTY_TEXT[category]}</div></td>
+                <td colSpan={5} role="status"><div class="py-12 text-(color:--text-muted)">{search.trim() ? `No events match "${search.trim()}" with these filters.` : kind || severity ? "No events of this type or severity in this period." : EMPTY_TEXT[category]}</div></td>
               </tr>
             ) : (
               rows.map((r) => (

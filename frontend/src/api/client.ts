@@ -20,6 +20,8 @@ import type {
   SecurityEventDetail,
   SecurityEventsPage,
   SecurityRange,
+  EventKind,
+  EventSeverity,
   SecuritySummaryDto,
   SettingsDto,
   AlertPrefsDto,
@@ -388,6 +390,8 @@ export interface HealthDto {
   database?: boolean;
   /** false: this client may not read without a (valid) admin token */
   read_ok?: boolean;
+  /** true: changes from this client need the admin token */
+  token_for_changes?: boolean;
   /** face recognition service (a dependent service: never makes the backend "offline") */
   recognition?: { ready: boolean; reason: string | null };
 }
@@ -495,6 +499,8 @@ export interface SecurityQuery {
   q?: string;
   /** custom window in unix seconds; replaces `range` when set */
   window?: TimeWindow | null;
+  kind?: EventKind | "";
+  severity?: EventSeverity | "";
 }
 
 export interface TimeWindow {
@@ -521,6 +527,8 @@ function securityParams(q: SecurityQuery, extra: Record<string, string> = {}): s
   const p = new URLSearchParams({ category: q.category, ...extra });
   if (q.member) p.set("member", q.member);
   if (q.q && q.q.trim()) p.set("q", q.q.trim().slice(0, 100));
+  if (q.kind) p.set("kind", q.kind);
+  if (q.severity) p.set("severity", q.severity);
   return `${windowParams(q.range, q.window)}&${p}`;
 }
 

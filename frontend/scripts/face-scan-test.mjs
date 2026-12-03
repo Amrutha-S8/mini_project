@@ -101,7 +101,7 @@ if (mode === "novision") {
 
   // rescan from the card menu, then cancel: nothing changes, camera off
   await page.getByRole("button", { name: "Actions for Amrutha S" }).click();
-  await page.getByRole("menuitem", { name: "Update photo" }).click();
+  await page.getByRole("menuitem", { name: /^Edit details/ }).click();
   await page.getByRole("button", { name: "Scan Face (5 angles)" }).click();
   await page.waitForTimeout(2500);
   await page.getByRole("button", { name: "Cancel scan" }).click();

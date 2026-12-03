@@ -18,6 +18,8 @@ export interface BackendInfo {
   database: boolean | null;
   /** false: this tab may not read without a valid admin token (another device, or strict mode) */
   readOk: boolean | null;
+  /** true: changes from this tab need the admin token (another device); false: this laptop */
+  changesNeedToken: boolean | null;
   /** face recognition service; null: unknown */
   recognition: { ready: boolean; reason: string | null } | null;
   /** unix ms of the next automatic check */
@@ -33,7 +35,7 @@ export function retryDelay(failures: number): number {
   return failures <= 0 ? POLL_MS : Math.min(MAX_RETRY_MS, POLL_MS * 2 ** (failures - 1));
 }
 
-let info: BackendInfo = { state: "checking", lastOkAt: null, database: null, readOk: null, recognition: null, nextCheckAt: null, failures: 0 };
+let info: BackendInfo = { state: "checking", lastOkAt: null, database: null, readOk: null, changesNeedToken: null, recognition: null, nextCheckAt: null, failures: 0 };
 let timer = 0;
 let running = false;
 let inFlight: Promise<void> | null = null;
@@ -55,6 +57,7 @@ async function check(): Promise<void> {
     lastOkAt: h ? Date.now() : info.lastOkAt,
     database: h ? h.database !== false : info.database,
     readOk: h ? h.read_ok !== false : info.readOk,
+    changesNeedToken: h ? h.token_for_changes === true : info.changesNeedToken,
     recognition: h ? h.recognition ?? null : info.recognition,
     failures,
     nextCheckAt: running ? Date.now() + delay : null,
@@ -135,4 +138,9 @@ export function backendLabel(s: BackendState, live: boolean | null = null, datab
   if (s === "online") return { text: "System Online", tone: "ok", help: "The backend and database answer." };
   if (s === "offline") return { text: "Backend Offline", tone: "bad", help: offlineHelp() };
   return { text: "Connecting…", tone: "muted", help: "Checking the backend…" };
+}
+
+/** The latest known backend state, for timers that should not send requests while the backend is offline. */
+export function backendState(): BackendState {
+  return info.state;
 }

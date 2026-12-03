@@ -117,13 +117,17 @@ def check_backup(path: Path, schema_version: int) -> dict:
         missing = REQUIRED_TABLES - tables
         if missing:
             raise SystemSettingsError(f"not a Smart Home Security backup (missing {', '.join(sorted(missing))})")
+        # triggers and views would run inside the app after a restore: this app creates neither, so a backup with them is not ours
+        extra = [r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type IN ('trigger', 'view')")]
+        if extra:
+            raise SystemSettingsError("not a Smart Home Security backup (it contains triggers or views)")
         version = con.execute("PRAGMA user_version").fetchone()[0]
         if version > schema_version:
             raise SystemSettingsError(f"the backup is from a newer version (schema {version}, this app {schema_version})")
         count = lambda t: con.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]  # noqa: E731 - fixed table names
         return {"schema": version, "members": count("members"), "decisions": count("access_decisions"), "events": count("events")}
     except sqlite3.DatabaseError as e:
-        raise SystemSettingsError(f"the backup cannot be read: {e}") from None
+        raise SystemSettingsError("the backup cannot be read (not an intact SQLite database)") from None
     finally:
         con.close()
 

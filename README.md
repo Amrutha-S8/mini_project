@@ -13,11 +13,11 @@ says so, and with the backend down it says "Backend offline". Nothing shows inve
 
 | Page | What it does |
 |---|---|
-| 1. Dashboard | Security status (secure / active threats), events, recent activity and access overview for the last 24 hours, quick actions |
-| 2. Live Monitoring | Webcam stream to the backend, face boxes, recognition results, door state, live activity and alerts |
-| 3. Access Management | Family members: register, photo upload or webcam capture, face enrolment, edit, remove |
-| 4. Security Events | Event history with tabs, member and time filters, CSV export, HOLD resolution, advisory rule-based analysis, notification history. The header bell shows real alerts on every page |
-| 5. Analytics | Activity trend, ALLOW/DENY/HOLD distribution, suspicious activity, time of day, per-member statistics, 24 h / 7 d / 30 d / all, CSV export |
+| 1. Dashboard | Security status, backend / database / camera / recognition / door / alert-service status, today's counts, recent activity (time and age), access overview (today / 7 / 30 days), live camera picture (or a clear "not streaming" state), door control (Lock now, Unlock through Manual Override), quick actions |
+| 2. Live Monitoring | Webcam stream to the backend, face boxes (name only when confirmed, Unknown, Uncertain, or why a face is not analysed yet: move closer, too dark, hold still…), similarity, door state, live activity and alerts; reconnects the camera by itself after a disconnect |
+| 3. Access Management | Family members: register, guided five-angle face scan, photo upload or webcam capture, edit, access schedule, deactivate, remove (with confirmation); guests: requests, approval, permissions and validity, revoke / deactivate / delete face data (with confirmation), visit history; HOLD approvals |
+| 4. Security Events | Event history with tabs, member, event type (granted, denied, unknown, guest, manual override, door, camera, system, notification failures) and severity filters, Today / 24 h / 7 / 30 / 90 days / all / custom range, search, pages, details with the decision chain, CSV export, HOLD resolution, advisory analysis. The header bell shows real alerts on every page |
+| 5. Analytics | Success / denial rate (defined denominator), attempts, unknown faces (visits), guest entries, alerts and repeated failures, manual overrides, notification results, camera connected / not connected time; trend per hour / day / week / month, decision distribution, time of day, busiest hour and weekday (only with enough data), per-person statistics; Today / 24 h / 7 / 30 / 90 days / all / custom; filters; CSV and PDF that match the page |
 | 6. Settings | Six sections: Access Control (face recognition, manual override, automatic relock 5/10/30/60 s), Camera (choice, connected status), Notifications (SMS by MSG91 and email: your details, method, Save & Connect, Send Test Message), Alert Preferences, Admin & Security (profile, admin access), System (theme, status). Advanced Settings (collapsed): thresholds, HOLD timeout, snapshot retention, backup/restore, MSG91 / SMTP connection and webhook, more alert types, AI model |
 
 Documents: [`docs/windows-setup.md`](docs/windows-setup.md) (install and test on Windows),
@@ -71,10 +71,12 @@ Unknown faces are **never enrolled automatically**. Members are enrolled only th
 * A webcam and Chrome or Edge. The built frontend (`frontend/dist`) is included and served by the backend;
   [Bun](https://bun.sh) is only needed to rebuild it.
 
-**Quickest start on Windows:** double-click **`start-windows.bat`** in the project folder. It finds Python 3.11,
+**Start on Windows:** double-click **`start-windows.bat`** in the project folder. It finds Python 3.11,
 creates `backend\.venv` once, installs the packages only when they are missing, creates `backend\.env` once,
-checks the configuration, starts the backend and opens the app. Keep its window open while you use the app;
-if something is missing it stops and says what to do.
+checks and (if needed) downloads the face models, checks the configuration, starts the backend and opens the app in
+the browser only when the backend answers. If the app is already running it just opens it (no second copy); if
+another program holds the port it says so. **Stop:** `stop-windows.bat` (stops only this app's server), Ctrl+C in
+the backend window, or close that window. If something is missing the window says what and how to fix it.
 
 Step-by-step Windows instructions, including how to test the webcam and recognition:
 **[`docs/windows-setup.md`](docs/windows-setup.md)**. In short, from `backend/` in Command Prompt:
@@ -156,12 +158,12 @@ ONNX Runtime or the models are missing.
 
 | Verified in the development sandbox (Linux, no camera, no PyPI) | Needs your Windows laptop |
 |---|---|
-| Backend: 232 passed, 1 skipped (the skip is the real-model vision test) | Installing numpy, OpenCV and ONNX Runtime; loading the real models (`test_vision_runtime.py`) |
-| Frontend: type check, 82 unit tests, production build | Real face detection, recognition, unknown and uncertain faces with your webcam |
-| Browser: Dashboard 22/22, Security Events 38/38, AI 26/26, search 15/15, strict token mode 8/8, Analytics 77/77, Settings 51/51, Access Management 31/31, structure 17/17, offline, navigation (0 errors) | Similarity thresholds and the liveness threshold for your camera |
-| HTTPS with a generated certificate, 12/12 live checks; other-device token rules (simulated LAN client address) | A real phone on your Wi-Fi |
-| Live Monitoring with Chromium's fake camera (real backend and scripted test server) | Real MSG91 SMS and SMTP email delivery, MSG91 delivery reports (tested against local fakes and the real code without internet only) |
-| AI with MOCK OpenAI-compatible servers (Ollama- and OpenAI-shaped) | A real language model and neural embeddings |
+| Backend: 495 passed, 1 skipped (the skip is the real-model test, which needs numpy / OpenCV / ONNX Runtime) | Installing numpy, OpenCV and ONNX Runtime; `test_vision_runtime.py` |
+| Frontend: type check, 104 unit tests, production build | Real face detection, registration and recognition with your webcam |
+| Browser (headless Chromium, real backend): Dashboard 59/59, Live Monitoring, Access Management 31/31, face scan 20/20, Security Events 42/42, Analytics 97/97, Settings 88/88, persistence and restart 37/37 + 7/7, connectivity 50/50, guests 28/28, notifications 16/16 + 12/12, integration 22/22, features 29/29, AI 26/26, LAN 12/12, strict 8/8, audit 11/11, search 15/15, structure 17/17 | Similarity thresholds and the liveness threshold on your camera |
+| The real SCRFD + ArcFace model files run with ONNX Runtime (Node) on sample photos: see [`docs/recognition.md`](docs/recognition.md) | Recognition accuracy with real people, light and distance |
+| Layout at 1920×1080, 1366×768, 1280×720 and 390 px, dark and light | A real phone on your Wi-Fi |
+| MSG91 / SMTP request format, statuses, webhook and failures against local fakes and the real code without internet | Real MSG91 SMS, SMTP email and MSG91 delivery reports |
 
 ## Known limits
 

@@ -1,7 +1,7 @@
 import { AdminTokenDialog } from "./access/ui";
 import { Sidebar } from "./components/Sidebar";
 import { Header } from "./components/Header";
-import { AccessOverviewCard, ConnectionBanner, QuickActionsCard, RecentActivityCard, SecurityStatusCard, StageStatusPill, SystemTiles, TotalEventsCard } from "./components/Cards";
+import { AccessOverviewCard, ConnectionBanner, LivePreview, QuickActionsCard, RecentActivityCard, SecurityStatusCard, StageStatusPill, SystemTiles, TotalEventsCard } from "./components/Cards";
 import { retryNow, useBackendInfo } from "./lib/backend";
 import { useEffect } from "preact/hooks";
 import { LiveMonitoring } from "./pages/LiveMonitoring";
@@ -95,7 +95,10 @@ function DashboardCards() {
           <ConnectionBanner state={backend.state} lastOkAt={backend.lastOkAt} nextCheckAt={backend.nextCheckAt} database={errors.summary === "database" ? false : backend.database} onRetry={retry} />
           <StageStatusPill status={stage} />
         </div>
-        <SystemTiles s={data.today} err={errors.summary} />
+        <div class="flex w-full flex-col items-center gap-8">
+          <LivePreview s={data.today} />
+          <SystemTiles s={data.today} err={errors.summary} onChanged={reload} />
+        </div>
       </div>
       <div class="right-col flex min-h-0 flex-col pb-12">
         <AccessOverviewCard s={data.overview} err={errors.overview} range={range} onRange={setRange} />

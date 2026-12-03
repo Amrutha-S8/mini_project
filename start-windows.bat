@@ -5,7 +5,11 @@ rem face recognition packages) and downloads the face models when they are missi
 rem Keep this window open while you use the app: closing it stops the backend.
 setlocal EnableExtensions
 title Smart Home Security - backend
-cd /d "%~dp0backend" || goto :nofolder
+cd /d "%~dp0backend" || goto :noenvexample
+echo  ERROR: backend\.env.example is missing, so backend\.env could not be created. Extract the project again.
+goto :end
+
+:nofolder
 
 echo.
 echo  Smart Home Security - starting the backend
@@ -38,6 +42,13 @@ if errorlevel 1 goto :novenv
 :venvok
 set "VPY=%CD%\.venv\Scripts\python.exe"
 echo  [2/5] Python environment: backend\.venv
+
+rem already running? (checked first, so a second double-click opens the app at once instead of re-checking everything)
+for /f "delims=" %%u in ('"%VPY%" scripts\local_app.py url 2^>nul') do set "URL=%%u"
+if not defined URL set "URL=http://127.0.0.1:8000"
+"%VPY%" scripts\local_app.py status >nul 2>&1
+if not errorlevel 1 goto :running
+if errorlevel 2 goto :portother
 
 rem ---------------------------------------------------------------- 3. packages (only when missing)
 "%VPY%" -c "import fastapi, starlette, pydantic, uvicorn, websockets, multipart, httpx" >nul 2>&1
@@ -82,7 +93,9 @@ echo  [3/5] Face recognition packages: OK
 
 rem ---------------------------------------------------------------- 4. settings file
 if exist ".env" goto :envok
+if not exist ".env.example" goto :noenvexample
 copy ".env.example" ".env" >nul
+if errorlevel 1 goto :noenvexample
 echo  [4/5] Created backend\.env from .env.example
 goto :envdone
 :envok
@@ -110,10 +123,8 @@ rem loads both models and runs them once: recognition shows as available only wh
 if errorlevel 1 echo  Face recognition will show as unavailable until the problem above is fixed. The rest of the app works.
 :modelsdone
 
-rem port from backend\.env (SHS_PORT=...), default 8000
-set "PORT=8000"
-for /f "tokens=2 delims==" %%p in ('findstr /B /C:"SHS_PORT=" .env 2^>nul') do set "PORT=%%p"
-set "URL=http://127.0.0.1:%PORT%"
+rem address from backend\.env (SHS_PORT, SHS_BIND_HOST, HTTPS when SHS_SSL_CERTFILE is set), default http://127.0.0.1:8000
+for /f "delims=" %%u in ('"%VPY%" scripts\local_app.py url 2^>nul') do set "URL=%%u"
 
 rem ---------------------------------------------------------------- 5. checks, then start
 echo.
@@ -121,12 +132,13 @@ echo  Configuration check (an ERROR about face models only means recognition is 
 "%VPY%" scripts\check_config.py
 echo.
 
-netstat -ano | findstr /R /C:":%PORT% .*LISTENING" >nul
-if not errorlevel 1 goto :portbusy
+"%VPY%" scripts\local_app.py status >nul 2>&1
+if not errorlevel 1 goto :running
+if errorlevel 2 goto :portother
 
 echo  [5/5] Starting the backend at %URL%
 echo        The app opens in your browser in a few seconds. Keep this window open.
-echo        To stop the backend: press Ctrl+C in this window.
+echo        To stop the backend: press Ctrl+C here, close this window, or run stop-windows.bat.
 echo.
 rem open the browser only when the backend really answers (up to 90 s, e.g. while face models load)
 start "" /min "%VPY%" scripts\open_when_ready.py %URL% 90
@@ -145,14 +157,12 @@ for %%f in ("%LOCALAPPDATA%\Programs\Python\Python311\python.exe" "%ProgramFiles
 exit /b 0
 
 rem ---------------------------------------------------------------- messages
-:portbusy
-"%VPY%" -c "import json,sys,urllib.request;b=json.load(urllib.request.urlopen(sys.argv[1]+'/api/health',timeout=3));sys.exit(0 if b.get('ok') is True and 'version' in b else 1)" %URL% >nul 2>&1
-if errorlevel 1 goto :portother
+:running
 echo  Smart Home Security is already running (another window). Opening %URL% - no second copy is started.
 start "" %URL%
 goto :end
 :portother
-echo  ERROR: port %PORT% is used by another program, not by Smart Home Security.
+echo  ERROR: the address %URL% is used by another program, not by Smart Home Security.
 echo  Close that program, or put SHS_PORT=8001 in backend\.env, then start this file again.
 goto :end
 
@@ -169,6 +179,10 @@ goto :end
 :nopackages
 echo  ERROR: the packages could not be installed. Check the internet connection and the messages above,
 echo  then start this file again.
+goto :end
+
+:noenvexample
+echo  ERROR: backend\.env.example is missing, so backend\.env could not be created. Extract the project again.
 goto :end
 
 :nofolder

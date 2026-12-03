@@ -49,8 +49,21 @@ export function faceStyle(face: Pick<FaceDto, "status" | "member" | "quality"> &
     case "uncertain":
       return { ...s, label: "Recognition Uncertain" };
     default:
-      return { ...s, label: face.quality.ok ? "Analyzing…" : "Hold still / face the camera" };
+      return { ...s, label: face.quality.ok ? "Analyzing…" : qualityLabel(face.quality.reason) };
   }
+}
+
+/** Short box label for why a face is not analysed yet (the backend's quality reason). */
+export function qualityLabel(reason: string | null | undefined): string {
+  const r = (reason ?? "").toLowerCase();
+  if (r.includes("too small")) return "Move closer";
+  if (r.includes("too dark")) return "Too dark: add light";
+  if (r.includes("overexposed")) return "Too bright";
+  if (r.includes("blurry")) return "Hold still";
+  if (r.includes("outside the picture")) return "Step into the view";
+  if (r.includes("turned too far")) return "Face the camera";
+  if (r.includes("flat") || r.includes("covered")) return "Face not clear";
+  return "Hold still / face the camera";
 }
 
 export interface ActivityItem {
@@ -127,7 +140,7 @@ export function packFrame(seq: number, clientMs: number, jpeg: ArrayBuffer): Arr
   return out.buffer;
 }
 
-export type CameraErrorKind = "denied" | "notfound" | "busy" | "insecure" | "unsupported" | "other";
+export type CameraErrorKind = "denied" | "notfound" | "busy" | "disconnected" | "insecure" | "unsupported" | "other";
 
 export function describeCameraError(e: unknown): { kind: CameraErrorKind; message: string } {
   const name = (e as { name?: string })?.name ?? "";

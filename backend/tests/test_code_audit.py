@@ -248,4 +248,5 @@ def test_non_ascii_webhook_tokens_and_signatures_are_rejected_not_500(settings, 
     with TestClient(app, raise_server_exceptions=False) as c:
         assert c.post("/api/notifications/msg91-dlr/%C3%A9", content="data=[]",
                       headers={"Content-Type": "application/x-www-form-urlencoded"}).status_code == 404
+        # the snapshot-link route was removed with WhatsApp: it must not exist (falls through to the 404 of the API)
         assert c.get(f"/api/media/snapshot/1.jpg?exp={int(clock()) + 60}&sig={'é' * 64}").status_code == 404

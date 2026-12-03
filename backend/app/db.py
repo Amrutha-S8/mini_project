@@ -73,6 +73,8 @@ CREATE INDEX IF NOT EXISTS ix_events_type ON events(type, created_at);
 CREATE INDEX IF NOT EXISTS ix_decisions_hold ON access_decisions(hold_state);
 CREATE INDEX IF NOT EXISTS ix_decisions_parent ON access_decisions(parent_id);
 CREATE INDEX IF NOT EXISTS ix_faces_member ON face_embeddings(member_id);
+CREATE INDEX IF NOT EXISTS ix_events_decision ON events(decision_id);
+CREATE INDEX IF NOT EXISTS ix_decisions_member ON access_decisions(member_id);
 CREATE TABLE IF NOT EXISTS notifications (
   id INTEGER PRIMARY KEY,
   created_at REAL NOT NULL,
@@ -81,6 +83,7 @@ CREATE TABLE IF NOT EXISTS notifications (
   status TEXT NOT NULL,
   detail TEXT
 );
+CREATE INDEX IF NOT EXISTS ix_notifications_time ON notifications(created_at);
 CREATE TABLE IF NOT EXISTS door_state_log (
   id INTEGER PRIMARY KEY,
   created_at REAL NOT NULL,
@@ -241,6 +244,7 @@ CREATE TABLE IF NOT EXISTS visitor_requests (
 );
 CREATE INDEX IF NOT EXISTS ix_visitor_state ON visitor_requests(state, created_at);
 CREATE INDEX IF NOT EXISTS ix_visitor_phone ON visitor_requests(phone, created_at);
+CREATE INDEX IF NOT EXISTS ix_visitor_kind ON visitor_requests(kind, created_at);
 CREATE TABLE IF NOT EXISTS otp_codes (
   id INTEGER PRIMARY KEY,
   request_id INTEGER NOT NULL REFERENCES visitor_requests(id) ON DELETE CASCADE,
