@@ -137,11 +137,11 @@ export function MemberDialog({ member, onClose, onSaved }: { member: MemberDto |
               {photo ? (
                 <>
                   <div class="font-semibold" data-testid="photo-kind">
-                    {photo.source === "scan" ? "Face scan: front, left, right, up and down captured" : photo.source === "webcam" ? "Photo captured from webcam" : "Photo selected"} · {photo.width} × {photo.height}
+                    {photo.source === "scan" ? `Face scan: ${["front", "left", "right", ...(scanAngles?.up ? ["up"] : []), ...(scanAngles?.down ? ["down"] : [])].join(", ")} captured` : photo.source === "webcam" ? "Photo captured from webcam" : "Photo selected"} · {photo.width} × {photo.height}
                   </div>
                   <div class="text-(color:--text-muted)">
                     {photo.source === "scan"
-                      ? `All five views are checked again and enrolled when you ${editing ? "save" : "register"}. The front view becomes the profile photo.`
+                      ? `All views are checked again and enrolled when you ${editing ? "save" : "register"}. The front view becomes the profile photo.`
                       : `This exact photo is sent for face enrollment when you ${editing ? "save" : "register"}.`}
                   </div>
                   {photo.warning && <div class="am-warn-text mt-2">{photo.warning}</div>}
@@ -157,7 +157,7 @@ export function MemberDialog({ member, onClose, onSaved }: { member: MemberDto |
                   <div class="text-(color:--text-muted)">A placeholder only. It is never used for face recognition. Add a real photo to enroll this member.</div>
                 </>
               )}
-              <div class="mt-4 text-11 text-(color:--text-muted)">Tips: one face, good light, no sunglasses. <strong>Scan Face</strong> guides you through five head angles for the most reliable recognition. Uploads: JPEG, PNG or WebP, up to 10 MB.</div>
+              <div class="mt-4 text-11 text-(color:--text-muted)">Tips: one face, good light, no sunglasses. <strong>Scan Face</strong> guides you through front, left and right (up and down optional) for the most reliable recognition. Uploads: JPEG, PNG or WebP, up to 10 MB.</div>
             </div>
           </div>
 
@@ -192,7 +192,7 @@ export function MemberDialog({ member, onClose, onSaved }: { member: MemberDto |
               </button>
               <button type="button" class="am-btn am-btn-primary" disabled={busy} onClick={() => { setPhotoError(null); setScanOpen(true); }}
                 title="Recommended: captures front, left, right, up and down for more reliable recognition">
-                <Icon name="scanFace" size="0.95rem" /> Scan Face (5 angles)
+                <Icon name="scanFace" size="0.95rem" /> Scan Face
               </button>
               {(photo || showExisting) && (
                 <button type="button" class="am-btn am-btn-quiet" disabled={busy}

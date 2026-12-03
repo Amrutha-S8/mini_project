@@ -620,13 +620,14 @@ def create_app(
 
     # ------------------------------------------------------------ guided multi-angle face scan
     SCAN_ANGLES = ("left", "right", "up", "down")  # plus the front photo, which becomes the profile photo
+    SCAN_REQUIRED = ("left", "right")  # up and down are optional: the scan can be finished after front, left, right
 
     def _cosine(a: list[float], b: list[float]) -> float:
         na, nb = math.sqrt(sum(x * x for x in a)), math.sqrt(sum(x * x for x in b))
         return sum(x * y for x, y in zip(a, b)) / (na * nb) if na and nb else -1.0
 
     async def _check_scan(front: bytes, angles: dict[str, bytes], member_id: Optional[int], guest_id: Optional[int] = None):
-        """Check a five-angle scan before anything is saved. Raises 4xx with the failing angle; returns (kind, front_face, faces).
+        """Check a face scan (front, left, right; up and down when given) before anything is saved. Raises 4xx with the failing angle; returns (kind, front_face, faces).
 
         Every image must show exactly one clear face, turned the way its angle says (checked from the landmarks), and
         every angle must be the same person as the front photo. A scan that already matches ANOTHER member is refused.
@@ -634,12 +635,13 @@ def create_app(
         analyzer, reason = vision()
         if analyzer is None:
             raise HTTPException(503, f"the face scan needs face recognition running: {reason}")
-        missing = [a for a in SCAN_ANGLES if not angles.get(a)]
+        missing = [a for a in SCAN_REQUIRED if not angles.get(a)]
         if missing:
             raise HTTPException(422, f"face scan incomplete: missing {', '.join(missing)}")
+        given = [a for a in SCAN_ANGLES if angles.get(a)]
         try:
             kind = photos.validate(front, settings.max_photo_bytes)
-            for a in SCAN_ANGLES:
+            for a in given:
                 photos.validate(angles[a], settings.max_photo_bytes)
         except photos.PhotoError as e:
             raise HTTPException(422, f"face scan: {e}")
@@ -650,7 +652,7 @@ def create_app(
         if fp is None or pose.classify(fp, None) != "front":
             raise HTTPException(422, "front: the face is not looking straight at the camera")
         faces = {}
-        for a in SCAN_ANGLES:
+        for a in given:
             face, err = await _one_face(analyzer, angles[a])
             if face is None:
                 raise HTTPException(422, f"{a}: {err}")
@@ -672,14 +674,15 @@ def create_app(
         return kind, front_face, faces
 
     def _apply_scan(member: dict, front: bytes, kind: str, front_face, faces: dict) -> dict:
-        """Save the front photo as the profile photo and store the five angles; replaces any earlier scan."""
+        """Save the front photo as the profile photo and store the scanned angles; replaces any earlier scan."""
         result = _apply_photo(member, front, kind, front_face, None)
-        db.replace_scan_faces(member["id"], [(a, faces[a].embedding, faces[a].det_score) for a in SCAN_ANGLES])
+        got = [a for a in SCAN_ANGLES if a in faces]
+        db.replace_scan_faces(member["id"], [(a, faces[a].embedding, faces[a].det_score) for a in got])
         reload_gallery()
-        events.emit("enrollment", "info", f"Face scan enrolled for {member['name']}: front, {', '.join(SCAN_ANGLES)}",
-                    member_id=member["id"], data={"angles": ["front", *SCAN_ANGLES]})
+        events.emit("enrollment", "info", f"Face scan enrolled for {member['name']}: front, {', '.join(got)}",
+                    member_id=member["id"], data={"angles": ["front", *got]})
         result["member"] = db.get_member(member["id"])
-        result["enrollment"]["angles"] = ["front", *SCAN_ANGLES]
+        result["enrollment"]["angles"] = ["front", *got]
         return result
 
     @app.post("/api/enroll/scan-check", dependencies=[Depends(require_admin)])
@@ -721,14 +724,15 @@ def create_app(
 
     @app.put("/api/members/{member_id}/face-scan", dependencies=[Depends(require_admin)])
     async def set_face_scan(member_id: int, front: UploadFile = File(...), left: UploadFile = File(...), right: UploadFile = File(...),
-                            up: UploadFile = File(...), down: UploadFile = File(...)):
-        """Replace the member's photo and face data with a guided five-angle scan. Nothing changes if any angle fails."""
+                            up: Optional[UploadFile] = File(None), down: Optional[UploadFile] = File(None)):
+        """Replace the member's photo and face data with a guided face scan (front, left, right; up and down optional).
+        Nothing changes if any angle fails."""
         member = db.get_member(member_id)
         if not member:
             raise HTTPException(404, "member not found")
         lim = settings.max_photo_bytes + 1
         front_b = await front.read(lim)
-        angles = {"left": await left.read(lim), "right": await right.read(lim), "up": await up.read(lim), "down": await down.read(lim)}
+        angles = {a: (await f.read(lim) if f is not None else b"") for a, f in (("left", left), ("right", right), ("up", up), ("down", down))}
         kind, front_face, faces = await _check_scan(front_b, angles, member_id)
         return _apply_scan(member, front_b, kind, front_face, faces)
 
@@ -942,17 +946,18 @@ def create_app(
 
     @app.put("/api/visitors/{rid}/face-scan", dependencies=[Depends(require_admin)])
     async def visitor_face_scan(rid: int, request: Request, front: UploadFile = File(...), left: UploadFile = File(...),
-                                right: UploadFile = File(...), up: UploadFile = File(...), down: UploadFile = File(...)):
+                                right: UploadFile = File(...), up: Optional[UploadFile] = File(None), down: Optional[UploadFile] = File(None)):
         """Register an approved guest's face, only after they agreed (consent), with the same five-angle scan and quality
         checks as members. Never from Live Monitoring frames; nothing is stored if any angle fails."""
         guest = _visitor_call(visitors.face_guest_for_scan, rid, _vtoken(request))  # approved + consent given + time window
         lim = settings.max_photo_bytes + 1
         front_b = await front.read(lim)
-        angles = {"left": await left.read(lim), "right": await right.read(lim), "up": await up.read(lim), "down": await down.read(lim)}
+        angles = {a: (await f.read(lim) if f is not None else b"") for a, f in (("left", left), ("right", right), ("up", up), ("down", down))}
         _, front_face, faces = await _check_scan(front_b, angles, None, guest_id=guest["id"])
-        items = [("front", front_face.embedding, front_face.det_score)] + [(a, faces[a].embedding, faces[a].det_score) for a in SCAN_ANGLES]
+        got = [a for a in SCAN_ANGLES if a in faces]
+        items = [("front", front_face.embedding, front_face.det_score)] + [(a, faces[a].embedding, faces[a].det_score) for a in got]
         store_guest_faces(db, guest["id"], items, clock())
-        return _visitor_call(visitors.face_registered, rid, guest, ["front", *SCAN_ANGLES])
+        return _visitor_call(visitors.face_registered, rid, guest, ["front", *got])
 
     # ------------------------------------------------------------ guests (homeowner)
     @app.get("/api/guests", dependencies=[Depends(require_reader)])

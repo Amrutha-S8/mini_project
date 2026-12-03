@@ -2,7 +2,7 @@
  * The visitor's side, on the door screen (Live Monitoring).
  *
  * First visit:   details -> one-time code (SMS to the visitor's phone) -> waiting for the homeowner -> approved ->
- *                consent question -> guided five-angle face scan -> registered.
+ *                consent question -> guided face scan (front, left, right; up and down optional) -> registered.
  * Returning guest without a face match: mobile number only -> code -> AccessEngine decides (door opens or not).
  *
  * This screen only shows what the backend reports. It never unlocks anything: entries come from AccessEngine
@@ -174,7 +174,7 @@ export function VisitorDialog({ onClose, cameraId = "front-door" }: { onClose: (
         {req && req.face_registration.available && !done && !scanning && req.face_registration.consent !== "declined" && (
           <div class="rounded-10 border border-(color:--card-border) p-12" data-testid="visitor-consent">
             <p class="m-0 font-semibold">Register your face for next time?</p>
-            <p class="m-0 mt-4 text-11 text-(color:--text-muted)">With your permission, the camera takes five pictures of your face (front, left, right, up, down).
+            <p class="m-0 mt-4 text-11 text-(color:--text-muted)">With your permission, the camera takes a few pictures of your face (front, left and right; up and down are optional).
               They are turned into face data stored only on this home's computer, so the door can recognise you while your permission is valid. The homeowner
               can delete it at any time. If you say no, you can still enter with a one-time code.</p>
             <div class="mt-10 flex gap-10">

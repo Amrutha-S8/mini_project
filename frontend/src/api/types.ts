@@ -166,7 +166,8 @@ export interface EnrollmentResult {
 }
 
 /** The four non-front views of a guided face scan (JPEG blobs). */
-export type FaceScanAngles = { left: Blob; right: Blob; up: Blob; down: Blob };
+/** Left and right are required; up and down are optional (the scan can be finished after front, left, right). */
+export type FaceScanAngles = { left: Blob; right: Blob; up?: Blob; down?: Blob };
 
 /** POST /api/enroll/scan-check: one frame during the guided scan. */
 export interface ScanCheckDto {

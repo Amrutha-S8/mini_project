@@ -53,9 +53,9 @@ await page.waitForTimeout(2000);
 await page.getByRole("button", { name: "Add Member" }).click();
 await page.locator("#am-name").fill("Amrutha S");
 await page.locator("#am-rel").selectOption({ index: 1 });
-check("Scan Face button is offered next to Upload and Capture", (await page.getByRole("button", { name: "Scan Face (5 angles)" }).count()) === 1
+check("Scan Face button is offered next to Upload and Capture", (await page.getByRole("button", { name: "Scan Face", exact: true }).count()) === 1
   && (await page.getByRole("button", { name: "Upload Photo" }).count()) === 1 && (await page.getByRole("button", { name: "Capture Photo" }).count()) === 1);
-await page.getByRole("button", { name: "Scan Face (5 angles)" }).click();
+await page.getByRole("button", { name: "Scan Face", exact: true }).click();
 
 if (mode === "novision") {
   const shown = await waitFor(async () => (await page.locator('[data-testid="scan-error"]').count()) === 1, 8000);
@@ -82,7 +82,9 @@ if (mode === "novision") {
   await page.waitForTimeout(300);
   await snap("scan-up");
   check("Then right, then up", atUp && (await page.locator('[data-scan-step="right"][data-state="done"]').count()) === 1);
-  const finished = await waitFor(async () => /Face scan: front, left, right, up and down captured/.test(await text('[data-testid="photo-kind"]')), 30000);
+  check("Up and down are marked optional, and Finish now is offered", (await page.locator('[data-scan-step="up"]').innerText()).includes("optional")
+    && (await page.locator('[data-testid="scan-finish"]').count()) === 1);
+  const finished = await waitFor(async () => /Face scan: front, left, right, up, down captured/.test(await text('[data-testid="photo-kind"]')), 30000);
   check("All five angles captured; the front view becomes the preview", finished && (await page.locator('[data-testid="photo-preview"] img').count()) === 1, await text('[data-testid="photo-kind"]'));
   await page.waitForTimeout(600);
   check("Camera is turned off after the scan", (await liveTracks()) === 0, `${await liveTracks()} live`);
@@ -102,12 +104,30 @@ if (mode === "novision") {
   // rescan from the card menu, then cancel: nothing changes, camera off
   await page.getByRole("button", { name: "Actions for Amrutha S" }).click();
   await page.getByRole("menuitem", { name: /^Edit details/ }).click();
-  await page.getByRole("button", { name: "Scan Face (5 angles)" }).click();
+  await page.getByRole("button", { name: "Scan Face", exact: true }).click();
   await page.waitForTimeout(2500);
   await page.getByRole("button", { name: "Cancel scan" }).click();
   await page.waitForTimeout(800);
   check("Cancelling a rescan turns the camera off and keeps the enrolment", (await liveTracks()) === 0 && (await api("/api/members")).items[0].face_count === 5);
-  await page.getByRole("button", { name: "Cancel" }).click();
+
+  // quick rescan: Finish now after front, left, right (up / down skipped)
+  check("Finish now is not offered before front, left and right", (await (async () => {
+    await page.getByRole("button", { name: "Scan Face", exact: true }).click();
+    await waitFor(async () => /1 of 5/.test(await text('[data-testid="scan-hint"]')), 8000);
+    return (await page.locator('[data-testid="scan-finish"]').count()) === 0;
+  })()));
+  const upAgain = await waitFor(async () => (await page.locator('[data-testid="scan-finish"]').count()) === 1, 20000);
+  await page.locator('[data-testid="scan-finish"]').click();
+  const quick = await waitFor(async () => /Face scan: front, left, right captured/.test(await text('[data-testid="photo-kind"]')), 10000);
+  check("Finish now ends the scan with front, left and right", upAgain && quick, await text('[data-testid="photo-kind"]'));
+  await page.waitForTimeout(500);
+  check("Camera is turned off after Finish now", (await liveTracks()) === 0, `${await liveTracks()} live`);
+  await snap("scan-finish-now");
+  await page.getByRole("button", { name: "Save Changes" }).click();
+  await page.waitForTimeout(2500);
+  const m3 = (await api("/api/members")).items[0];
+  check("Saved: enrolled from 3 angles (the old up / down replaced, nothing invented)", m3.face_count === 3 && m3.enrolled, JSON.stringify(m3));
+  check("Toast says enrolled from 3 angles", /enrolled from 3 angles \(front, left, right\)/.test(await text(".am-toast")), await text(".am-toast"));
 }
 check("No page errors", errors.length === 0, errors.join(" | "));
 console.log(JSON.stringify({ results, scanLog: process.env.SCAN_LOG ? scanLog : undefined }, null, 1));

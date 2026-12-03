@@ -10,7 +10,8 @@ is rotated so the eyes are level (head roll does not matter), then:
           larger = tilted DOWN.
 
 On a simulated 3D head (tests/test_liveness.py) 15 degrees of turn gives |yaw| ~0.15 and 10 degrees of tilt changes
-pitch by ~0.10. A flat photo, however it is held, stays below |yaw| 0.06, so it cannot pass the left/right steps.
+pitch by ~0.10. A flat photo, however it is held (turned up to 60 degrees, tilted, rolled), stays below |yaw| 0.08,
+so it cannot pass the left/right steps (they need 0.12).
 These limits are not yet measured with real faces on the Windows laptop (see docs/testing.md).
 """
 
@@ -27,11 +28,14 @@ FRONT_MAX_TILT = 0.06  # front pitch vs the front-facing value, when one is know
 # tilted up or down (for example looking down at the laptop) is not taken as the front view and used as the baseline.
 # Simulated head: 0.61 straight, about 0.47 / 0.76 at 15 degrees up / down. Wide on purpose: faces differ.
 FRONT_PITCH_RANGE = (0.48, 0.75)
-TURN_MIN_YAW = 0.15  # about 15 degrees
+# The scan should be quick: people naturally lift or drop the chin a little while turning, and a laptop webcam sits
+# below the face. So the turn and tilt limits are generous; the flat-photo margin (below) is kept.
+TURN_MIN_YAW = 0.12  # about 12 degrees (a flat photo stays below 0.08)
 TURN_MAX_YAW = 0.50  # about 45 degrees: beyond this the face models are unreliable
-TILT_MIN = 0.09  # about 9 degrees
+TURN_MAX_TILT = 0.18  # while turning left/right the chin may move up/down by about 18 degrees
+TILT_MIN = 0.07  # about 7 degrees
 TILT_MAX = 0.32  # about 30 degrees
-OFF_AXIS = 0.12  # while turning, the other direction must stay close to straight
+TILT_MAX_YAW = 0.15  # while tilting up/down the head may be turned by about 15 degrees
 
 
 @dataclass(frozen=True)
@@ -71,9 +75,9 @@ def classify(p: Pose, front_pitch: float | None) -> str | None:
             return "front"
         if tilt is not None and abs(tilt) <= FRONT_MAX_TILT:
             return "front"
-    if TURN_MIN_YAW <= yaw <= TURN_MAX_YAW and (tilt is None or abs(tilt) <= OFF_AXIS):
+    if TURN_MIN_YAW <= yaw <= TURN_MAX_YAW and (tilt is None or abs(tilt) <= TURN_MAX_TILT):
         return "left" if p.yaw > 0 else "right"
-    if tilt is not None and TILT_MIN <= abs(tilt) <= TILT_MAX and yaw <= OFF_AXIS:
+    if tilt is not None and TILT_MIN <= abs(tilt) <= TILT_MAX and yaw <= TILT_MAX_YAW:
         return "up" if tilt < 0 else "down"
     return None
 
@@ -94,15 +98,15 @@ def hint(p: Pose, target: str, front_pitch: float | None) -> str:
         return "Look straight at the camera"
     if target in ("left", "right"):
         want = 1 if target == "left" else -1
-        if tilt is not None and abs(tilt) > OFF_AXIS:
-            return "Keep your chin level while you turn"
+        if tilt is not None and abs(tilt) > TURN_MAX_TILT:
+            return ("Lower your chin a little while you turn" if tilt < 0 else "Raise your chin a little while you turn")
         if p.yaw * want > TURN_MAX_YAW:
             return f"Too far: turn back a little to your {'right' if target == 'left' else 'left'}"
         return f"Turn your head slowly to your {target}" if p.yaw * want < TURN_MIN_YAW / 2 else f"A little more to your {target}"
     # up / down
     if tilt is None:
         return "Look straight at the camera first"
-    if abs(p.yaw) > OFF_AXIS:
+    if abs(p.yaw) > TILT_MAX_YAW:
         return "Face the camera, then tilt"
     want = -1 if target == "up" else 1
     if tilt * want > TILT_MAX:

@@ -8,6 +8,8 @@
 
 export const SCAN_STEPS = ["front", "left", "right", "up", "down"] as const;
 export type ScanAngle = (typeof SCAN_STEPS)[number];
+/** Front, left and right are needed; up and down make recognition more reliable but can be skipped. */
+export const REQUIRED_STEPS = 3;
 
 export const STEADY = 2; // accepted frames in a row before an angle is captured
 export const SLOW_AFTER_MS = 15000; // show extra tips when one angle takes longer than this
@@ -63,10 +65,14 @@ export function applyCheck(s: ScanState, r: ScanCheck, frame: Blob, now: number)
   };
 }
 
-/** The four non-front angles, in order, once the scan is complete. */
-export function scanAngles(s: ScanState): Record<Exclude<ScanAngle, "front">, Blob> | null {
+/** The non-front angles, once front, left and right are captured (up and down only when they were captured too). */
+export function scanAngles(s: ScanState): { left: Blob; right: Blob; up?: Blob; down?: Blob } | null {
   const c = s.captured;
-  return c.front && c.left && c.right && c.up && c.down ? { left: c.left, right: c.right, up: c.up, down: c.down } : null;
+  if (!(c.front && c.left && c.right)) return null;
+  return { left: c.left, right: c.right, ...(c.up ? { up: c.up } : {}), ...(c.down ? { down: c.down } : {}) };
 }
+
+/** Front, left and right are captured: the scan may be finished now, skipping the optional up / down. */
+export const canFinishEarly = (s: ScanState) => !scanDone(s) && s.step >= REQUIRED_STEPS;
 
 export const slow = (s: ScanState, now: number) => !scanDone(s) && now - s.stepStartedAt > SLOW_AFTER_MS;

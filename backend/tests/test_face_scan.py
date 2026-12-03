@@ -77,6 +77,19 @@ def test_a_flat_photo_can_never_pass_the_left_or_right_step():
                 assert got not in ("left", "right"), (yaw, pitch, roll, got)
 
 
+def test_turning_accepts_a_natural_chin_movement_and_small_turns():
+    """Found on the laptop: people lift or drop the chin while turning, so 'Keep your chin level' kept the scan stuck."""
+    front = pose.estimate(project(HEAD))
+    for yaw in (-15, -25, 15, 25):
+        for pitch in (-12, 0, 12):
+            assert pose.classify(pose.estimate(project(HEAD, yaw, pitch)), front.pitch) == ("left" if yaw < 0 else "right"), (yaw, pitch)
+    for pitch in (-10, 10):  # up / down with the head turned a little
+        for yaw in (-8, 8):
+            assert pose.classify(pose.estimate(project(HEAD, yaw, pitch)), front.pitch) == ("up" if pitch < 0 else "down"), (yaw, pitch)
+    p = pose.estimate(project(HEAD, -20, -22))  # turned and tilted far up: one clear instruction
+    assert pose.classify(p, front.pitch) is None and pose.hint(p, "left", front.pitch) == "Lower your chin a little while you turn"
+
+
 def test_a_tilted_head_is_not_taken_as_the_front_view():
     """Found by the browser test: with no front value yet, a head tilted down was accepted as 'front', and the
     wrong baseline then made the other angles impossible."""
@@ -190,12 +203,29 @@ def test_register_with_a_full_scan_enrols_all_five_angles(client):
     ({"down": "far-left"}, "down: the head is not turned down (between angles)"),
     ({"front": "left"}, "front: the face is not looking straight at the camera"),
     ({"up_who": "ravi"}, "up: this does not look like the same person as the front photo"),
-    ({"skip_down": True}, "face scan incomplete: missing down"),
-], ids=["left-is-right", "up-is-front", "down-too-far", "front-is-turned", "different-person", "missing-angle"])
+    ({"skip_left": True}, "face scan incomplete: missing left"),
+    ({"skip_right": True, "skip_up": True, "skip_down": True}, "face scan incomplete: missing right"),
+    ({"skip_up": True, "down": "left"}, "down: the head is not turned down (looks left)"),
+], ids=["left-is-right", "up-is-front", "down-too-far", "front-is-turned", "different-person", "missing-left", "missing-right",
+        "optional-angle-still-checked"])
 def test_a_bad_scan_is_refused_and_nothing_is_saved(client, override, message):
     r = register_scan(client, **override)
     assert r.status_code == 422 and message in r.json()["detail"], r.text
     assert nothing_saved(client)
+
+
+def test_up_and_down_are_optional_front_left_right_is_enough(client):
+    """The quick scan: finished after front, left and right. Each given angle is still checked; nothing is invented."""
+    r = register_scan(client, skip_up=True, skip_down=True)
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert body["enrollment"]["angles"] == ["front", "left", "right"]
+    m = body["member"]
+    assert m["face_count"] == 3 and faces_of(client, m["id"]) == ["profile", "scan-left", "scan-right"]
+    msgs = [e["message"] for e in client.get("/api/events?type=enrollment").json()["items"]]
+    assert any("Face scan enrolled for Amrutha S: front, left, right" in x and "up" not in x.split(":")[-1] for x in msgs)
+    _, res = stream(client, [frame("amrutha_close")] * 3)
+    assert res[2]["faces"][0]["status"] == "recognized" and res[2]["faces"][0]["member"]["id"] == m["id"]
 
 
 def test_a_scan_with_two_faces_in_one_angle_is_refused(client):

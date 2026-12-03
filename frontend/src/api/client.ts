@@ -232,7 +232,7 @@ export const api = {
     if (scan) for (const [a, b] of Object.entries(scan)) fd.append(`scan_${a}`, b, `${a}.jpg`);
     return admin<MemberPhotoResult>("POST", "/api/members/register", fd);
   },
-  /** Replace a member's photo and face data with a guided five-angle scan. */
+  /** Replace a member's photo and face data with a guided face scan (front, left, right; up and down optional). */
   setFaceScan: (id: number, front: Blob, scan: FaceScanAngles) => {
     const fd = new FormData();
     fd.append("front", front, "front.jpg");

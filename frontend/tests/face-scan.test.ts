@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { applyCheck, currentAngle, initialScan, SCAN_STEPS, scanAngles, scanDone, slow, STEADY, SLOW_AFTER_MS, type ScanCheck } from "../src/access/scan";
+import { applyCheck, canFinishEarly, currentAngle, initialScan, REQUIRED_STEPS, SCAN_STEPS, scanAngles, scanDone, slow, STEADY, SLOW_AFTER_MS, type ScanCheck } from "../src/access/scan";
 
 const ok = (pitch: number | null = 0.61): ScanCheck => ({ ok: true, hint: "Hold still…", pitch, faces: 1 });
 const no = (hint = "Turn your head slowly to your left"): ScanCheck => ({ ok: false, hint, pitch: 0.6, faces: 1 });
@@ -45,6 +45,21 @@ describe("guided face scan steps", () => {
     let s = initialScan(0);
     for (let i = 0; i < STEADY; i++) s = applyCheck(s, ok(), blob("f"), 1);
     expect(scanAngles(s)).toBeNull();
+  });
+
+  test("up and down are optional: Finish now is offered only after front, left and right", () => {
+    let s = initialScan(0);
+    expect(REQUIRED_STEPS).toBe(3);
+    for (const angle of SCAN_STEPS.slice(0, 2)) for (let i = 0; i < STEADY; i++) s = applyCheck(s, ok(), blob(angle), 1);
+    expect(canFinishEarly(s)).toBe(false); // right is still missing
+    expect(scanAngles(s)).toBeNull();
+    for (let i = 0; i < STEADY; i++) s = applyCheck(s, ok(), blob("right"), 1);
+    expect(canFinishEarly(s)).toBe(true);
+    expect(Object.keys(scanAngles(s)!)).toEqual(["left", "right"]); // nothing invented for up / down
+    for (let i = 0; i < STEADY; i++) s = applyCheck(s, ok(), blob("up"), 1);
+    expect(Object.keys(scanAngles(s)!)).toEqual(["left", "right", "up"]);
+    for (let i = 0; i < STEADY; i++) s = applyCheck(s, ok(), blob("down"), 1);
+    expect(canFinishEarly(s)).toBe(false); // complete: nothing left to skip
   });
 
   test("tips appear when one angle takes long, and the timer restarts on each new angle", () => {
