@@ -3,6 +3,7 @@ import type { ComponentChildren } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { Icon, type IconName } from "../components/Icon";
 import { SecureShield } from "../components/Graphics";
+import { Portal } from "../components/Portal";
 import { api } from "../api/client";
 import type { EventDto, FaceDto } from "../api/types";
 import { navigate, useClock } from "../lib/hooks";
@@ -432,13 +433,14 @@ function AlertCard({ event, reachable }: { event: EventDto | null; reachable: bo
       <CardTitle icon="triangleAlert" tone={event ? "text-bad" : "text-[#9fd0ff]"}>Suspicious Activity Alert</CardTitle>
       {event ? (
         <div class="mt-6 flex min-h-0 flex-1 items-center gap-12">
-          <div class="h-52 w-52 shrink-0 overflow-hidden rounded-8 border border-[rgba(255,61,94,0.6)] bg-[#01040f]">
-            {event.has_snapshot && imgOk ? (
-              <AuthedImg src={api.snapshotUrl(event.id)} alt="Snapshot of the unknown person" class="h-full w-full object-cover" onError={() => setImgOk(false)} />
-            ) : (
-              <div class="grid h-full place-items-center text-9 text-(color:--text-muted)">No snapshot</div>
-            )}
-          </div>
+          {event.has_snapshot && imgOk ? (
+            <button type="button" class="alert-thumb h-56 w-56 shrink-0 overflow-hidden rounded-8 border border-[rgba(255,61,94,0.6)]"
+              aria-label="View the full captured photo" data-testid="alert-thumb" onClick={() => setOpen(true)}>
+              <AuthedImg src={api.snapshotUrl(event.id)} alt="Snapshot of the unknown person" onError={() => setImgOk(false)} />
+            </button>
+          ) : (
+            <div class="grid h-56 w-56 shrink-0 place-items-center rounded-8 border border-[rgba(255,61,94,0.6)] bg-[#01040f] text-9 text-(color:--text-muted)">No snapshot</div>
+          )}
           <div class="min-w-0 flex-1">
             <div class="text-12 font-semibold whitespace-nowrap text-bad">Unknown Person Detected</div>
             <div class="mt-3 text-10 text-(color:--text-muted)">
@@ -452,7 +454,7 @@ function AlertCard({ event, reachable }: { event: EventDto | null; reachable: bo
       ) : (
         <p class="m-0 mt-12 text-12 text-(color:--text-muted)">{reachable === false ? "Backend offline: alerts unavailable." : "No unknown persons detected."}</p>
       )}
-      {open && event && <AlertDetails event={event} onClose={() => setOpen(false)} />}
+      {open && event && <Portal><AlertDetails event={event} onClose={() => setOpen(false)} /></Portal>}
     </Card>
   );
 }
@@ -465,15 +467,20 @@ function AlertDetails({ event, onClose }: { event: EventDto; onClose: () => void
   }, []);
   const d = (event.data ?? {}) as Record<string, unknown>;
   return (
-    <div class="fixed inset-0 z-50 grid place-items-center bg-[rgba(0,2,13,0.7)]" onClick={onClose}>
-      <div role="dialog" aria-label="Alert details" class="menu pop w-420 rounded-12 p-16" onClick={(e) => e.stopPropagation()}>
+    <div class="fixed inset-0 z-50 grid place-items-center overflow-y-auto bg-[rgba(0,2,13,0.7)] p-16" onClick={onClose}>
+      <div role="dialog" aria-modal="true" aria-label="Alert details" data-testid="alert-details"
+        class="menu pop w-560 max-w-[calc(100vw-2rem)] rounded-12 p-16" onClick={(e) => e.stopPropagation()}>
         <div class="flex items-center justify-between">
           <h3 class="m-0 text-15 font-semibold text-bad">Unknown Person Detected</h3>
           <button type="button" aria-label="Close" class="cursor-pointer border-0 bg-transparent p-2" onClick={onClose}>
             <Icon name="x" size="1.125rem" />
           </button>
         </div>
-        {event.has_snapshot && <AuthedImg src={api.snapshotUrl(event.id)} alt="Snapshot" class="mt-10 max-h-240 w-full rounded-8 object-contain" />}
+        {event.has_snapshot && (
+          <div class="mt-10 rounded-8 bg-[#01040f] p-4" data-testid="alert-photo">
+            <AuthedImg src={api.snapshotUrl(event.id)} alt="Captured photo of the unknown person" class="alert-photo rounded-6" />
+          </div>
+        )}
         <dl class="mt-10 grid grid-cols-[auto_1fr] gap-x-12 gap-y-4 text-12">
           <dt class="text-(color:--text-muted)">Time</dt>
           <dd class="m-0">{fmtStamp(event.created_at * 1000)}</dd>

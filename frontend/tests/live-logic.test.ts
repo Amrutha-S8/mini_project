@@ -51,6 +51,14 @@ describe("eventToActivity", () => {
     expect(eventToActivity(ev("door_state", { state: "UNLOCKED" }))).toMatchObject({ text: "Door unlocked (virtual)", tone: "ok" });
     expect(eventToActivity(ev("notification_not_configured"))?.text).toBe("Alert not sent: notifications not configured");
   });
+  test("notification steps say only what the provider confirmed, with the reason for a failure", () => {
+    expect(eventToActivity(ev("notification_accepted", { channel: "sms" }))?.text).toBe("Alert submitted by SMS: delivery not confirmed yet");
+    expect(eventToActivity(ev("notification_sent", { channel: "sms", delivery: "delivered" }))?.text).toBe("Alert delivered by SMS (confirmed by MSG91)");
+    const failed = { ...ev("notification_failed", { channel: "sms" }), message: "Alert not delivered by SMS (MSG91 rejected the auth key (check the key in MSG91 panel > Authkey))" };
+    expect(eventToActivity(failed)).toMatchObject({ text: "Alert not delivered by SMS: MSG91 rejected the auth key (check the key in MSG91 panel > Authkey)", tone: "hold" });
+    const fb = { ...ev("notification_failed", { channel: "sms" }), message: "Alert not delivered by SMS (the phone number was refused); sending it by Email instead" };
+    expect(eventToActivity(fb)?.text).toBe("Alert not delivered by SMS: the phone number was refused");
+  });
   test("unrelated event types are dropped", () => {
     expect(eventToActivity(ev("member_created"))).toBeNull();
   });

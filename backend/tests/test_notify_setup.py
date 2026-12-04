@@ -19,6 +19,7 @@ from test_notify import KEY, FakeMailer, FakeMsg91
 ADMIN = {"Authorization": "Bearer test-admin-token"}
 CONNECT = {"msg91_authkey": KEY, "msg91_template_id": "6650f1a2d6fc05", "smtp_host": "smtp.example.com", "smtp_port": 587,
            "smtp_user": "alerts@example.com", "smtp_password": "app-pass-123", "smtp_from": "alerts@example.com"}
+KEY_FROM_CONNECT = KEY
 DETAILS = {"name": "Amrutha", "phone": "+91 98123 45678", "email": "amrutha@example.com"}
 
 
@@ -215,6 +216,38 @@ def test_entry_denied_alert_follows_the_real_deny_decision(client, sms):
     job = client.st.db.one("SELECT * FROM notification_jobs WHERE short = 'Entry denied: Ravi'")
     ev = client.st.db.one("SELECT decision_id FROM events WHERE id = ?", (job["event_id"],))
     assert ev["decision_id"] == decisions[0]["id"]  # tied to the recorded AccessEngine decision
+
+
+def test_unknown_face_at_the_camera_sends_one_sms_and_reports_it_honestly(client, sms):
+    """The whole path: camera socket -> AccessEngine DENY -> one SMS job -> MSG91 -> Submitted, then Delivered only by
+    the delivery report. A second look by the same visitor sends nothing more."""
+    out = stream(client, "stranger")
+    deny = [f["decision"] for o in out for f in o["faces"] if f.get("decision")]
+    assert deny and deny[0]["outcome"] == "DENY" and deny[0]["member_id"] is None
+    client.st.notifier.drain()
+    assert [(c[1]["recipients"][0]["mobiles"], c[1]["recipients"][0]["alert"]) for c in sms.calls] == [("919812345678", "Unknown face denied")]
+    assert sms.calls[0][2] == {"authkey": KEY_FROM_CONNECT}  # the key travels in the header, never in the body
+    h = client.get("/api/notifications/history", headers=ADMIN).json()["items"]
+    assert len(h) == 1 and h[0]["status"] == "submitted" and h[0]["event_type"] == "access_decision"
+    types = [e["type"] for e in client.get("/api/events?limit=50").json()["items"]]
+    assert "unknown_person" in types and "notification_accepted" in types and "notification_sent" not in types  # not "delivered"
+    stream(client, "stranger")  # the same visitor again (a new track) within the repeat limit
+    client.st.notifier.drain()
+    assert len(sms.calls) == 1
+
+
+def test_unknown_face_refused_by_msg91_is_failed_with_the_reason(client, sms):
+    sms.refuse["919812345678"] = (401, {"type": "error", "message": "Authentication failure"})
+    stream(client, "stranger")
+    client.st.notifier.drain()
+    h = client.get("/api/notifications/history", headers=ADMIN).json()
+    by = {i["channel"]: i for i in h["items"]}
+    assert by["sms"]["status"] == "failed" and "auth key" in by["sms"]["error"]
+    # SMS only was chosen and Email is set up: the alert goes once by Email instead, and says so
+    assert by["email"]["status"] == "submitted" and len(h["items"]) == 2
+    assert "auth key" in h["latest_error"]["detail"] and KEY_FROM_CONNECT not in str(h)
+    failed = [e for e in client.get("/api/events?limit=50").json()["items"] if e["type"] == "notification_failed"]
+    assert failed and "auth key" in failed[0]["message"] and "sending it by Email instead" in failed[0]["message"]
 
 
 def test_door_and_access_engine_work_without_any_provider(make_settings, clock, tmp_path, sms):

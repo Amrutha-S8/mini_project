@@ -552,6 +552,27 @@ button {
 .alert-card {
   min-height: 0;
 }
+/* unknown-person snapshot: the whole captured picture, never cropped or stretched */
+.alert-thumb {
+  background: #01040f;
+  padding: 0;
+  cursor: zoom-in;
+}
+.alert-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.alert-photo {
+  display: block;
+  max-width: 100%;
+  max-height: min(48vh, 28rem);
+  width: auto;
+  height: auto;
+  margin: 0 auto;
+  object-fit: contain;
+}
 @media not ((min-width: 900px) and (min-aspect-ratio: 5/4)) {
   .live-grid {
     display: flex;
@@ -1066,6 +1087,10 @@ button {
 /* The unlayered base `button { font: inherit }` beats Tailwind's layered text-* utilities, so
    Page 3 buttons rendered at the inherited size. Scoped to Page 3 so other pages are untouched. */
 .access-grid button {
+  font: revert-layer;
+}
+/* menus and dialogs rendered at the end of <body> (components/Portal.tsx): same text sizes as inside the page */
+.portal-layer button {
   font: revert-layer;
 }
 /* Placeholder row: exactly four equal cards filling the card width. */

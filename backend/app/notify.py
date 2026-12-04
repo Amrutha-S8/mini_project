@@ -193,7 +193,9 @@ class Notifier:
             if out == "DENY" and kind == "AUTO" and unknown:
                 if not prefs.notify_unknown_person:
                     return None
-                return (f"unknown:{event.get('camera_id')}:{d.get('track_id')}",
+                # one alert per camera within the repeat limit: the same visitor looking away and back gets a new
+                # track id, which must not send a second SMS (every decision is still recorded in the app)
+                return (f"unknown:{event.get('camera_id')}",
                         f"{hi}Smart Home Security: an UNKNOWN FACE was denied entry at {event.get('camera_id') or 'the door'} ({at}). "
                         "The door stayed locked.", "Unknown face denied")
             if out == "DENY" and kind in ("AUTO", "TIMEOUT") and getattr(prefs, "notify_access_denied", True):

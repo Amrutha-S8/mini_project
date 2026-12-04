@@ -6,8 +6,9 @@
  * control settings and statistics live on Security Events, Settings and Analytics.
  */
 import { AuthedImg } from "../components/AuthedImg";
-import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { Icon } from "../components/Icon";
+import { Portal } from "../components/Portal";
 import { MemberAvatar } from "../components/Avatar";
 import { api, subscribeEvents } from "../api/client";
 import { backendState } from "../lib/backend";
@@ -187,11 +188,39 @@ function MemberCard({ member, index, onEdit, onAccess, onRemove, onRetry }: {
   const [open, setOpen] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
   const closeMenu = useCallback(() => setOpen(false), []);
-  useDismiss(open, ref, closeMenu);
+  useDismiss(open, ref, closeMenu, menuRef);
+  // The menu is rendered outside the card (Portal): the member row scrolls sideways and clipped it. It opens under
+  // the button, right-aligned to it, and is kept inside the window. It follows the button when the page or the row
+  // scrolls, and closes once the button itself is scrolled out of sight.
+  useLayoutEffect(() => {
+    if (!open) return setPos(null);
+    const place = () => {
+      const b = ref.current?.getBoundingClientRect();
+      const m = menuRef.current;
+      if (!b || !m) return;
+      const row = ref.current!.closest(".am-members")?.getBoundingClientRect();
+      const hidden = b.bottom < 0 || b.top > window.innerHeight || (row && (b.right < row.left || b.left > row.right));
+      if (hidden) return closeMenu();
+      const w = m.offsetWidth, h = m.offsetHeight, gap = 4, edge = 8;
+      const left = Math.min(Math.max(edge, b.right - w), window.innerWidth - w - edge);
+      const below = b.bottom + gap;
+      const top = below + h > window.innerHeight - edge && b.top - gap - h >= edge ? b.top - gap - h : Math.min(below, window.innerHeight - h - edge);
+      setPos({ top: Math.max(edge, top), left });
+    };
+    place();
+    window.addEventListener("resize", place);
+    document.addEventListener("scroll", place, true);
+    return () => {
+      window.removeEventListener("resize", place);
+      document.removeEventListener("scroll", place, true);
+    };
+  }, [open, closeMenu]);
   const badge = enrollBadge(member);
   const canRetry = member.has_photo && !member.enrolled;
-  const item = "flex w-full cursor-pointer items-center gap-8 rounded-6 border-0 bg-transparent px-8 py-6 text-left text-12 hover:bg-[rgba(70,140,255,0.15)]";
+  const item = "flex w-full cursor-pointer items-start gap-8 rounded-6 border-0 bg-transparent px-8 py-6 text-left text-12 leading-snug whitespace-normal hover:bg-[rgba(70,140,255,0.15)] [&>svg]:mt-2 [&>svg]:shrink-0";
   return (
     <div role="listitem" class="am-member rise-in relative flex flex-col items-center justify-start rounded-10 px-8 pt-16 pb-10" style={{ "--d": `${120 + index * 50}ms` }} data-member-id={member.id}>
       <div class="absolute top-6 right-4" ref={ref}>
@@ -199,7 +228,10 @@ function MemberCard({ member, index, onEdit, onAccess, onRemove, onRetry }: {
           <Icon name="ellipsisVertical" size="1rem" strokeWidth={2.6} />
         </button>
         {open && (
-          <div role="menu" class="menu pop absolute top-24 right-0 z-30 w-180 rounded-10 p-6">
+          <Portal>
+          <div role="menu" ref={menuRef} aria-label={`Actions for ${member.name}`} data-testid="member-menu"
+            class="am-member-menu menu pop fixed z-60 w-220 max-w-[calc(100vw-1rem)] rounded-10 p-6"
+            style={pos ? { top: `${pos.top}px`, left: `${pos.left}px` } : { top: "0px", left: "0px", visibility: "hidden" }}>
             <button type="button" role="menuitem" class={item} onClick={() => { setOpen(false); onEdit(member); }}>
               <Icon name="pencil" size="0.875rem" /> {member.has_photo ? "Edit details, photo or face scan" : "Edit details / add photo"}
             </button>
@@ -216,6 +248,7 @@ function MemberCard({ member, index, onEdit, onAccess, onRemove, onRetry }: {
               <Icon name="trash" size="0.875rem" /> Remove registration
             </button>
           </div>
+          </Portal>
         )}
       </div>
       <div class="am-avatar-ring grid h-72 w-72 shrink-0 place-items-center rounded-full">

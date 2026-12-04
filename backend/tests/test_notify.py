@@ -72,8 +72,8 @@ def make(settings, clock, sms=None, mail=None, who=WHO, method="sms", db=None, *
     return db, ev, n
 
 
-def deny_unknown(ev, track=1):
-    return ev.emit("access_decision", "critical", "DENY: unknown person", camera_id="front-door",
+def deny_unknown(ev, track=1, camera="front-door"):
+    return ev.emit("access_decision", "critical", "DENY: unknown person", camera_id=camera,
                    data={"outcome": "DENY", "kind": "AUTO", "member_id": None, "member_name": None, "guest_id": None, "track_id": track})
 
 
@@ -243,6 +243,23 @@ def test_repeat_limit_and_unique_jobs(settings, clock):
     assert n._new_job(jobs(db)[0]["event_id"], jobs(db)[0]["body"], "x", "sms") is None  # same alert, same channel: refused
 
 
+def test_same_visitor_with_a_new_track_is_not_alerted_twice(settings, clock):
+    """Found with the real camera: a visitor who looks away gets a new track id; that must not send a second SMS."""
+    t = FakeMsg91()
+    db, ev, n = make(settings, clock, sms=t)
+    for track in (1, 2, 3):
+        deny_unknown(ev, track=track)
+        clock.advance(10)
+    deny_unknown(ev, track=4, camera="back-door")  # another camera is another alert
+    n.drain()
+    assert [c[1]["recipients"][0]["alert"] for c in t.calls] == ["Unknown face denied", "Unknown face denied"]
+    assert len(db.query("SELECT * FROM events WHERE type = 'access_decision'")) == 4  # all recorded in the app
+    clock.advance(121)
+    deny_unknown(ev, track=5)
+    n.drain()
+    assert len(t.calls) == 3  # after the repeat limit the next visit alerts again
+
+
 def test_many_alerts_two_workers_no_duplicates(settings, clock, tmp_path):
     import threading
 
@@ -250,7 +267,7 @@ def test_many_alerts_two_workers_no_duplicates(settings, clock, tmp_path):
     path = tmp_path / "n.db"
     db, ev, n = make(settings, clock, sms=t, db=Database(path))
     for i in range(20):
-        deny_unknown(ev, track=i)
+        deny_unknown(ev, track=i, camera=f"cam-{i}")
     other = Notifier(replace(settings, **CREDS), db, ev, transport=t, clock=clock, recipient=lambda: dict(WHO), prefs=n.prefs)
     ts = [threading.Thread(target=x.run_due_retries) for x in (n, other, n, other)]
     [x.start() for x in ts]
@@ -264,7 +281,7 @@ def test_queued_alert_survives_a_restart_and_a_cut_off_send_is_not_repeated(sett
     t = FakeMsg91()
     db, ev, n = make(settings, clock, sms=t, db=Database(path))
     deny_unknown(ev, track=1)  # queued, not sent yet
-    deny_unknown(ev, track=2)
+    deny_unknown(ev, track=2, camera="back-door")
     with db.tx() as c:  # the second one was being sent when the backend stopped
         c.execute("UPDATE notification_jobs SET state = 'sending' WHERE id = 2")
     db.close()
@@ -289,7 +306,7 @@ def test_full_queue_drops_nothing(settings, clock):
     t = FakeMsg91()
     db, ev, n = make(settings, clock, sms=t)
     for i in range(130):
-        deny_unknown(ev, track=i)
+        deny_unknown(ev, track=i, camera=f"cam-{i}")
     n.drain()
     for _ in range(10):
         n.run_due_retries()
