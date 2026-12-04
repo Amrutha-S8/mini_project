@@ -8,12 +8,8 @@ import { api } from "../api/client";
 import { errText } from "../access/shared";
 import { eventRow } from "../events/logic";
 import type { DashboardRange, DashboardSummaryDto, SecurityEventDto } from "../api/types";
-import { errorText, type LoadError, type SecurityState, type StageStatus } from "../dashboard/useDashboard";
-import { useEffect, useState } from "preact/hooks";
-import { Modal } from "../access/ui";
-import { OverrideDialog } from "../access/sections";
-import { getAdminToken } from "../api/admin";
-import { useBackendInfo } from "../lib/backend";
+import { errorText, type LoadError, type SecurityState } from "../dashboard/useDashboard";
+import { useState } from "preact/hooks";
 
 /* Dashboard cards. Every value comes from the backend; null data = loading, an error, or the backend offline,
    and the card says which. Nothing is filled in with sample values. */
@@ -274,144 +270,6 @@ export function ConnectionBanner({ state, lastOkAt, nextCheckAt, database, onRet
         {inS !== null && ` · next check in ${inS} s`}
       </span>
       <button type="button" class="am-btn am-btn-sm" disabled={busy} onClick={retry} data-testid="dash-retry">{busy ? "Checking…" : "Retry now"}</button>
-    </div>
-  );
-}
-
-export function StageStatusPill({ status }: { status: StageStatus }) {
-  const color = status.tone === "ok" ? "#20F5A0" : status.tone === "warn" ? "#ffc53d" : status.tone === "bad" ? "#ff3d5e" : "#8ea4d2";
-  return (
-    <div class="dash-pill pointer-events-auto inline-flex max-w-full items-center gap-6 rounded-full px-10 py-4 text-11" data-testid="dash-stage-status" data-scanning={status.scanning}>
-      <span class={`status-dot h-7 w-7 shrink-0 rounded-full ${status.scanning ? "blink" : ""}`} style={{ background: color, color }} />
-      <span class="truncate" title={status.text}>{status.text}</span>
-    </div>
-  );
-}
-
-function Tile({ icon, label, value, sub, tone, to, query, testid, onClick }: {
-  icon: IconName; label: string; value: string; sub: string; tone?: "ok" | "warn" | "bad"; to: RouteId; query?: Record<string, string>; testid: string;
-  onClick?: () => void;
-}) {
-  const color = tone === "ok" ? "text-ok" : tone === "warn" ? "text-[#ffc53d]" : tone === "bad" ? "text-bad" : "";
-  return (
-    <button type="button" class="dash-tile glass-card pointer-events-auto flex min-w-0 cursor-pointer items-center gap-8 px-10 py-8 text-left"
-      onClick={onClick ?? (() => navigate(to, query))} data-testid={testid} title={sub}>
-      <Icon name={icon} size="1.25rem" class="glow-icon shrink-0" />
-      <span class="min-w-0 leading-tight">
-        <span class="block truncate text-10 text-(color:--text-muted)">{label}</span>
-        <span class={`block truncate text-12 font-semibold ${color}`} data-testid={`${testid}-value`}>{value}</span>
-        <span class="block truncate text-9 text-(color:--text-muted)">{sub}</span>
-      </span>
-    </button>
-  );
-}
-
-export function SystemTiles({ s, err, onChanged }: { s: DashboardSummaryDto | null; err: LoadError | null; onChanged: () => void }) {
-  const none = err ? errorText(err, "Status") : "Loading…";
-  const [doorOpen, setDoorOpen] = useState(false);
-  const n = s?.notifications;
-  const nMethod = n ? (n.method === "both" ? "SMS + Email" : n.method === "email" ? "Email" : "SMS") : "";
-  const nNeeds = n ? (n.method === "sms" ? [n.sms_service] : n.method === "email" ? [n.email_service] : [n.sms_service, n.email_service]) : [];
-  const nOk = !!n && nNeeds.every(Boolean) && (n.method === "email" || n.phone) && (n.method === "sms" || n.email);
-  const nLast = n?.last ? (n.last.status === "failed" ? "last message failed" : n.last.status === "delivered" ? "last message delivered"
-    : n.last.status === "not_configured" ? "last alert not sent" : "last message submitted") : "no messages yet";
-  const time = (t: number) => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  const relock = s?.door.state === "UNLOCKED" && s.door.unlocked_until ? `Relocks at ${time(s.door.unlocked_until)}` : null;
-  return (
-    <div class="dash-tiles grid gap-8" data-testid="dash-tiles">
-      <Tile icon="users" label="Family members & guests" testid="dash-members" to="access-management"
-        value={s ? String(s.members.total) : "–"} tone={s?.guests?.awaiting_approval ? "warn" : undefined}
-        sub={s ? (s.guests?.awaiting_approval ? `${s.guests.awaiting_approval} visitor${s.guests.awaiting_approval === 1 ? "" : "s"} waiting for approval`
-          : `${s.members.enrolled} enrolled · ${s.guests?.active ?? 0} guest${s.guests?.active === 1 ? "" : "s"}${s.guests?.allowed ? ` · ${s.guests.allowed} guest entr${s.guests.allowed === 1 ? "y" : "ies"}` : ""}`) : none} />
-      <Tile icon={s?.camera.connected ? "video" : "cameraOff"} label="Camera" testid="dash-camera" to="live-monitoring"
-        value={s ? (s.camera.connected ? (s.camera.streaming ? "Streaming" : "Connected") : "Disconnected") : "–"}
-        tone={s ? (s.camera.streaming ? "ok" : "warn") : undefined}
-        sub={s ? (s.camera.connected ? s.camera.label ?? "Camera" : "Start in Live Monitoring") : none} />
-      <Tile icon={s?.door.state === "UNLOCKED" ? "lockOpen" : "lock"} label="Virtual door" testid="dash-door" to="settings" onClick={s ? () => setDoorOpen(true) : undefined}
-        value={s ? (s.door.state === "UNLOCKED" ? "Unlocked" : "Locked") : "–"} tone={s ? (s.door.state === "UNLOCKED" ? "warn" : "ok") : undefined}
-        sub={s ? relock ?? `Since ${time(s.door.since)}` : none} />
-      <Tile icon="circlePause" label="Pending HOLD" testid="dash-holds" to="security-events" query={{ tab: "access" }}
-        value={s ? String(s.pending_holds.count) : "–"} tone={s ? (s.pending_holds.count ? "warn" : "ok") : undefined}
-        sub={s ? (s.pending_holds.count ? "Waiting for your decision" : "No pending approvals") : none} />
-      <Tile icon="bell" label={`Alerts${n ? ` (${nMethod})` : ""}`} testid="dash-notify" to="settings"
-        value={n ? (nOk ? "Connected" : "Not connected") : "–"} tone={n ? (nOk ? (n.last?.status === "failed" ? "warn" : "ok") : "warn") : undefined}
-        sub={n ? (nOk ? nLast : "Connect the service in Settings") : none} />
-      {doorOpen && s && <DoorDialog door={s.door} onClose={() => setDoorOpen(false)} onChanged={onChanged} />}
-    </div>
-  );
-}
-
-/** Door control: state, Lock now, and Unlock through Manual Override (AccessEngine records it, then unlocks). */
-function DoorDialog({ door, onClose, onChanged }: { door: DashboardSummaryDto["door"]; onClose: () => void; onChanged: () => void }) {
-  const [manualOn, setManualOn] = useState<boolean | null>(null);
-  const [relock, setRelock] = useState<number | null>(null);
-  const [override, setOverride] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [msg, setMsg] = useState<{ text: string; bad: boolean } | null>(null);
-  useEffect(() => {
-    api.accessSettings().then((a) => { setManualOn(a.manual_override_enabled); setRelock(a.auto_relock_enabled ? a.relock_seconds : null); },
-      (e) => setMsg({ text: errText(e), bad: true }));
-  }, []);
-  const unlocked = door.state === "UNLOCKED";
-  const lock = async () => {
-    setBusy(true);
-    try {
-      await api.lockDoor();
-      setMsg({ text: "Door locked. This was logged.", bad: false });
-      onChanged();
-    } catch (e) {
-      setMsg({ text: `Not locked: ${errText(e)}`, bad: true });
-    }
-    setBusy(false);
-  };
-  if (override)
-    return <OverrideDialog seconds={relock} onClose={() => { setOverride(false); onClose(); }} onDone={() => onChanged()} />;
-  return (
-    <Modal title="Virtual door" icon="tabletDoor" onClose={onClose} busy={busy}>
-      <div class="grid gap-10 text-12" data-testid="door-dialog">
-        <p class="m-0">The door is <b class={unlocked ? "text-[#ffc53d]" : "text-ok"} data-testid="door-state">{unlocked ? "UNLOCKED" : "LOCKED"}</b>
-          {unlocked && door.unlocked_until ? `, relocks at ${new Date(door.unlocked_until * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : ""}.</p>
-        <p class="m-0 text-11 text-(color:--text-muted)">Only AccessEngine opens the door. A manual unlock is recorded as a MANUAL ALLOW with your reason before the door opens.</p>
-        {msg && <p class={`m-0 text-11 ${msg.bad ? "am-error rounded-8 px-10 py-6" : "text-ok"}`} role="status">{msg.text}</p>}
-        <div class="flex flex-wrap justify-end gap-10">
-          <button type="button" class="am-btn" onClick={onClose}>Close</button>
-          {unlocked && <button type="button" class="am-btn" disabled={busy} onClick={lock} data-testid="door-lock"><Icon name="lock" size="0.85rem" /> Lock now</button>}
-          <button type="button" class="am-btn am-btn-primary" disabled={busy || manualOn !== true} data-testid="door-unlock" onClick={() => setOverride(true)}
-            title={manualOn === false ? "Manual Override is turned off in Settings > Access Control" : undefined}>
-            <Icon name="lockOpen" size="0.85rem" /> Unlock (manual override)…</button>
-        </div>
-        {manualOn === false && <p class="m-0 text-10 text-(color:--text-muted)">Manual Override is off in Settings &gt; Access Control, so the door cannot be opened by hand.</p>}
-      </div>
-    </Modal>
-  );
-}
-
-/** Live preview: the frames the backend receives from Live Monitoring (MJPEG), or a clear "not streaming" state. Never a fake feed. */
-export function LivePreview({ s }: { s: DashboardSummaryDto | null }) {
-  const backend = useBackendInfo();
-  const streaming = !!s?.camera.streaming;
-  const allowed = backend.changesNeedToken === false || !!getAdminToken(); // a ticket needs admin rights: never prompt from the Dashboard
-  const [url, setUrl] = useState<string | null>(null);
-  const [failed, setFailed] = useState(0);
-  useEffect(() => {
-    if (!streaming || !allowed) { setUrl(null); return; }
-    let gone = false;
-    api.streamTicket().then((t) => { if (!gone) setUrl(t.url); }, () => { if (!gone) setUrl(null); });
-    return () => { gone = true; };
-  }, [streaming, allowed, failed]);
-  return (
-    <div class="dash-preview glass-card pointer-events-auto relative overflow-hidden" data-testid="dash-preview">
-      {url ? (
-        <img src={url} alt="Live camera picture" class="block h-full w-full object-cover" onError={() => window.setTimeout(() => setFailed((n) => n + 1), 3000)} />
-      ) : (
-        <button type="button" class="grid h-full w-full cursor-pointer place-items-center border-0 bg-transparent p-8 text-center text-10 text-(color:--text-muted)"
-          onClick={() => navigate("live-monitoring")}>
-          <span><Icon name="cameraOff" size="1.1rem" class="mx-auto mb-4 block" />
-            {!s ? "Camera status unknown" : streaming ? (allowed ? "Connecting to the camera…" : "Preview needs the admin token on this device")
-              : "Camera not streaming · open Live Monitoring"}</span>
-        </button>
-      )}
-      <span class="absolute top-4 left-6 rounded-4 bg-[rgba(0,4,16,0.7)] px-5 text-9 font-semibold">{url ? "LIVE" : "CAMERA OFF"}</span>
     </div>
   );
 }

@@ -85,13 +85,9 @@ mode = "data";
   const rows = await page.locator('[data-testid="dash-recent"]').evaluateAll((xs) => xs.map((x) => Number(x.dataset.eventId)));
   check("Recent Activity lists the 5 newest backend events in order", JSON.stringify(rows) === JSON.stringify(ev.items.map((e) => e.id)), `${rows} vs ${ev.items.map((e) => e.id)}`);
   check("Recent Activity shows no sample avatars", (await page.locator('[data-testid="dash-recent-list"] svg[aria-label^="Default"]').count()) === 0);
-  const tiles = { members: await text('[data-testid="dash-members-value"]'), camera: await text('[data-testid="dash-camera-value"]'),
-    door: await text('[data-testid="dash-door-value"]'), holds: await text('[data-testid="dash-holds-value"]') };
-  check("Tiles: members, camera, door and pending HOLD from the backend", tiles.members === String(s.members.total) && tiles.camera === "Disconnected"
-    && tiles.door === (s.door.state === "UNLOCKED" ? "Unlocked" : "Locked") && tiles.holds === String(s.pending_holds.count), JSON.stringify({ tiles, m: s.members.total, h: s.pending_holds.count }));
-  const pill = await text('[data-testid="dash-stage-status"]');
-  check("3D stage says recognition is unavailable and does not scan", /Recognition service unavailable/.test(pill)
-    && (await page.locator('[data-holo-status]').getAttribute("data-scanning")) === "false", pill);
+  check("Centre shows only the 3D animation (no status pill, camera picture or tiles)", (await page.locator('[data-holo-status]').count()) === 1
+    && (await page.locator('[data-testid="dash-stage-status"], [data-testid="dash-preview"], [data-testid="dash-tiles"]').count()) === 0);
+  check("3D stage does not scan while recognition is unavailable", (await page.locator('[data-holo-status]').getAttribute("data-scanning")) === "false");
   const st = await page.locator('[data-testid="dash-status"]').getAttribute("data-state");
   check("Security status is not Protected (recognition is not running here)", st !== "protected" && st !== "offline", `${st}: ${await text('[data-testid="dash-status-text"]')}`);
   check("Pending approvals and alerts shortcuts show backend counts", (await text('[data-testid="dash-pending"]')).endsWith(String(s.pending_holds.count))
@@ -178,15 +174,16 @@ mode = "live";
   const text = T(page);
   await page.goto(`${base}/#/dashboard`, { waitUntil: "load" });
   await page.waitForTimeout(3500);
-  check("Before the camera starts: Camera Disconnected, no scanning", (await text('[data-testid="dash-camera-value"]')) === "Disconnected"
-    && (await page.locator('[data-holo-status]').getAttribute("data-scanning")) === "false"
-    && /Camera disconnected · Recognition ready/.test(await text('[data-testid="dash-stage-status"]')));
+  check("Centre shows only the 3D animation (no status pill, camera picture or tiles)", (await page.locator('[data-holo-status]').count()) === 1
+    && (await page.locator('[data-testid="dash-stage-status"], [data-testid="dash-preview"], [data-testid="dash-tiles"]').count()) === 0);
+  check("Before the camera starts: no scanning", !(await api("/api/dashboard/summary?range=today")).camera.streaming
+    && (await page.locator('[data-holo-status]').getAttribute("data-scanning")) === "false");
   const cam = await newPage();
   await cam.goto(`${base}/#/live-monitoring`, { waitUntil: "load" });
-  const streaming = await waitFor(page, async () => (await text('[data-testid="dash-camera-value"]')) === "Streaming", 40000); // the Dashboard refreshes every 10 s
-  check("Live Monitoring's camera shows as Streaming on the Dashboard", streaming, await text('[data-testid="dash-camera-value"]'));
-  const scanning = await waitFor(page, async () => (await page.locator('[data-holo-status]').getAttribute("data-scanning")) === "true", 8000);
-  check("3D stage: face detection and recognition active, scanning beam on", scanning && /Face detection and recognition active/.test(await text('[data-testid="dash-stage-status"]')));
+  const streaming = await waitFor(page, async () => (await api("/api/dashboard/summary?range=today")).camera.streaming === true, 40000);
+  check("Live Monitoring's camera is streaming (backend)", streaming);
+  const scanning = await waitFor(page, async () => (await page.locator('[data-holo-status]').getAttribute("data-scanning")) === "true", 40000); // the Dashboard refreshes every 10 s
+  check("3D stage: scanning beam on while the camera streams and recognition runs", scanning);
   const allowed = await waitFor(page, async () => (await api("/api/access/decisions?outcome=ALLOW")).items.length > 0, 20000);
   await page.waitForTimeout(2500);
   const s = await api("/api/dashboard/summary?range=today");
@@ -196,37 +193,12 @@ mode = "live";
   check("Security status is Protected only now: camera streaming, recognition active, no threats", st === (s.access.suspicious || s.pending_holds.count || s.tamper.total ? "alert" : "protected"),
     `${st}: ${await text('[data-testid="dash-status-text"]')}`);
   check("Sidebar shows the registered homeowner", (await text('[data-testid="sidebar-profile"]')).startsWith("Amrutha S"));
-  // live picture: the frames the backend receives from Live Monitoring (another tab), never a stand-in
-  const pic = await waitFor(page, async () => page.locator('[data-testid="dash-preview"] img').evaluate((i) => i.naturalWidth > 0).catch(() => false), 20000);
-  check("Dashboard live picture shows the real camera frames", pic && /LIVE/.test(await text('[data-testid="dash-preview"]')));
-  check("Alerts tile: real notification status (service not connected here)", (await text('[data-testid="dash-notify-value"]')) === "Not connected");
-  // door control: Unlock goes through Manual Override (AccessEngine records MANUAL ALLOW first), then Lock now
-  const before = (await api("/api/access/decisions?limit=100")).items.length;
-  await page.locator('[data-testid="dash-door"]').click();
-  await page.locator('[data-testid="door-dialog"]').waitFor();
-  await waitFor(page, async () => page.locator('[data-testid="door-unlock"]').isEnabled(), 5000);
-  await page.locator('[data-testid="door-unlock"]').click();
-  await page.locator("#am-note").fill("dashboard door test");
-  await page.getByRole("button", { name: "Unlock Door" }).click();
-  const unlocked = await waitFor(page, async () => (await api("/api/door")).state === "UNLOCKED", 5000);
-  const dec = (await api("/api/access/decisions?limit=100")).items;
-  check("Dashboard Unlock: AccessEngine recorded a MANUAL ALLOW with the reason, then the door unlocked", unlocked && dec.length === before + 1
-    && dec[0].kind === "MANUAL" && dec[0].outcome === "ALLOW" && /dashboard door test/.test(dec[0].reason), JSON.stringify(dec[0]).slice(0, 160));
-  await waitFor(page, async () => (await text('[data-testid="dash-door-value"]')) === "Unlocked", 12000);
-  await page.locator('[data-testid="dash-door"]').click();
-  await page.locator('[data-testid="door-lock"]').click();
-  const relocked = await waitFor(page, async () => (await api("/api/door")).state === "LOCKED", 5000);
-  check("Dashboard Lock now locks the door", relocked);
-  await page.keyboard.press("Escape");
   await page.screenshot({ path: `${out}/live-1-streaming.png` });
   await cam.context().close();
-  const off = await waitFor(page, async () => (await text('[data-testid="dash-camera-value"]')) === "Disconnected"
-    && (await page.locator('[data-holo-status]').getAttribute("data-scanning")) === "false"
+  const off = await waitFor(page, async () => (await page.locator('[data-holo-status]').getAttribute("data-scanning")) === "false"
     && (await page.locator('[data-testid="dash-status"]').getAttribute("data-state")) !== "protected", 20000);
-  check("Camera stopped: Disconnected, scanning off, no longer Protected", off, JSON.stringify({ cam: await text('[data-testid="dash-camera-value"]'),
-    scan: await page.locator('[data-holo-status]').getAttribute("data-scanning"), status: await page.locator('[data-testid="dash-status"]').getAttribute("data-state"),
-    pill: await text('[data-testid="dash-stage-status"]') }));
-  check("Camera stopped: the live picture says so", await waitFor(page, async () => /Camera not streaming/.test(await text('[data-testid="dash-preview"]')), 15000));
+  check("Camera stopped: scanning off, no longer Protected", off, JSON.stringify({
+    scan: await page.locator('[data-holo-status]').getAttribute("data-scanning"), status: await page.locator('[data-testid="dash-status"]').getAttribute("data-state") }));
   await page.screenshot({ path: `${out}/live-2-camera-stopped.png` });
   check("No server errors (5xx) and no page errors", page.api5xx.length === 0 && page.errors.length === 0, [...page.api5xx, ...page.errors].join(" | "));
   await page.context().close();
@@ -249,8 +221,8 @@ mode = "empty";
   const ev = await api("/api/security/events?range=all&category=all&page=1&page_size=5");
   check("Recent Activity: real startup events, or 'No security events recorded yet'", ev.items.length ? (await page.locator('[data-testid="dash-recent"]').count()) === ev.items.length : /No security events recorded/.test(recent));
   check("Access Overview: no percentage, 'No attempts'", (await text('[data-testid="dash-safe"]')) === "–" && (await text('[data-testid="dash-safe-sub"]')) === "No attempts");
-  check("Tiles: 0 members, 0 pending, door locked", (await text('[data-testid="dash-members-value"]')) === "0" && (await text('[data-testid="dash-holds-value"]')) === "0"
-    && /No pending approvals/.test(await text('[data-testid="dash-holds"]')) && (await text('[data-testid="dash-door-value"]')) === "Locked");
+  check("Centre shows only the 3D animation (no status pill, camera picture or tiles)", (await page.locator('[data-holo-status]').count()) === 1
+    && (await page.locator('[data-testid="dash-stage-status"], [data-testid="dash-preview"], [data-testid="dash-tiles"]').count()) === 0);
   check("Sidebar asks to register the homeowner (no made-up name)", /Register yourself/.test(await text('[data-testid="sidebar-profile"]')));
   await page.screenshot({ path: `${out}/empty-1.png` });
   check("No server errors (5xx) and no page errors", page.api5xx.length === 0 && page.errors.length === 0, [...page.api5xx, ...page.errors].join(" | "));

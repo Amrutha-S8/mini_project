@@ -1,7 +1,7 @@
 import { AdminTokenDialog } from "./access/ui";
 import { Sidebar } from "./components/Sidebar";
 import { Header } from "./components/Header";
-import { AccessOverviewCard, ConnectionBanner, LivePreview, QuickActionsCard, RecentActivityCard, SecurityStatusCard, StageStatusPill, SystemTiles, TotalEventsCard } from "./components/Cards";
+import { AccessOverviewCard, ConnectionBanner, QuickActionsCard, RecentActivityCard, SecurityStatusCard, TotalEventsCard } from "./components/Cards";
 import { retryNow, useBackendInfo } from "./lib/backend";
 import { useEffect } from "preact/hooks";
 import { LiveMonitoring } from "./pages/LiveMonitoring";
@@ -90,14 +90,10 @@ function DashboardCards() {
         <TotalEventsCard s={data.today} err={errors.summary} />
         <RecentActivityCard items={data.recent} err={errors.recent} onRetry={retry} />
       </div>
-      <div class="center-spacer dash-center flex min-h-0 flex-col items-center justify-between px-14 pb-12">
+      {/* centre: only the 3D animation (the scanning beam follows the camera); a warning appears only while the backend is unreachable */}
+      <div class="center-spacer dash-center flex min-h-0 flex-col items-center px-14 pb-12">
         <div class="flex max-w-full flex-col items-center gap-6 pt-2">
           <ConnectionBanner state={backend.state} lastOkAt={backend.lastOkAt} nextCheckAt={backend.nextCheckAt} database={errors.summary === "database" ? false : backend.database} onRetry={retry} />
-          <StageStatusPill status={stage} />
-        </div>
-        <div class="flex w-full flex-col items-center gap-8">
-          <LivePreview s={data.today} />
-          <SystemTiles s={data.today} err={errors.summary} onChanged={reload} />
         </div>
       </div>
       <div class="right-col flex min-h-0 flex-col pb-12">

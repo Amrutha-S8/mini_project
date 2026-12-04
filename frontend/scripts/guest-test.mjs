@@ -161,7 +161,7 @@ try {
   await owner.screenshot({ path: `${out}/10-analytics.png` });
   await owner.goto(`${base}/#/dashboard`, { waitUntil: "load" });
   await sleep(2500);
-  check("Dashboard shows guest activity", /guest/.test(await owner.locator('[data-testid="dash-members"]').innerText()));
+  check("Dashboard shows guest activity (Recent Activity)", /guest/i.test(await owner.locator('[data-testid="dash-recent-list"]').innerText()));
   await owner.screenshot({ path: `${out}/11-dashboard.png` });
   check("No 5xx and no page errors", bad.length === 0 && errors.length === 0, [...bad, ...errors].join(" | "));
 } catch (e) {

@@ -1693,12 +1693,6 @@ button.se-ai-alert:hover {
 }
 
 /* ---------------------------------------------------------------- Page 1 Dashboard additions */
-.dash-preview {
-  width: 13rem;
-  height: 7.3rem;
-  align-self: flex-end;
-  border-radius: 0.625rem;
-}
 .se-filters {
   grid-template-columns: minmax(0, 1.3fr) minmax(0, 1.2fr) minmax(0, 0.8fr);
 }
@@ -1716,15 +1710,13 @@ button.se-ai-alert:hover {
 .dash-card-btn:hover,
 .dash-recent-row:hover,
 .dash-legend:hover,
-.dash-chip:hover,
-.dash-tile:hover {
+.dash-chip:hover {
   background: rgba(80, 170, 255, 0.1);
 }
 .dash-card-btn:focus-visible,
 .dash-recent-row:focus-visible,
 .dash-legend:focus-visible,
-.dash-chip:focus-visible,
-.dash-tile:focus-visible {
+.dash-chip:focus-visible {
   outline: 0.125rem solid #00d9ff;
   outline-offset: 0.0625rem;
 }
@@ -1732,7 +1724,6 @@ button.se-ai-alert:hover {
 .dash-recent-row,
 .dash-legend,
 .dash-chip,
-.dash-tile,
 .dash-range button,
 .dash-card-btn {
   color: inherit;
@@ -1757,7 +1748,6 @@ button.se-ai-alert:hover {
   border: 0.0625rem solid var(--card-border);
   background: rgba(10, 30, 70, 0.35);
 }
-.dash-pill,
 .dash-banner {
   background: rgba(2, 8, 28, 0.78);
   border: 0.0625rem solid var(--card-border);
@@ -1766,7 +1756,6 @@ button.se-ai-alert:hover {
 .dash-banner {
   border-color: rgba(255, 61, 94, 0.7);
 }
-[data-theme="light"] .dash-pill,
 [data-theme="light"] .dash-banner {
   background: rgba(255, 255, 255, 0.85);
 }
@@ -1783,19 +1772,6 @@ button.se-ai-alert:hover {
   width: 100%;
   min-width: 0;
 }
-.dash-pill {
-  max-width: 100%;
-  min-width: 0;
-}
-.dash-tiles {
-  width: 100%;
-  max-width: 44rem;
-  min-width: 0;
-  grid-template-columns: repeat(auto-fit, minmax(8.4rem, 1fr)); /* 3 + 2 or 5 across, by width; 2 columns on narrow screens (below) */
-}
-.dash-tile {
-  border-radius: 0.625rem;
-}
 @media not ((min-width: 900px) and (min-aspect-ratio: 5/4)) {
   .main-grid > .center-spacer.dash-center {
     display: flex;
@@ -1809,9 +1785,9 @@ button.se-ai-alert:hover {
   .stage {
     order: 2;
   }
-  .dash-tiles {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    max-width: none;
+  /* the centre holds only the offline warning now: no empty box when there is none */
+  .main-grid > .center-spacer.dash-center:not(:has(.dash-banner)) {
+    display: none;
   }
 }
 /* header Retry now (shown on every page while the backend or its database is unavailable) */
