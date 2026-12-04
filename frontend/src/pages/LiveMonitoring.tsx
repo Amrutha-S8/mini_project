@@ -434,9 +434,12 @@ function AlertCard({ event, reachable }: { event: EventDto | null; reachable: bo
       {event ? (
         <div class="mt-6 flex min-h-0 flex-1 items-center gap-12">
           {event.has_snapshot && imgOk ? (
+            // size set inline as well: the thumbnail must stay small even if the browser still has an older stylesheet
             <button type="button" class="alert-thumb h-56 w-56 shrink-0 overflow-hidden rounded-8 border border-[rgba(255,61,94,0.6)]"
+              style={{ width: "3.5rem", height: "3.5rem", flex: "none", overflow: "hidden", padding: 0 }}
               aria-label="View the full captured photo" data-testid="alert-thumb" onClick={() => setOpen(true)}>
-              <AuthedImg src={api.snapshotUrl(event.id)} alt="Snapshot of the unknown person" onError={() => setImgOk(false)} />
+              <AuthedImg src={api.snapshotUrl(event.id)} alt="Snapshot of the unknown person" onError={() => setImgOk(false)}
+                style={{ display: "block", width: "100%", height: "100%", objectFit: "contain" }} />
             </button>
           ) : (
             <div class="grid h-56 w-56 shrink-0 place-items-center rounded-8 border border-[rgba(255,61,94,0.6)] bg-[#01040f] text-9 text-(color:--text-muted)">No snapshot</div>
@@ -478,7 +481,8 @@ function AlertDetails({ event, onClose }: { event: EventDto; onClose: () => void
         </div>
         {event.has_snapshot && (
           <div class="mt-10 rounded-8 bg-[#01040f] p-4" data-testid="alert-photo">
-            <AuthedImg src={api.snapshotUrl(event.id)} alt="Captured photo of the unknown person" class="alert-photo rounded-6" />
+            <AuthedImg src={api.snapshotUrl(event.id)} alt="Captured photo of the unknown person" class="alert-photo rounded-6"
+              style={{ display: "block", maxWidth: "100%", maxHeight: "min(48vh, 28rem)", margin: "0 auto", objectFit: "contain" }} />
           </div>
         )}
         <dl class="mt-10 grid grid-cols-[auto_1fr] gap-x-12 gap-y-4 text-12">

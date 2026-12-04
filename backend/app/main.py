@@ -29,6 +29,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+
 from . import pdf, photos, system_settings
 from .access.decision import Outcome
 from .access.door import VirtualDoor
@@ -56,6 +57,18 @@ from .schemas import (AccessSettingsUpdate, AlertPrefsUpdate, CameraPrefsUpdate,
 from .vision.matcher import Gallery
 from .guests.service import VisitorError, VisitorService
 from .guests.store import all_guest_embeddings, store_guest_faces
+
+
+class FrontendFiles(StaticFiles):
+    """The frontend build (index.html, assets/app.css, assets/main.js: fixed names). `no-cache` makes the browser ask
+    before reusing a stored copy (a cheap 304 when unchanged), so after an update it never mixes new code with an old
+    stylesheet."""
+
+    async def get_response(self, path, scope):
+        r = await super().get_response(path, scope)
+        r.headers.setdefault("Cache-Control", "no-cache")
+        return r
+
 
 log = logging.getLogger("shs")
 if not log.handlers:
@@ -1913,7 +1926,7 @@ def create_app(
 
     # ------------------------------------------------------------ frontend (optional, same origin)
     if settings.frontend_dist.is_dir() and (settings.frontend_dist / "index.html").is_file():
-        app.mount("/", StaticFiles(directory=str(settings.frontend_dist), html=True), name="frontend")
+        app.mount("/", FrontendFiles(directory=str(settings.frontend_dist), html=True), name="frontend")
     else:
         @app.get("/")
         def root():

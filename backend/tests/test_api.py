@@ -231,3 +231,21 @@ def test_manual_lock(client):
     stream(client, [frame("amrutha_close")] * 3)
     assert client.get("/api/door").json()["state"] == "UNLOCKED"
     assert client.post("/api/door/lock", json={"reason": "test"}, headers=ADMIN).json()["state"] == "LOCKED"
+
+
+def test_frontend_files_are_revalidated_after_an_update(settings, clock, tmp_path):
+    """Found on the laptop: after an update the browser reused an old stylesheet with the new code, so the
+    unknown-person photo had no size. Frontend files now carry Cache-Control: no-cache (revalidated each load)."""
+    from dataclasses import replace
+
+    dist = tmp_path / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text("<html></html>")
+    (dist / "assets" / "app.css").write_text("body{}")
+    app = create_app(replace(settings, frontend_dist=dist), analyzer_factory=lambda s: (FakeAnalyzer(), None), clock=clock, background=False)
+    with TestClient(app) as c:
+        for path in ("/", "/assets/app.css"):
+            r = c.get(path)
+            assert r.status_code == 200 and r.headers["cache-control"] == "no-cache", path
+        etag = c.get("/assets/app.css").headers["etag"]
+        assert c.get("/assets/app.css", headers={"If-None-Match": etag}).status_code == 304  # unchanged: nothing re-downloaded

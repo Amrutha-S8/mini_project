@@ -6,7 +6,7 @@ import { useEffect, useState } from "preact/hooks";
 import { authedImageUrl } from "../api/client";
 import { getAdminToken } from "../api/admin";
 
-export function AuthedImg({ src, ...rest }: { src: string; alt: string; class?: string; onError?: () => void }) {
+export function AuthedImg({ src, ...rest }: { src: string; alt: string; class?: string; style?: Record<string, string>; onError?: () => void }) {
   const [url, setUrl] = useState<string | null>(getAdminToken() ? null : src);
   useEffect(() => {
     if (!getAdminToken()) {
