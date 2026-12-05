@@ -82,9 +82,9 @@ const P = {
   welcome: "Welcome, Asha. Your access is approved. The door is open. You can enter, please.",
   closed: "The door is now closed. Thank you.",
   denied: "Sorry, your identity is recognized, but you are not eligible to enter. Please contact the administrator.",
-  unknown: "You are not registered in this system. Please wait while the administrator reviews your access request.",
-  approved: "Your access has been approved. The door is open. You can enter, please.",
-  rejected: "Sorry, your access request has been denied. You are not eligible to enter. Please contact the administrator.",
+  unknown: "Please wait. Your access is waiting for admin approval.",
+  approved: "The admin has approved your access. The door is open. Please enter.",
+  rejected: "Your access has been denied by the admin. Entry is not permitted.",
   expired: "Your access request has expired. The door will remain closed. Please contact the administrator.",
 };
 const count = (arr, t) => arr.filter((x) => x === t).length;

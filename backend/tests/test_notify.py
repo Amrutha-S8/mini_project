@@ -212,7 +212,7 @@ def test_unknown_visitor_whatsapp_has_the_photo_the_text_and_two_signed_links(se
     assert m["to"] == "+919812345678" and m["image"] == PHOTO
     text = m["text"]
     for line in ("SMART HOME SECURITY ALERT", "An unknown visitor has been detected.", "Please review the attached photograph.",
-                 "Visitor: Unknown", "Date: ", "Time: ", "Status: Waiting for administrator approval."):
+                 "Visitor: Unknown", f"Request ID: #{e['decision_id']}", "Date: ", "Time: ", "Status: Waiting for administrator approval."):
         assert line in text
     approve = [x for x in text.splitlines() if x.startswith("APPROVE ACCESS: ")][0].split(": ", 1)[1]
     reject = [x for x in text.splitlines() if x.startswith("REJECT ACCESS: ")][0].split(": ", 1)[1]

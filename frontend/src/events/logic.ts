@@ -47,6 +47,7 @@ export const TABS: { id: SecurityCategory; label: string; short: string; icon: I
 ];
 
 interface DecisionData {
+  actor?: string | null;
   outcome?: "ALLOW" | "DENY" | "HOLD";
   kind?: "AUTO" | "MANUAL" | "TIMEOUT";
   reason?: string;
@@ -80,13 +81,13 @@ function decisionRow(e: SecurityEventDto, d: DecisionData) {
     return { title: "Access On Hold", who: `Possibly ${who}`, details: `Recognition uncertain${sim} · waiting for approval`, badge: "HOLD" as const };
   }
   if (d.outcome === "ALLOW") {
-    if (d.kind === "MANUAL" && d.parent_id) return { title: name ? "HOLD Approved" : "Visitor Approved", who: name ?? "Visitor", details: "Approved by the administrator · door opened", badge: "ALLOW" as const };
+    if (d.kind === "MANUAL" && d.parent_id) return { title: name ? "HOLD Approved" : "Visitor Approved", who: name ?? "Visitor", details: `Approved by the administrator${/whatsapp/i.test(d.actor ?? "") ? " via WhatsApp" : ""} · door opened`, badge: "ALLOW" as const };
     if (d.kind === "MANUAL") return { title: "Manual Override Unlock", who: "Homeowner", details: reason.replace(/^manual override by [^:]+:\s*/, "Reason: "), badge: "ALLOW" as const };
     return { title: "Access Granted", who: name ?? "Family member", details: `Face recognized${sim}`, badge: "ALLOW" as const };
   }
   if (d.outcome === "DENY") {
     if (d.kind === "TIMEOUT") return { title: name ? "HOLD Expired" : "Approval Request Expired", who: name ?? "Unknown Visitor", details: "Not answered in time · door stayed closed", badge: "DENY" as const };
-    if (d.kind === "MANUAL") return { title: name ? "HOLD Denied" : "Visitor Rejected", who: name ?? "Unknown Visitor", details: "Rejected by the administrator · door stayed closed", badge: "DENY" as const };
+    if (d.kind === "MANUAL") return { title: name ? "HOLD Denied" : "Visitor Rejected", who: name ?? "Unknown Visitor", details: `Rejected by the administrator${/whatsapp/i.test(d.actor ?? "") ? " via WhatsApp" : ""} · door stayed closed`, badge: "DENY" as const };
     if (!d.member_id) return { title: "Access Denied", who: "Unknown Visitor", details: `Face not recognized${sim}`, badge: "DENY" as const };
     return { title: "Access Denied", who: name ?? "Member", details: cap(reason.replace(new RegExp(`^${escapeRe(name ?? "")}\\s*`), "")), badge: "DENY" as const };
   }

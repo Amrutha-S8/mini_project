@@ -24,6 +24,10 @@ export const DOOR_CLOSED = "🔒 DOOR CLOSED";
 export const DOOR_WAITING = "🔒 DOOR CLOSED – WAITING FOR APPROVAL";
 export const DOOR_DENIED = "🔒 DOOR CLOSED – ACCESS DENIED";
 export const UNKNOWN_LABEL = "UNKNOWN PERSON DETECTED";
+export const APPROVED_LABEL = "APPROVED BY ADMIN – ACCESS GRANTED";
+export const REJECTED_LABEL = "REJECTED BY ADMIN – ACCESS DENIED";
+/** " · via WhatsApp" when the administrator answered with the WhatsApp approval link */
+const via = (d: Pick<DecisionDto, "actor"> | null | undefined) => (d && /whatsapp/i.test(d.actor ?? "") ? " · via WhatsApp" : "");
 
 /** how long a refusal stays on screen as "ACCESS DENIED" before the plain "DOOR CLOSED" */
 export const DENIED_SHOW_S = 20;
@@ -59,7 +63,8 @@ export function doorView({ reachable, door, pending, last, now }: DoorInputs): D
   }
   if (door.state === "UNLOCKED") {
     const by = last && last.id === door.last_decision_id ? last : null;
-    const who = whoOf(by) ?? (by && by.kind === "MANUAL" && by.parent_id ? "Visitor approved by the administrator" : by?.kind === "MANUAL" ? "Opened by the administrator" : "");
+    const who = by && by.kind === "MANUAL" && by.parent_id ? [whoOf(by), APPROVED_LABEL + via(by)].filter(Boolean).join(" · ")
+      : whoOf(by) ?? (by?.kind === "MANUAL" ? "Opened by the administrator" : "");
     const left = door.unlocked_until ? Math.max(0, Math.ceil(door.unlocked_until - now)) : null;
     return { tone: "open", title: DOOR_OPEN, detail: [who, left !== null ? `closes in ${left} s` : "stays open until locked"].filter(Boolean).join(" · "), holdId: null };
   }
@@ -71,7 +76,7 @@ export function doorView({ reachable, door, pending, last, now }: DoorInputs): D
   if (last && last.outcome === "DENY" && now - last.created_at <= DENIED_SHOW_S) {
     const who = whoOf(last);
     const why = shortReason(last.reason);
-    const kind = last.kind === "TIMEOUT" ? "Request expired" : last.kind === "MANUAL" ? "Rejected by the administrator" : null;
+    const kind = last.kind === "TIMEOUT" ? "Request expired" : last.kind === "MANUAL" ? REJECTED_LABEL + via(last) : null;
     return { tone: "denied", title: DOOR_DENIED, detail: [who, kind, kind ? null : why].filter(Boolean).join(" · "), holdId: null };
   }
   return { tone: "closed", title: DOOR_CLOSED, detail: "", holdId: null };
@@ -97,10 +102,10 @@ export const PHRASES = {
   opened: "The door is open.",
   closed: "The door is now closed. Thank you.",
   denied: "Sorry, your identity is recognized, but you are not eligible to enter. Please contact the administrator.",
-  unknown: "You are not registered in this system. Please wait while the administrator reviews your access request.",
+  unknown: "Please wait. Your access is waiting for admin approval.",
   waiting: "Please wait while the administrator reviews your access request.",
-  approved: "Your access has been approved. The door is open. You can enter, please.",
-  rejected: "Sorry, your access request has been denied. You are not eligible to enter. Please contact the administrator.",
+  approved: "The admin has approved your access. The door is open. Please enter.",
+  rejected: "Your access has been denied by the admin. Entry is not permitted.",
   expired: "Your access request has expired. The door will remain closed. Please contact the administrator.",
 } as const;
 

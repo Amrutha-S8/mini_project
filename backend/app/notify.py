@@ -469,18 +469,20 @@ class Notifier:
         wait = round(self.s.policy.hold_timeout_s)
         span = f"{wait // 60} minute(s)" if wait % 60 == 0 else f"{wait} seconds"
         token = self._links(ev) if outcome == "pending" else None
+        rid = f"#{self._hold_id(ev)}" if self._hold_id(ev) else "-"
         if channel == "sms":
             cam = ev.get("camera_id") or "the door"
             if outcome != "pending":
-                return f"Smart Home Security Alert: an unknown visitor came to {cam} on {date} at {when}. {self.ENDED[outcome]} No action is needed."
-            text = (f"Smart Home Security Alert: Unknown visitor detected at {cam} on {date} at {when}. The door is closed and waits for "
-                    "administrator approval.")
+                return (f"Smart Home Security Alert: an unknown visitor (request {rid}) came to {cam} on {date} at {when}. {self.ENDED[outcome]} "
+                        "No action is needed.")
+            text = (f"Smart Home Security Alert: Unknown visitor detected at {cam} on {date} at {when} (request {rid}). The door is closed and "
+                    "waits for administrator approval.")
             base = (self.public_url() or "").rstrip("/")
             if token:
                 return text + f" Approve or reject: {base}/#/approval/{token} (works once, for {span}, needs your admin token)."
             return text + f" Approve or reject it in the app within {span}, otherwise the door stays closed."
         lines = ["*SMART HOME SECURITY ALERT*", "", "An unknown visitor has been detected.", "Please review the attached photograph.", "",
-                 "Visitor: Unknown", f"Date: {date}", f"Time: {when}"]
+                 "Visitor: Unknown", f"Request ID: {rid}", f"Date: {date}", f"Time: {when}"]
         if outcome != "pending":
             return "\n".join(lines + [f"Status: {self.ENDED[outcome]}", "", "This alert was delayed; the request is already over, so it "
                                       "carries no approval link. No action is needed."])

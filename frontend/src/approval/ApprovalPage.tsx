@@ -78,6 +78,7 @@ export function ApprovalPage({ token, action }: { token: string; action: "approv
               : <p class="m-0 rounded-8 p-10 text-12 text-(color:--text-muted)">No photo was saved for this visitor.</p>}
             <dl class="m-0 grid grid-cols-[auto_1fr] gap-x-10 gap-y-3 text-13" data-testid="approval-details">
               <dt class="text-(color:--text-muted)">Visitor</dt><dd class="m-0 font-semibold">{d.visitor}</dd>
+              <dt class="text-(color:--text-muted)">Request</dt><dd class="m-0">#{d.hold_id}</dd>
               <dt class="text-(color:--text-muted)">Date</dt><dd class="m-0">{new Date(d.created_at * 1000).toLocaleDateString()}</dd>
               <dt class="text-(color:--text-muted)">Time</dt><dd class="m-0">{new Date(d.created_at * 1000).toLocaleTimeString()}</dd>
               {d.camera_id && <><dt class="text-(color:--text-muted)">Camera</dt><dd class="m-0">{d.camera_id}</dd></>}

@@ -62,6 +62,18 @@ await startServer();
 
 const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH, args: ["--no-zygote", "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"] });
 const ctx = await browser.newContext({ viewport: { width: 1366, height: 768 }, permissions: ["camera"] });
+// what the laptop says aloud (headless Chromium has no audio): the same speechSynthesis API, the text is kept in window.__spoken
+await ctx.addInitScript(() => {
+  window.__spoken = [];
+  const fake = { speaking: false, pending: false, speak(u) { window.__spoken.push(u.text); setTimeout(() => u.onend && u.onend(), 300); },
+    cancel() {}, getVoices: () => [], addEventListener() {}, removeEventListener() {} };
+  Object.defineProperty(window, "speechSynthesis", { value: fake, configurable: true });
+});
+const SAY = {
+  waiting: "Please wait. Your access is waiting for admin approval.",
+  approved: "The admin has approved your access. The door is open. Please enter.",
+  rejected: "Your access has been denied by the admin. Entry is not permitted.",
+};
 const errors = [];
 const watch = (p) => p.on("pageerror", (e) => errors.push(String(e).slice(0, 160)));
 const st = await ctx.newPage();
@@ -136,7 +148,11 @@ try {
   live = await ctx.newPage();
   watch(live);
   await live.goto(`${base}/#/live-monitoring`, { waitUntil: "load" });
+  await live.mouse.click(5, 5); // a click on the page: Chrome then allows speech
   await sleep(3000);
+  const spoken = () => live.evaluate(() => window.__spoken.slice());
+  const doorTitle = () => live.locator('[data-testid="door-title"]').first().innerText().catch(() => "");
+  const doorDetail = () => live.locator('[data-testid="door-detail"]').first().innerText().catch(() => "");
   const smsBefore = smsBox().length;
   await who("stranger");
   const m1 = await visitorAlert(1);
@@ -144,8 +160,10 @@ try {
   check("C: WhatsApp alert has the real photo attached (JPEG from the camera)", !!m1 && m1.media.mime === "image/jpeg" && m1.media.bytes > 2000 && m1.to === "919812345678@c.us", JSON.stringify(m1?.media));
   check("C: WhatsApp text: alert, visitor, date, time, status and both links",
     ["SMART HOME SECURITY ALERT", "An unknown visitor has been detected.", "Please review the attached photograph.", "Visitor: Unknown", "Date: ", "Time: ",
-      "Status: Waiting for administrator approval."].every((x) => cap.includes(x))
+      "Status: Waiting for administrator approval."].every((x) => cap.includes(x)) && /Request ID: #\d+/.test(cap)
     && linksOf(m1).approve?.startsWith(`${PUBLIC}/#/approval/`) && linksOf(m1).reject?.endsWith("?a=reject"), cap);
+  check("C: the laptop says the visitor must wait; the door shows WAITING FOR APPROVAL", !!(await waitFor(async () => (await spoken()).includes(SAY.waiting), 6000))
+    && /WAITING FOR APPROVAL/.test(await doorTitle()), JSON.stringify(await spoken()));
   await sleep(5000); // the visitor stays in front of the camera
   check("C: WhatsApp works, so no SMS backup; no duplicate alerts while the visitor waits", waBox().filter((m) => m.media).length === 1
     && smsBox().slice(smsBefore).length === 0, JSON.stringify(smsBox().slice(smsBefore)));
@@ -176,6 +194,19 @@ try {
     && dec.outcome === "ALLOW" && dec.kind === "MANUAL" && dec.actor === "admin (WhatsApp link)"
     && /Approved: the door was unlocked/.test(await tid(phone, "approval-status").innerText()), JSON.stringify(dec).slice(0, 200));
   await phone.screenshot({ path: `${out}/D-approved.png` });
+  // the laptop, without a reload: door, status, voice, Security Events
+  check("D: Live Monitoring updates by itself: DOOR OPEN, APPROVED BY ADMIN – ACCESS GRANTED · via WhatsApp",
+    !!(await waitFor(async () => (await doorTitle()) === "✓ DOOR OPEN" && /APPROVED BY ADMIN – ACCESS GRANTED · via WhatsApp/.test(await doorDetail()), 6000)),
+    `${await doorTitle()} / ${await doorDetail()}`);
+  check("D: the laptop announces the approval", !!(await waitFor(async () => (await spoken()).includes(SAY.approved), 6000)), JSON.stringify(await spoken()));
+  check("D: the approve buttons are gone on the laptop", (await live.locator('[data-testid="door-approve"]').count()) === 0);
+  await live.screenshot({ path: `${out}/D-laptop-live.png` });
+  const se = await ctx.newPage();
+  watch(se);
+  await se.goto(`${base}/#/security-events`, { waitUntil: "load" });
+  check("D: Security Events lists the approval via WhatsApp", !!(await waitFor(async () => /Approved by the administrator via WhatsApp/.test(await se.locator("main").innerText()), 10000)));
+  await se.screenshot({ path: `${out}/D-security-events.png` });
+  await se.close();
   await who(null);
   await sleep(7000); // relock, the visitor leaves
 
@@ -189,6 +220,13 @@ try {
   await tid(phone, "approval-confirm-yes").click();
   const rejected = await waitFor(async () => (await status()) === "DENY", 8000);
   check("E: Reject -> door stays closed", !!rejected && (await api("/api/door")).state === "LOCKED" && /Rejected/.test(await tid(phone, "approval-status").innerText()));
+  check("E: Live Monitoring shows REJECTED BY ADMIN – ACCESS DENIED · via WhatsApp by itself",
+    !!(await waitFor(async () => /ACCESS DENIED/.test(await doorTitle()) && /REJECTED BY ADMIN – ACCESS DENIED · via WhatsApp/.test(await doorDetail()), 6000)),
+    `${await doorTitle()} / ${await doorDetail()}`);
+  check("E: the laptop announces the rejection", !!(await waitFor(async () => (await spoken()).includes(SAY.rejected), 6000)), JSON.stringify(await spoken()));
+  const rejectedAgain = await fetch(`${base}/api/approvals/${linksOf(m2).approve.split("/#/approval/")[1].split("?")[0]}`, { method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${TOKEN}`, "cf-connecting-ip": "203.0.113.7" }, body: JSON.stringify({ action: "approve" }) });
+  check("E: a rejected visitor cannot be approved later with the same message's Approve link", rejectedAgain.status === 409 && (await api("/api/door")).state === "LOCKED");
   await phone.screenshot({ path: `${out}/E-rejected.png` });
   await who(null);
   await sleep(4000);
@@ -270,6 +308,13 @@ try {
   check("K: WhatsApp unlinked -> the alert goes by the SMS backup, with the approval link; WhatsApp says why", !!smsK
     && /\/#\/approval\//.test(smsK.text) && hK.some((h) => h.channel === "whatsapp" && (h.status === "skipped" || /not configured/.test(h.error ?? ""))),
     JSON.stringify(hK.map((h) => [h.channel, h.status, h.error])));
+  // the dashboard's own buttons still work as the backup while WhatsApp is unlinked
+  await live.bringToFront();
+  const localBtn = await waitFor(async () => (await live.locator('[data-testid="door-approve"]').count()) > 0, 10000);
+  if (localBtn) await live.locator('[data-testid="door-approve"]').first().click();
+  check("K: with WhatsApp unlinked, Approve on the laptop still opens the door through AccessEngine", !!localBtn
+    && !!(await waitFor(async () => (await api("/api/door")).state === "UNLOCKED", 6000))
+    && (await api("/api/access/decisions?limit=1")).items[0].actor === "homeowner");
   await who(null);
   check("No page errors", errors.length === 0, errors.join(" | "));
 } catch (e) {
