@@ -123,6 +123,32 @@ rem loads both models and runs them once: recognition shows as available only wh
 if errorlevel 1 echo  Face recognition will show as unavailable until the problem above is fixed. The rest of the app works.
 :modelsdone
 
+rem WhatsApp alerts: the bridge (whatsapp_bridge, Node.js) is installed once. Without Node.js only WhatsApp is missing.
+if exist "whatsapp_bridge\node_modules\whatsapp-web.js" goto :waok
+where node >nul 2>&1
+if errorlevel 1 (
+  echo.
+  echo  WhatsApp alerts need Node.js 18 or newer. Install it with:  winget install OpenJS.NodeJS.LTS
+  echo  then close this window and run start-windows.bat again. SMS and everything else work without it.
+  goto :wadone
+)
+echo.
+echo  Installing the WhatsApp bridge (whatsapp-web.js, first start only, needs internet, a few minutes) ...
+pushd whatsapp_bridge
+call npm install --no-audit --no-fund
+popd
+if not exist "whatsapp_bridge\node_modules\whatsapp-web.js" echo  The WhatsApp bridge did not install. Run "npm install" in backend\whatsapp_bridge to see why.
+goto :wadone
+:waok
+echo  WhatsApp bridge: installed
+:wadone
+rem approval links from anywhere (SHS_TUNNEL=quick in backend\.env) need cloudflared
+findstr /r /i /c:"^ *SHS_TUNNEL *= *quick" .env >nul 2>&1
+if errorlevel 1 goto :tunneldone
+where cloudflared >nul 2>&1
+if errorlevel 1 echo  SHS_TUNNEL=quick needs cloudflared:  winget install --id Cloudflare.cloudflared   (then run this again)
+:tunneldone
+
 rem address from backend\.env (SHS_PORT, SHS_BIND_HOST, HTTPS when SHS_SSL_CERTFILE is set), default http://127.0.0.1:8000
 for /f "delims=" %%u in ('"%VPY%" scripts\local_app.py url 2^>nul') do set "URL=%%u"
 

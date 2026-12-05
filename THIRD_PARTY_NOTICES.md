@@ -36,3 +36,13 @@ THE SOFTWARE.
 [Easy-SMS-MSG91](https://github.com/mohd-baquir-qureshi/Easy-SMS-MSG91) has no licence file, so none of its code
 may be copied. It also uses MSG91's older `sendhttp.php` API with the auth key in the URL. The MSG91 code here
 (`backend/app/providers.py`) is written from MSG91's public API description (Flow API, `authkey` header).
+
+## Installed on your computer, not included in this repository
+
+`backend/whatsapp_bridge` is installed with `npm install` (start-windows.bat) and is not copied into the project:
+
+| Package | Licence | Used for |
+|---|---|---|
+| [whatsapp-web.js](https://github.com/wwebjs/whatsapp-web.js) | Apache-2.0 | WhatsApp Web as a linked device (unofficial; not affiliated with WhatsApp) |
+| [qrcode](https://github.com/soldair/node-qrcode) | MIT | The QR code image shown in Settings |
+| [cloudflared](https://github.com/cloudflare/cloudflared) (separate program, installed with winget) | Apache-2.0 | The optional quick tunnel for approval links |

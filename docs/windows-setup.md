@@ -31,7 +31,7 @@ Redistributable (only if A4 reports a DLL error) install anything outside D:.
 | H | Enrol a family member | webcam or a photo |
 | I | Recognition and ALLOW / DENY / HOLD (I1–I3) | a second person or a phone photo |
 | J | Virtual door and automatic relock | |
-| K, L, M | SMS (MSG91) and email set-up, delivery, fallback | MSG91 account with a DLT-approved template, an email account, your phone |
+| K, L, M | WhatsApp (QR link) and SMS backup set-up, visitor photo, approve / reject links | Node.js, cloudflared, a (second) WhatsApp number, MSG91 account with a DLT-approved template, your phone |
 | N, O | AI provider (Ollama or cloud) and the Settings test | Ollama or an API key |
 | P | Liveness with a printed photo and a phone screen | printer, phone |
 | Q | HTTPS and a phone on the same Wi-Fi | phone |
@@ -198,7 +198,7 @@ copy .env.example .env
 notepad .env
 ```
 
-Leave the `MSG91_*` and `SMTP_*` lines empty for now (they are filled in from the Settings page in K), save and close. `SHS_ADMIN_TOKEN` can stay empty:
+Leave the `MSG91_*` lines empty for now (they are filled in from the Settings page in K), save and close. `SHS_ADMIN_TOKEN` can stay empty:
 the browser on this laptop (`http://127.0.0.1:8000`) changes members, settings and HOLD decisions without a token.
 Set one only if you will use a phone or another computer (section on phone access): run
 `python -c "import secrets; print(secrets.token_urlsafe(32))"` and paste the value after `SHS_ADMIN_TOKEN=`
@@ -367,68 +367,95 @@ python -m pytest -s tests\test_vision_runtime.py
 | Door never unlocks for you | You get HOLD, not ALLOW: see I1 similarity numbers, Face Recognition switch (I2), liveness (P) must be off |
 | Door unlocks for an unknown face | Stop and send me the Security Events entry: this must never happen |
 
-## K. Connect SMS (MSG91) and email
+## K. Connect WhatsApp (main alerts) and the SMS backup (MSG91)
 
-Alerts go out as SMS through MSG91 and/or as email through any SMTP mail server. Both are optional; without them
-every alert is still recorded in Security Events and the Settings page says *Notification service needs to be connected.*
+Alerts go out by **WhatsApp from your own WhatsApp account**, linked to the laptop like WhatsApp Web, and as a short
+**SMS through MSG91** as a backup. No Facebook / Meta account and no email. Both are optional: without them every
+alert is still recorded in Security Events.
 
-What you need (the values are typed into the app once and saved only in `backend\.env`):
+**Important:** this WhatsApp link is unofficial (the open-source whatsapp-web.js runs WhatsApp Web in a hidden Chrome).
+WhatsApp does not support it and may log the laptop out or restrict a number that sends automated messages. Use a
+**second WhatsApp number** as the sender if you can. It also helps for another reason: a message you send to your own
+number does not ring your phone. The alerts go **to** the phone number in Settings → Notifications.
+
+### K1. Install Node.js and cloudflared (once)
+
+In a Command Prompt:
+```
+winget install OpenJS.NodeJS.LTS
+winget install --id Cloudflare.cloudflared
+```
+Close the window and open a new one (so the new programs are found). `node --version` must print v18 or newer and
+`cloudflared --version` a version number. **start-windows.bat** then installs the WhatsApp bridge packages
+(`npm install` in `backend\whatsapp_bridge`, a few minutes, once). It prints *WhatsApp bridge: installed* on later starts.
+
+### K2. backend\.env
+
+```
+SHS_ADMIN_TOKEN=<a long random value>        python -c "import secrets; print(secrets.token_urlsafe(32))"
+SHS_TUNNEL=quick
+```
+The admin token is needed: each approval link asks for it. `SHS_TUNNEL=quick` starts a Cloudflare quick tunnel (no
+account) when the backend starts, and the approval links use its `https://<words>.trycloudflare.com` address. That
+address **changes on every start**, so links sent before a restart stop working. For a fixed address you need your
+own domain on Cloudflare and a named tunnel; then set `SHS_PUBLIC_BASE_URL=https://<your address>` instead.
+Restart with start-windows.bat. `python scripts\check_config.py` shows *WhatsApp (linked device)* and *Public https* lines.
+
+### K3. Link WhatsApp with the QR code
+
+1. **Settings → Notifications:** your name and phone number (`+91 98123 45678`, the phone that **receives** the
+   alerts), **WhatsApp (main)** on, **SMS backup** on, **Save**.
+2. **More settings → WhatsApp and SMS → Connect (show QR code).** After 10–30 s a QR code appears.
+3. On the phone that **sends** the alerts: WhatsApp → Settings (iPhone) or ⋮ (Android) → **Linked devices** →
+   **Link a device**, and scan the code. **Expected:** *Connected as •••• NNNN* (the sending number).
+4. **Send WhatsApp test.** **Expected:** *accepted by WhatsApp Web … not confirmed as delivered yet*, and on the
+   receiving phone "this is a test message from Smart Home Security".
+5. Restart the backend. **Expected:** it reconnects by itself (no new QR code), shown as *Connected* again.
+
+The login is stored in `backend\data\whatsapp-session` (never in git). **Disconnect** unlinks the laptop and deletes it.
+
+### K4. SMS backup (MSG91)
 
 | Value | Where to get it |
 |---|---|
-| MSG91 auth key | Your MSG91 account, in its Authkey / API keys section |
-| MSG91 alert template ID | A Flow / SMS template in MSG91, **DLT-approved** for India, whose text uses the variables `##name##`, `##alert##` and `##time##`, e.g. `Hi ##name##, Smart Home Security: ##alert## at ##time##`. Each variable carries at most 30 characters (a DLT limit), so the SMS is short; the email carries the full text |
-| Sender ID (optional) | Your approved 6-letter DLT sender (header), if the template does not already fix it |
-| SMTP server, port, user, password, sender email | From your mail provider. Gmail: `smtp.gmail.com`, port 587 (STARTTLS), your Gmail address, an **App password** (Google account → Security → 2-Step Verification → App passwords; your normal password does not work), sender = the same address |
+| MSG91 auth key | Your MSG91 account, Authkey / API keys |
+| MSG91 alert template ID | An SMS template in MSG91, **DLT-approved** for India, with the variables `##name##`, `##alert##` and `##time##` (each at most 30 characters), e.g. `Smart Home Security Alert: ##alert## at ##time##. Please check WhatsApp for details.` |
+| Sender ID (optional) | Your approved 6-letter DLT sender |
 
-1. **Settings → Notifications:** type your name, phone (`+91 98123 45678`) and email, choose **SMS**, **Email** or
-   **SMS + Email**, then **Save & Connect**.
-2. Click **Connect Service** (or open **Advanced Settings → Notification service**). Fill in the MSG91 and SMTP
-   values, then **Save service**. **Expected:** *SMS (MSG91): Saved, not tested yet · Email: Saved, not tested yet*,
-   and the auth key / password boxes are empty again (they are never shown back).
-3. **Check email server** logs in to the mail server without sending anything. **Expected:** *Email server OK*.
-4. `python scripts\check_config.py` prints `OK` for the MSG91 and SMTP lines (names only, never values).
+**More settings → WhatsApp and SMS → SMS backup:** fill them in, **Save SMS service**, then **Send SMS test**.
+For an unknown visitor the alert variable is *Unknown visitor detected*.
 
-Optional, delivery reports from MSG91: without them an SMS stays *Submitted* (MSG91 accepted it) and is never
-shown as *Delivered*. MSG91 can only report to an https address that reaches the laptop from the internet, e.g. a
-Cloudflare tunnel (`cloudflared tunnel --url http://127.0.0.1:8000` prints `https://<name>.trycloudflare.com`). Put
-it in `SHS_PUBLIC_BASE_URL` in `backend\.env`, add its host name to `SHS_ALLOWED_HOSTS`, restart, and save the MSG91
-values again if they were saved before. **Advanced Settings → Notification service** then shows the webhook URL
-(`.../api/notifications/msg91-dlr/<long secret>`); add it as the delivery-report webhook in your MSG91 account. MSG91
-does not sign its webhooks, so the long secret in the URL is what keeps other people out: do not share it.
-Email has no delivery reports: an email accepted by the mail server stays *Submitted*.
+## L. Test a real visitor: photo, Approve, Reject, expiry
 
-## L. Test real SMS and email
-
-1. **Settings → Notifications → Send Test Message.** One message per chosen method.
-2. **Expected** on the phone / in the mailbox within a minute: "this is a test message from Smart Home Security".
-   **Expected** toasts: *Test SMS submitted to MSG91* and/or *Test Email submitted to the mail server*.
-3. **Advanced Settings → Notification service** history: *Submitted*, and for SMS *Delivered* once MSG91 sends the
-   delivery report (only with the webhook from K).
-4. Real alert: look at the camera with nobody enrolled. **Expected:** one alert "Unknown face denied" (not two; the repeat
-   limit is 2 minutes). The text comes from AccessEngine's DENY decision.
+1. Live Monitoring, someone who is not registered looks at the camera. **Expected on the receiving phone:**
+   one WhatsApp message with the photo and the text *SMART HOME SECURITY ALERT … Visitor: Unknown … Status: Waiting
+   for administrator approval* with **APPROVE ACCESS** and **REJECT ACCESS** links, and one SMS. Only one of each
+   while the visitor waits.
+2. Tap **APPROVE ACCESS**. The page asks for the admin token (once per browser tab), shows the photo and the
+   details, and asks *Open the door for this visitor?* → **Yes, approve**. **Expected:** *Approved: the door was
+   unlocked*, and the laptop shows DOOR OPEN. Nothing happens by only opening the link.
+3. A new visitor, tap **REJECT ACCESS** → **Yes, reject**. **Expected:** *Rejected: the door stayed closed*.
+4. A new visitor, wait more than 2 minutes, then tap a link. **Expected:** *This link has expired*, door closed.
+5. Tap the link from step 2 again. **Expected:** it shows what happened, without buttons (a link works once).
+6. Settings history: WhatsApp messages go *Submitted → Sent → Delivered* only as WhatsApp reports ticks.
 
 | Settings shows | Meaning / fix |
 |---|---|
-| `MSG91 rejected the auth key` | Wrong or disabled auth key; if MSG91 has IP security on, allow your internet IP |
-| `the MSG91 template ID is wrong or the template is not approved (DLT)` | Check the template ID and its DLT approval |
-| `the phone number was refused` | Use the country code: `+91 98123 45678` |
-| `the MSG91 account has no SMS balance` | Add balance in MSG91 |
-| `the mail server rejected the SMTP user name or password` | For Gmail use an App password, not your normal password |
-| `the mail server could not be reached` | Wrong server / port, or no internet |
-| `Pending ...: retrying automatically` | An alert could not reach the provider (no internet); it retries after 30 s, 2 min, 5 min. Test messages are not retried |
+| `Node.js is not installed` | K1, then a new Command Prompt and start-windows.bat |
+| `the WhatsApp bridge packages are not installed` | Run `npm install` in `backend\whatsapp_bridge` and read its error |
+| `WhatsApp Web did not start: …` | Usually Chrome could not start or download: set `SHS_WHATSAPP_CHROME=C:\Program Files\Google\Chrome\Application\chrome.exe` |
+| `login failed` / `WhatsApp disconnected this device` | Disconnect, then Connect and scan a new QR code |
+| `… is not a WhatsApp number` | The receiving number in Notifications has no WhatsApp, or lacks the country code |
+| `cloudflared is not installed` | K1; until then the WhatsApp alert says to approve in the app |
+| `MSG91 rejected the auth key` / `template ID is wrong` | Check the MSG91 values and the DLT approval |
 
-## M. Test the method choice and the fallback
+## M. Test that the channels are independent
 
-1. Choose **SMS + Email**, Save & Connect, Send Test Message. **Expected:** one SMS **and** one email.
-2. Choose **SMS** only. Make SMS fail on purpose: Advanced Settings → type a wrong MSG91 auth key → Save service.
-   Trigger a real alert (unknown face). **Expected:** the SMS shows *Failed (MSG91 rejected the auth key)*, then the
-   same alert is sent **once** by email (Security Events shows "sending it by Email instead"). Test messages never
-   fall back.
-3. Put the correct auth key back and Save service.
-4. Retry: turn Wi-Fi off, trigger an alert (history shows *Pending ... retrying*), turn Wi-Fi on within 30 s.
-   **Expected:** exactly one message about 30 s later. Restarting the backend in between does not lose it and
-   does not send it twice.
+1. **Disconnect** WhatsApp, trigger an unknown visitor. **Expected:** the SMS still arrives; WhatsApp shows *not configured*.
+2. Connect WhatsApp again, type a wrong MSG91 auth key, trigger a visitor. **Expected:** the WhatsApp still arrives;
+   the SMS shows *Failed (MSG91 rejected the auth key)*. Put the right key back.
+3. Turn Wi-Fi off, trigger an alert, turn Wi-Fi on within 30 s. **Expected:** the message arrives about 30 s later,
+   once. Restarting the backend in between does not lose it or send it twice.
 
 ## N. Configure the AI provider (optional)
 

@@ -1,25 +1,28 @@
-"""Homeowner notifications: SMS through MSG91, Email through SMTP and WhatsApp through Meta's WhatsApp Cloud API.
+"""Homeowner notifications: WhatsApp (primary, your own account as a linked device) and SMS through MSG91 (backup).
 
-Which channel(s) carry alerts is the homeowner's choice (Settings > Notifications): SMS, Email, SMS + Email or none,
-plus "also by WhatsApp".
-With only one channel chosen, a message that channel definitively failed to submit is sent once by the other channel
-if it is set up, and that switch is recorded as an event (never silent). With SMS + Email both are sent.
+The homeowner chooses in Settings which of the two carry alerts (both by default). They are independent: each alert
+is one job per channel, and a channel that fails never stops or delays the other. There is no email.
 
 Every alert is one row per channel in `notification_jobs` before anything is sent, so queued sends, retries and the
 delivery state survive a restart. The unique `dedupe` key ('<event id>:<channel>:<text hash>') means one alert is sent
-at most once per channel. A message is retried (30 s, 2 min, 5 min) only when it certainly never reached the provider.
+at most once per channel, and the repeat limit (Settings) stops the same alert being sent again within minutes.
+A message is retried (30 s, 2 min, 5 min) only when it certainly never reached the provider.
+
+The unknown-visitor alert (AccessEngine's approval request) goes by WhatsApp with the visitor's photo and two
+signed approval links (approvals.py) that only open the app's approval page; by SMS as one short line.
 
 Delivery is reported only as far as the provider confirms it:
-  submitted  MSG91 accepted the request (request id) / the mail server accepted the email
-  delivered  MSG91's delivery report / WhatsApp's status webhook said delivered (or read). Email is never reported
-             delivered (SMTP cannot know).
-  failed     refused by the provider, or MSG91's delivery report said failed / rejected / blocked
+  submitted  MSG91 accepted the request / WhatsApp Web accepted the message (not yet on WhatsApp's server)
+  sent       WhatsApp's server has it (ack 1)
+  delivered  WhatsApp reported it delivered to the phone (ack 2+), or MSG91's delivery report (webhook) said delivered
+  failed     refused by the provider, or WhatsApp / MSG91 reported a failure
 Notifications are informational only: they cannot change access state, and AccessEngine never waits for them.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import queue
 import re
@@ -31,24 +34,27 @@ from typing import Callable
 from .config import Settings
 from .db import Database
 from .prefs import AlertPrefs
-from .providers import (Mailer, SendResult, Transport, json_transport, msg91_transport, parse_dlr, parse_whatsapp_statuses, send_email, send_sms,
-                        send_whatsapp, smtp_send)
+from .providers import SendResult, Transport, msg91_transport, parse_dlr, send_sms
 
 log = logging.getLogger("shs.notify")
 
 RETRY_DELAYS_S = (30.0, 120.0, 300.0)  # after a send that certainly never reached the provider
-CHANNELS = ("sms", "email", "whatsapp")
-NAMES = {"sms": "SMS", "email": "Email", "whatsapp": "WhatsApp"}
-REPORTED = ("sms", "whatsapp")  # channels whose provider reports delivery later (webhook)
+CHANNELS = ("whatsapp", "sms")
+NAMES = {"whatsapp": "WhatsApp", "sms": "SMS"}
+PHOTO_WAIT_S = 8.0  # the camera saves the visitor's photo right after AccessEngine's decision: wait this long for it
+ACK_POLL_S = 5.0
+SKIPPED = "skipped: the visitor request was already answered or expired before the alert could be sent"
 
-# notification_jobs.state -> what the homeowner sees (delivery is only claimed when the provider confirms it)
+# what the homeowner sees (delivery is only claimed when the provider confirms it)
 STATUS_LABEL = {
     "pending": "Pending",
     "retrying": "Pending (provider not reached; retrying automatically)",
     "sending": "Sending",
     "submitted": "Submitted (accepted by the provider, delivery not confirmed yet)",
+    "sent": "Sent (on WhatsApp's server, not delivered to the phone yet)",
     "delivered": "Delivered (confirmed by the provider)",
     "failed": "Failed",
+    "skipped": "Not sent (the visitor request was already answered or expired)",
     "interrupted": "Not confirmed: the backend stopped while sending (not resent)",
 }
 
@@ -60,78 +66,87 @@ def job_status(j: dict) -> str:
     st = j["state"]
     if st == "pending":
         return "retrying" if j.get("attempt") else "pending"
+    if st == "failed" and (j.get("last_error") or "").startswith("skipped:"):
+        return "skipped"
+    if st == "awaiting" and j.get("provider_state") == "sent":
+        return "sent"
     return {"awaiting": "submitted", "sent": "submitted"}.get(st, st)
+
+
+def visitor_alert(event: dict | None) -> bool:
+    """An unknown visitor's approval request (AccessEngine HOLD for a face that matched nobody)."""
+    d = (event or {}).get("data") or {}
+    return bool(event and event.get("type") == "access_decision" and d.get("outcome") == "HOLD" and d.get("kind") == "AUTO"
+                and not d.get("member_id") and not d.get("member_name") and not d.get("guest_id") and not d.get("guest_name"))
 
 
 class Notifier:
     def __init__(self, settings: Settings, db: Database, events, transport: Transport = msg91_transport, clock=time.time,
-                 prefs: Callable[[], AlertPrefs] | None = None, mailer: Mailer = smtp_send,
-                 recipient: Callable[[], dict] | None = None, whatsapp_transport: Transport = json_transport, **_unused):
+                 prefs: Callable[[], AlertPrefs] | None = None, recipient: Callable[[], dict] | None = None, whatsapp=None,
+                 approvals=None, public_url: Callable[[], str | None] | None = None, **_unused):
+        from .whatsapp import NoWhatsApp
+
         self.s = settings
         self.prefs = prefs or (lambda: AlertPrefs(cooldown_seconds=settings.notify_cooldown_s))
-        self.db, self.events, self.transport, self.mailer, self.clock = db, events, transport, mailer, clock
-        self.wa_transport = whatsapp_transport
-        # homeowner name / phone / email (the profile in the database; .env values are the fallback for older installs)
-        self.recipient = recipient or (lambda: {"name": "", "phone": self.s.homeowner_phone or "", "email": self.s.homeowner_email or ""})
+        self.db, self.events, self.transport, self.clock = db, events, transport, clock
+        self.wa = whatsapp or NoWhatsApp()
+        self.approvals = approvals
+        self.public_url = public_url or (lambda: self.s.public_base_url)
+        # homeowner name / phone (the profile in the database; the .env value is the fallback for older installs)
+        self.recipient = recipient or (lambda: {"name": "", "phone": self.s.homeowner_phone or ""})
         self._q: queue.Queue = queue.Queue(maxsize=100)
         self._busy = 0
         self._enqueue_lock = threading.Lock()
         self._last_sent: dict[str, float] = {}
+        self._last_ack_poll = 0.0
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
 
     # --- configuration (never exposes secrets)
     def _who(self) -> dict:
         r = self.recipient() or {}
-        return {"name": (r.get("name") or "").strip(), "phone": (r.get("phone") or "").strip(), "email": (r.get("email") or "").strip()}
+        return {"name": (r.get("name") or "").strip(), "phone": (r.get("phone") or "").strip()}
 
     @property
     def sms_provider_ready(self) -> bool:
         return bool(self.s.msg91_authkey and self.s.msg91_template_id)
 
     @property
-    def email_provider_ready(self) -> bool:
-        return bool(self.s.smtp_host and self.s.smtp_from)
-
-    @property
     def whatsapp_provider_ready(self) -> bool:
-        return bool(self.s.whatsapp_token and self.s.whatsapp_phone_number_id)
-
-    @property
-    def whatsapp_configured(self) -> bool:
-        return self.whatsapp_provider_ready and bool(self._who()["phone"])
+        """Linked: a session exists (maybe reconnecting right now), or connected."""
+        return bool(getattr(self.wa, "has_session", False)) or self.wa.ready()
 
     @property
     def sms_configured(self) -> bool:
         return self.sms_provider_ready and bool(self._who()["phone"])
 
     @property
-    def email_configured(self) -> bool:
-        return self.email_provider_ready and bool(self._who()["email"])
+    def whatsapp_configured(self) -> bool:
+        return self.whatsapp_provider_ready and bool(self._who()["phone"])
 
     def channels(self) -> dict:
-        return {"sms": self.sms_configured, "email": self.email_configured, "whatsapp": self.whatsapp_configured}
+        return {"whatsapp": self.whatsapp_configured, "sms": self.sms_configured}
 
     def missing(self) -> dict:
-        """What each channel still needs, as plain names (for the administrator's Connect Service view)."""
+        """What each channel still needs, as plain names (for the Settings page)."""
         s, who = self.s, self._who()
-        return {"sms": [n for n, v in (("MSG91 auth key", s.msg91_authkey), ("MSG91 template ID", s.msg91_template_id),
-                                       ("your phone number", who["phone"])) if not v],
-                "email": [n for n, v in (("SMTP server", s.smtp_host), ("sender email", s.smtp_from),
-                                         ("your email address", who["email"])) if not v],
-                "whatsapp": [n for n, v in (("WhatsApp access token", s.whatsapp_token), ("WhatsApp phone number ID", s.whatsapp_phone_number_id),
-                                            ("your phone number", who["phone"])) if not v]}
+        return {"whatsapp": [n for n, v in (("WhatsApp linked (scan the QR code)", self.whatsapp_provider_ready), ("your phone number", who["phone"])) if not v],
+                "sms": [n for n, v in (("MSG91 auth key", s.msg91_authkey), ("MSG91 template ID", s.msg91_template_id),
+                                       ("your phone number", who["phone"])) if not v]}
 
-    def method(self) -> str:
-        m = getattr(self.prefs(), "method", "sms")
-        return m if m in ("sms", "email", "both", "none") else "sms"
+    def sms_on(self) -> bool:
+        return getattr(self.prefs(), "method", "sms") in ("sms", "both")
 
     def whatsapp_on(self) -> bool:
-        return bool(getattr(self.prefs(), "whatsapp", False))
+        """The WhatsApp switch in Settings; always off when WhatsApp is turned off in backend/.env (SHS_WHATSAPP=0)."""
+        return bool(getattr(self.s, "whatsapp_enabled", True)) and bool(getattr(self.prefs(), "whatsapp", True))
+
+    def method(self) -> str:
+        """For the API: "sms" while the SMS backup is on, else "none" (WhatsApp has its own switch)."""
+        return "sms" if self.sms_on() else "none"
 
     def targets(self) -> list[str]:
-        out = {"sms": ["sms"], "email": ["email"], "both": ["sms", "email"], "none": []}[self.method()]
-        return out + (["whatsapp"] if self.whatsapp_on() else [])
+        return (["whatsapp"] if self.whatsapp_on() else []) + (["sms"] if self.sms_on() else [])
 
     def ready(self) -> bool:
         return any(self.channels()[c] for c in self.targets())
@@ -140,33 +155,25 @@ class Notifier:
         r = self.db.one("SELECT created_at, event_id, channel, status, detail FROM notifications ORDER BY id DESC LIMIT 1")
         return dict(r) if r else None
 
-    def latest_error(self) -> dict | None:
+    def latest_error(self, channel: str | None = None) -> dict | None:
         r = self.db.one("SELECT created_at, channel, status, detail FROM notifications WHERE status IN ('failed','not_configured') "
-                        "AND (channel != 'none' OR status = 'not_configured') ORDER BY id DESC LIMIT 1")
+                        "AND (channel != 'none' OR status = 'not_configured')" + (" AND channel = ?" if channel else "") + " ORDER BY id DESC LIMIT 1",
+                        (channel,) if channel else ())
         return dict(r) if r else None
-
-    def whatsapp_callback_url(self) -> str | None:
-        """Where Meta posts WhatsApp statuses (App Dashboard > WhatsApp > Configuration > Webhook). Needs a public https address."""
-        if self.s.public_base_url and self.s.whatsapp_webhook_token:
-            return f"{self.s.public_base_url}/api/notifications/whatsapp-webhook/{self.s.whatsapp_webhook_token}"
-        return None
 
     def callback_url(self) -> str | None:
         """Where MSG91 posts delivery reports (set this URL in MSG91 panel > Webhook). Needs a public https address."""
-        if self.s.public_base_url and self.s.msg91_webhook_token:
-            return f"{self.s.public_base_url}/api/notifications/msg91-dlr/{self.s.msg91_webhook_token}"
+        base = self.public_url()
+        if base and self.s.msg91_webhook_token:
+            return f"{base}/api/notifications/msg91-dlr/{self.s.msg91_webhook_token}"
         return None
 
     def _redact(self, text: str) -> str:
-        for secret in (self.s.msg91_authkey, self.s.smtp_password, self.s.whatsapp_token, self.s.whatsapp_app_secret):
-            if secret:
-                text = text.replace(secret, "[redacted]")
-        who = self._who()
-        digits = re.sub(r"\D", "", who["phone"])
+        if self.s.msg91_authkey:
+            text = text.replace(self.s.msg91_authkey, "[redacted]")
+        digits = re.sub(r"\D", "", self._who()["phone"])
         if len(digits) >= 6:
             text = re.sub(r"\+?" + r"[\s-]?".join(digits), "[number]", text)
-        if who["email"]:
-            text = text.replace(who["email"], "[email]")
         return text
 
     # --- lifecycle
@@ -197,6 +204,8 @@ class Notifier:
 
     # --- which events send a message (AlertPrefs decides; every event is recorded in the app either way)
     def on_event(self, event: dict) -> None:
+        if event.get("type") == "unknown_person" and event.get("has_snapshot"):
+            self._photo_saved()
         prefs = self.prefs()
         if not getattr(prefs, "alerts_enabled", True):
             return
@@ -206,7 +215,7 @@ class Notifier:
             self._enqueue(key, event["id"], text, short)
 
     def message_for(self, event: dict, prefs) -> tuple[str, str, str] | None:
-        """(repeat-limit key, full text for email, short line for SMS) or None. Entry alerts come only from the decisions
+        """(repeat-limit key, full text for WhatsApp, short line for the SMS template) or None. Entry alerts come only from the decisions
         AccessEngine recorded (access_decision events), never from the camera's own guess."""
         etype, d, at = event["type"], event.get("data") or {}, _fmt(event["created_at"])
         name = self._who()["name"]
@@ -218,12 +227,13 @@ class Notifier:
             if out == "HOLD" and kind == "AUTO" and unknown:
                 if not prefs.notify_unknown_person:
                     return None
-                # the approval request itself: one per camera within the repeat limit (the same visitor gets new track ids)
+                # the approval request itself. AccessEngine opens one request per visitor, so it is keyed by the request:
+                # every new request is sent (WhatsApp adds the photo and the approval links when it sends)
                 wait = round(self.s.policy.hold_timeout_s)
-                return (f"unknown:{event.get('camera_id')}",
+                return (f"unknown-hold:{d.get('id') or event.get('decision_id')}",
                         f"{hi}Smart Home Security: an UNKNOWN PERSON is at {event.get('camera_id') or 'the door'} ({at}). The door is closed and "
                         f"waits for your approval: approve or reject it in the app within {wait} s, otherwise it expires and stays closed.",
-                        "Unknown visitor: approve?")
+                        "Unknown visitor detected")
             if out == "DENY" and kind == "AUTO" and unknown:  # older records (unknown faces were denied before approvals existed)
                 if not prefs.notify_unknown_person:
                     return None
@@ -337,19 +347,94 @@ class Notifier:
     def job(self, job_id: int) -> dict | None:
         return self.db.one("SELECT * FROM notification_jobs WHERE id = ?", (job_id,))
 
+    def _photo_saved(self) -> None:
+        """The camera saved a visitor's photo: WhatsApp alerts waiting for one are due now (instead of at the next check)."""
+        now = self.clock()
+        with self.db.tx() as c:
+            ids = [r["id"] for r in c.execute("SELECT id FROM notification_jobs WHERE state = 'pending' AND channel = 'whatsapp' AND attempt = 0 "
+                                              "AND next_at > ? AND created_at >= ?", (now, now - PHOTO_WAIT_S - 5)).fetchall()]
+            for i in ids:
+                c.execute("UPDATE notification_jobs SET next_at = ? WHERE id = ? AND state = 'pending'", (now, i))
+        for i in ids:
+            try:
+                self._q.put_nowait(i)
+            except queue.Full:
+                pass
+
     def pending_retries(self) -> int:
         return self.db.one("SELECT COUNT(*) AS n FROM notification_jobs WHERE state = 'pending' AND attempt > 0")["n"]
 
     # --- sending
-    def _deliver(self, channel: str, text: str, short: str) -> SendResult:
-        who = self._who()
-        when = time.strftime("%d %b %H:%M", time.localtime(self.clock()))
-        if channel == "sms":
+    def _event(self, event_id) -> dict | None:
+        if event_id is None:
+            return None
+        r = self.db.one("SELECT * FROM events WHERE id = ?", (event_id,))
+        if r is None:
+            return None
+        out = dict(r)
+        out["data"] = json.loads(out.pop("data_json") or "null") or {}
+        return out
+
+    def visitor_photo(self, ev: dict) -> bytes | None:
+        """The photo the camera saved of this visitor (the unknown_person event of the same face and camera)."""
+        d = ev.get("data") or {}
+        rows = self.db.query("SELECT snapshot, data_json FROM events WHERE type = 'unknown_person' AND snapshot IS NOT NULL "
+                             "AND camera_id IS ? AND created_at >= ? AND created_at <= ? ORDER BY id DESC LIMIT 20",
+                             (ev.get("camera_id"), ev["created_at"] - 120, ev["created_at"] + 60))
+        best = None
+        for r in rows:
+            try:
+                track = (json.loads(r["data_json"] or "{}") or {}).get("track_id")
+            except ValueError:
+                track = None
+            if d.get("track_id") is not None and track == d.get("track_id"):
+                best = r["snapshot"]
+                break
+            best = best or r["snapshot"]
+        if not best:
+            return None
+        p = (self.s.snapshots_dir / best).resolve()
+        if p.parent != self.s.snapshots_dir.resolve() or not p.is_file():
+            return None
+        try:
+            return p.read_bytes()
+        except OSError:
+            return None
+
+    def visitor_message(self, ev: dict) -> str:
+        """The WhatsApp text of an approval request, with the two signed links (or how to answer when there is no address)."""
+        d = ev.get("data") or {}
+        hold_id = d.get("id") or ev.get("decision_id")
+        lt = time.localtime(ev["created_at"])
+        wait = round(self.s.policy.hold_timeout_s)
+        lines = ["*SMART HOME SECURITY ALERT*", "", "An unknown visitor has been detected.", "Please review the attached photograph.", "",
+                 "Visitor: Unknown", f"Date: {time.strftime('%d %b %Y', lt)}", f"Time: {time.strftime('%H:%M:%S', lt)}",
+                 "Status: Waiting for administrator approval.", ""]
+        base = (self.public_url() or "").rstrip("/")
+        if base and self.approvals is not None and hold_id:
+            token = self.approvals.issue(int(hold_id), ev["created_at"] + self.s.policy.hold_timeout_s)
+            lines += [f"APPROVE ACCESS: {base}/#/approval/{token}?a=approve", "", f"REJECT ACCESS: {base}/#/approval/{token}?a=reject", "",
+                      f"The links work once, for {wait // 60 if wait % 60 == 0 else wait} {'minute(s)' if wait % 60 == 0 else 'seconds'}, "
+                      "and ask for your admin token. If nobody answers, the door stays closed."]
+        else:
+            lines += ["Approve or reject it in the app (Live Monitoring). Approval links need the public address "
+                      "(SHS_TUNNEL=quick or SHS_PUBLIC_BASE_URL).", f"If nobody answers within {wait} s, the door stays closed."]
+        return "\n".join(lines)
+
+    def _deliver(self, j: dict, ev: dict | None) -> SendResult:
+        who, ch = self._who(), j["channel"]
+        if ch == "sms":
+            when = time.strftime("%d %b %H:%M", time.localtime(ev["created_at"] if ev else self.clock()))
             return send_sms(self.transport, self.s, who["phone"], self.s.msg91_template_id,
-                            {"name": who["name"] or "Homeowner", "alert": short, "time": when})
-        if channel == "whatsapp":
-            return send_whatsapp(self.wa_transport, self.s, who["phone"], {"name": who["name"] or "Homeowner", "alert": short, "time": when})
-        return send_email(self.mailer, self.s, who["email"], f"Smart Home Security: {short}", text)
+                            {"name": who["name"] or "Homeowner", "alert": j["short"] or j["body"][:30], "time": when})
+        if visitor_alert(ev):
+            return self.wa.send(who["phone"], self.visitor_message(ev), self.visitor_photo(ev))
+        return self.wa.send(who["phone"], j["body"])
+
+    def _hold_open(self, ev: dict) -> bool:
+        d = ev.get("data") or {}
+        row = self.db.one("SELECT hold_state FROM access_decisions WHERE id = ?", (d.get("id") or ev.get("decision_id"),))
+        return row is not None and row["hold_state"] == "pending"
 
     def _send_job(self, job_id: int, test: bool = False) -> dict:
         j = self.job(job_id)
@@ -359,18 +444,27 @@ class Notifier:
             self._transition(job_id, ("sending",), "failed", last_error="not configured")
             self._record(event_id, ch or "none", "not_configured", f"{NAMES.get(ch, 'message')} not sent: needs {', '.join(missing)}")
             if self.events and not test:
-                self.events.emit("notification_not_configured", "warning", "Alert not sent: the notification service needs to be connected",
+                self.events.emit("notification_not_configured", "warning", f"Alert not sent by {NAMES.get(ch, 'message')}: it needs to be set up",
                                  data={"for_event": event_id, "channel": ch})
             return {"status": "not_configured", "channel": ch, "missing": missing}
-        res = self._deliver(ch, j["body"], j["short"] or j["body"][:30])
+        ev = self._event(event_id)
+        if visitor_alert(ev):
+            if not self._hold_open(ev):  # answered in the app or expired before it could be sent: an approval request is pointless now
+                # stored as failed with a "skipped:" reason (the job states are fixed by the database schema)
+                self._transition(job_id, ("sending",), "failed", last_error=SKIPPED)
+                self._record(event_id, ch, "skipped", "not sent: the visitor request was already answered or expired")
+                return {"status": "skipped", "channel": ch}
+            if ch == "whatsapp" and self.visitor_photo(ev) is None and self.clock() - ev["created_at"] < PHOTO_WAIT_S:
+                # the camera saves the photo just after the decision: look again in a second (not counted as an attempt)
+                self._transition(job_id, ("sending",), "pending", next_at=self.clock() + 1.0)
+                return {"status": "waiting_photo", "channel": ch}
+        res = self._deliver(j, ev)
         tried = ",".join(dict.fromkeys(x for x in ((j["tried"] or "").split(",") + [ch]) if x))
         if res.ok:
-            state = "awaiting" if ch in REPORTED else "sent"
-            self._transition(job_id, ("sending",), state, sid=res.ref, tried=tried, last_error=None)
+            self._transition(job_id, ("sending",), "awaiting", sid=res.ref, tried=tried, last_error=None, provider_state="submitted")
             ref = res.ref[-8:] if res.ref else "id not returned"
             detail = {"sms": f"submitted to MSG91 (request {ref}); waiting for the delivery report",
-                      "whatsapp": f"accepted by WhatsApp (message {ref}); waiting for the delivery status"}.get(
-                ch, "accepted by the mail server (email delivery is not reported back)")
+                      "whatsapp": f"accepted by WhatsApp Web (message {ref}); waiting for WhatsApp's delivery status"}[ch]
             self._record(event_id, ch, "submitted", detail)
             if self.events and not test:
                 self.events.emit("notification_accepted", "info", f"Alert submitted by {NAMES[ch]}; delivery not confirmed yet",
@@ -391,30 +485,17 @@ class Notifier:
         return {"status": "failed", "channel": ch, "errors": [err]}
 
     def _failed(self, j: dict, ch: str, err: str) -> None:
-        """A definitive failure. With one channel chosen, send it once by the other channel if that one is set up."""
-        other = "email" if ch == "sms" else "sms"
-        # WhatsApp is sent next to the chosen method, so the other channels already carry the alert: no fallback
-        fallback = (ch != "whatsapp" and self.method() in ("sms", "email") and not (j["dedupe"] or "").startswith(("test:", "fallback:"))
-                    and other not in self.targets() and self.channels()[other])
+        """A definitive failure, recorded as an event. The other channel is independent and carries its own copy."""
         if self.events:
-            self.events.emit("notification_failed", "warning", f"Alert not delivered by {NAMES[ch]} ({err})"
-                             + (f"; sending it by {NAMES[other]} instead" if fallback else ""),
-                             data={"for_event": j["event_id"], "channel": ch, "fallback": other if fallback else None})
-        if fallback:
-            jid = self._new_job(j["event_id"], j["body"], j["short"], other, state="pending", next_at=self.clock(),
-                                dedupe=f"fallback:{j['id']}:{other}")
-            if jid is not None:
-                try:
-                    self._q.put_nowait(jid)
-                except queue.Full:
-                    pass
+            self.events.emit("notification_failed", "warning", f"Alert not delivered by {NAMES[ch]} ({err})",
+                             data={"for_event": j["event_id"], "channel": ch})
 
     def send_test(self, channel: str | None = None) -> dict:
-        """Settings > Send Test Message: one message per chosen channel (or exactly `channel`), no retry, no fallback.
+        """Settings > Send test: one message per chosen channel (or exactly `channel`), no retry.
         The answer says only what the provider has confirmed so far."""
         chans = [channel] if channel else self.targets()
         if any(c not in CHANNELS for c in chans):
-            raise ValueError("channel must be sms, email or whatsapp")
+            raise ValueError("channel must be whatsapp or sms")
         name = self._who()["name"]
         out = []
         for c in chans:
@@ -422,7 +503,45 @@ class Notifier:
             jid = self._new_job(None, text, "Test message", c, dedupe=f"test:{c}:{time.time_ns()}")
             r = self._send_job(jid, test=True)
             out.append({**r, "job_id": jid, "state": job_status(self.job(jid))})
-        return {"results": out, "method": self.method()}
+        return {"results": out, "method": self.method(), "whatsapp": self.whatsapp_on()}
+
+    def poll_whatsapp(self) -> int:
+        """Ask the bridge what WhatsApp reported for messages not yet delivered (last 24 h). Returns the changes applied."""
+        rows = self.db.query("SELECT * FROM notification_jobs WHERE channel = 'whatsapp' AND state = 'awaiting' AND sid IS NOT NULL "
+                             "AND updated_at >= ? ORDER BY id DESC LIMIT 100", (self.clock() - 86400,))
+        if not self.wa.ready():
+            return 0
+        acks = self.wa.acks([r["sid"] for r in rows]) if rows else {}
+        n = 0
+        for j in rows:
+            st = acks.get(j["sid"])
+            if st == "sent" and j["provider_state"] != "sent":
+                with self.db.tx() as c:
+                    c.execute("UPDATE notification_jobs SET provider_state = 'sent', updated_at = ? WHERE id = ? AND state = 'awaiting'", (self.clock(), j["id"]))
+                self._record(j["event_id"], "whatsapp", "sent", "WhatsApp: on WhatsApp's server (one grey tick)")
+                n += 1
+            elif st in ("delivered", "read") and self._transition(j["id"], ("awaiting",), "delivered", provider_state=st):
+                self._record(j["event_id"], "whatsapp", "delivered", f"WhatsApp: {st} (two {'blue' if st == 'read' else 'grey'} ticks)")
+                if self.events and j["event_id"] is not None:
+                    self.events.emit("notification_sent", "info", f"Homeowner notified by WhatsApp: {st} (reported by WhatsApp)",
+                                     data={"for_event": j["event_id"], "channel": "whatsapp", "delivery": "delivered", "read": st == "read"})
+                n += 1
+            elif st == "failed" and self._transition(j["id"], ("awaiting",), "failed", provider_state="failed", last_error="WhatsApp reported an error"):
+                self._record(j["event_id"], "whatsapp", "failed", "WhatsApp reported that the message could not be sent")
+                if not (j["dedupe"] or "").startswith("test:"):
+                    self._failed(j, "whatsapp", "WhatsApp reported an error")
+                n += 1
+        # a delivered message that is read later: noted, the state stays delivered
+        unread = self.db.query("SELECT * FROM notification_jobs WHERE channel = 'whatsapp' AND state = 'delivered' AND provider_state = 'delivered' "
+                               "AND sid IS NOT NULL AND updated_at >= ? ORDER BY id DESC LIMIT 50", (self.clock() - 86400,))
+        read = self.wa.acks([j["sid"] for j in unread]) if unread else {}
+        for j in unread:
+            if read.get(j["sid"]) == "read":
+                with self.db.tx() as c:
+                    c.execute("UPDATE notification_jobs SET provider_state = 'read', updated_at = ? WHERE id = ?", (self.clock(), j["id"]))
+                self._record(j["event_id"], "whatsapp", "read", "WhatsApp: read (two blue ticks)")
+                n += 1
+        return n
 
     # --- delivery reports (MSG91 webhook; the route checks the secret token)
     def handle_dlr(self, payload) -> list[tuple[str, str, str]]:
@@ -444,48 +563,24 @@ class Notifier:
                     self._failed(j, "sms", f"MSG91 reported {desc or 'failed'}")
         return unmatched
 
-    def handle_whatsapp(self, payload) -> int:
-        """Apply WhatsApp status webhooks. 'sent' is only noted; delivered / read / failed change the job. Returns matches."""
-        n = 0
-        for ref, status, desc in parse_whatsapp_statuses(payload):
-            j = self.db.one("SELECT * FROM notification_jobs WHERE sid = ? AND channel = 'whatsapp' ORDER BY id DESC LIMIT 1", (ref,))
-            if j is None:
-                continue
-            n += 1
-            if status in ("delivered", "read"):
-                if self._transition(j["id"], ("awaiting",), "delivered"):
-                    self._record(j["event_id"], "whatsapp", "delivered", f"WhatsApp status: {status}")
-                    if self.events and j["event_id"] is not None:
-                        self.events.emit("notification_sent", "info", f"Homeowner notified by WhatsApp: {status} (confirmed by WhatsApp)",
-                                         data={"for_event": j["event_id"], "channel": "whatsapp", "delivery": "delivered", "read": status == "read"})
-                elif status == "read" and j["state"] == "delivered":
-                    self._record(j["event_id"], "whatsapp", "read", "WhatsApp status: read")
-            elif status == "failed" and self._transition(j["id"], ("awaiting",), "failed", last_error=f"WhatsApp status: {desc}"[:500]):
-                self._record(j["event_id"], "whatsapp", "failed", f"WhatsApp status: {desc}")
-                if not (j["dedupe"] or "").startswith("test:"):
-                    self._failed(j, "whatsapp", desc)
-        return n
-
     def history(self, limit: int = 30) -> list[dict]:
-        """Recent messages with their delivery state and last error. Bodies are alert texts (never codes or keys)."""
+        """Recent messages with their delivery state and last error. Bodies are alert texts (never keys or tokens)."""
         rows = self.db.query("SELECT j.*, e.type AS event_type FROM notification_jobs j LEFT JOIN events e ON e.id = j.event_id "
                              "ORDER BY j.id DESC LIMIT ?", (limit,))
         out = []
         for j in rows:
             st = job_status(j)
             label = STATUS_LABEL.get(st, st)
-            if st == "submitted" and j["channel"] == "email":
-                label = "Submitted (accepted by the mail server; email delivery is not reported back)"
             if st == "delivered":
-                label = f"Delivered (confirmed by {'WhatsApp' if j['channel'] == 'whatsapp' else 'MSG91'})"
+                label = ("Delivered and read (reported by WhatsApp)" if j.get("provider_state") == "read" else
+                         "Delivered (reported by WhatsApp)" if j["channel"] == "whatsapp" else "Delivered (confirmed by MSG91)")
             out.append({"id": j["id"], "created_at": j["created_at"], "updated_at": j["updated_at"], "event_id": j["event_id"],
                         "event_type": "test" if (j["dedupe"] or "").startswith("test:") else j["event_type"], "text": j["body"][:200],
                         "status": st, "label": label, "channel": j["channel"], "tried": j["tried"] or "", "attempt": j["attempt"],
                         "next_at": j["next_at"] if st == "retrying" else None, "error": j["last_error"],
-                        "ref_tail": (j["sid"] or "")[-6:] or None})
+                        "read": j.get("provider_state") == "read", "ref_tail": (j["sid"] or "")[-6:] or None})
         return out
 
-    # --- worker
     def _run(self) -> None:
         while not self._stop.is_set():
             try:
@@ -500,6 +595,9 @@ class Notifier:
                     if item:
                         self._process(item)
                     self.run_due_retries()
+                    if time.time() - self._last_ack_poll >= ACK_POLL_S:
+                        self._last_ack_poll = time.time()
+                        self.poll_whatsapp()
                 finally:
                     self._busy -= 1
             except Exception:

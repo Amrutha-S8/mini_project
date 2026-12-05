@@ -105,7 +105,7 @@ function escapeRe(s: string) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-const viaName = (c: unknown) => ({ email: "Email", whatsapp: "WhatsApp" } as Record<string, string>)[String(c ?? "").toLowerCase()] ?? "SMS";
+const viaName = (c: unknown) => ({ whatsapp: "WhatsApp" } as Record<string, string>)[String(c ?? "").toLowerCase()] ?? "SMS";
 
 export function eventRow(e: SecurityEventDto): EventRowView {
   const d = (e.data ?? {}) as Record<string, unknown>;
@@ -134,7 +134,7 @@ export function eventRow(e: SecurityEventDto): EventRowView {
     }
     case "notification_sent": {
       const via = viaName(d.channel);
-      // "delivered" only when the provider's report confirmed it (MSG91 / WhatsApp); email is never confirmed as delivered
+      // "delivered" only when the provider's report confirmed it (MSG91 / WhatsApp)
       return row(d.delivery === "delivered" ? `Alert Delivered via ${via}` : `Alert Sent via ${via}`, "Homeowner",
         `${d.delivery === "delivered" ? `Delivery confirmed by ${via === "WhatsApp" ? "WhatsApp" : "MSG91"}${d.read ? " (read)" : ""}` : "Delivery not confirmed"}${e.for_message ? ` · ${e.for_message}` : ""}`, "INFO", "mail");
     }

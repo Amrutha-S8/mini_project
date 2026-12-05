@@ -15,7 +15,7 @@ from .access.settings import SettingsError
 from .db import Database
 
 ALERT_LEVELS = ("off", "high", "medium")
-METHODS = ("sms", "email", "both", "none")  # Settings > Notifications: SMS, Email, SMS + Email  # security_alert findings sent: none, high only, medium and high
+METHODS = ("sms", "none", "email", "both")  # the SMS backup: "sms" on, "none" off. Email was removed: old "email" = off, old "both" = on
 COOLDOWN_MIN_S, COOLDOWN_MAX_S = 30.0, 3600.0
 FRAME_RATE_MIN, FRAME_RATE_MAX = 1, 10
 
@@ -23,8 +23,8 @@ FRAME_RATE_MIN, FRAME_RATE_MAX = 1, 10
 @dataclass(frozen=True)
 class AlertPrefs:
     alerts_enabled: bool = True  # main Security Alerts switch: off = no message for any event (all still recorded)
-    method: str = "sms"  # "none": no SMS / Email (for WhatsApp only)
-    whatsapp: bool = False  # also send each alert by WhatsApp (Meta Cloud API), next to the method's channels
+    method: str = "sms"  # SMS backup (MSG91): "sms" on, "none" off
+    whatsapp: bool = True  # WhatsApp (your own account, linked device): the main channel
     notify_repeated_failures: bool = True  # analysis finding: repeated failed attempts
     notify_unknown_person: bool = True
     notify_hold: bool = True
@@ -47,7 +47,10 @@ class AlertPrefs:
             if not isinstance(getattr(self, name), bool):
                 raise SettingsError(f"{name} must be true or false")
         if self.method not in METHODS:
-            raise SettingsError("method must be sms, email, both or none")
+            raise SettingsError("method must be sms or none")
+        legacy = {"email": "none", "both": "sms"}.get(self.method)
+        if legacy:
+            return replace(self, method=legacy).validated()
         if self.security_alert_level not in ALERT_LEVELS:
             raise SettingsError(f"security_alert_level must be one of {', '.join(ALERT_LEVELS)}")
         try:

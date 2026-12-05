@@ -1,20 +1,20 @@
 /**
  * Page 6 - Settings: six simple sections and one collapsed Advanced Settings area.
  *
- *   Access Control · Camera · Notifications (SMS by MSG91, Email) · Alert Preferences · Admin & Security · System
+ *   Access Control · Camera · Notifications (WhatsApp, SMS backup by MSG91) · Alert Preferences · Admin & Security · System
  *
  * Every control saves through the backend and shows the value the backend returned (nothing is assumed). Technical
- * values (thresholds, backup, MSG91 / SMTP connection, webhook, AI model, logs) are only inside Advanced Settings.
+ * values (thresholds, backup, WhatsApp link, MSG91 connection, webhook, AI model, logs) are only inside Advanced Settings.
  * No control here decides access: AccessEngine alone decides ALLOW / DENY / HOLD, and only it unlocks the virtual door.
- * MSG91 / SMTP credentials stay in backend/.env: the page can replace them but never reads them back.
+ * The MSG91 key stays in backend/.env: the page can replace it but never reads it back. The WhatsApp login stays in backend/data.
  */
 import type { ComponentChildren } from "preact";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { Icon, type IconName } from "../components/Icon";
 import { api, checkHealth, offlineHelp, saveFile, subscribeEvents, type HealthDto } from "../api/client";
 import { getAdminToken, setAdminToken } from "../api/admin";
-import type { AlertLevel, AlertPrefsDto, IntelStatusDto, NotifyConfigDto, NotifyHistoryItem, NotifyMethod, SettingsDto, SystemHealthDto,
-  SystemLogsDto, SystemSettingKey } from "../api/types";
+import type { AlertLevel, AlertPrefsDto, ChannelTestResult, DeliveryStatus, IntelStatusDto, NotifyConfigDto, NotifyHistoryItem, SettingsDto,
+  SystemHealthDto, SystemLogsDto, SystemSettingKey, WhatsAppDto, WhatsAppLinkState } from "../api/types";
 import { Card, errText } from "../access/shared";
 import { Modal, Toasts, Toggle, useToasts } from "../access/ui";
 import { OverrideDialog } from "../access/sections";
@@ -23,7 +23,7 @@ import { Field, fieldClass } from "../settings/Field";
 import { fmtFull } from "../events/logic";
 import { navigate, useClock, type Theme } from "../lib/hooks";
 import { getCameraDevice, setCameraDevice } from "../live/cameraDevice";
-import { ALERT_LEVEL_TEXT, choices, COOLDOWN_CHOICES, deliveryText, durationText, emailError, normalizePhone, phoneError, RELOCK_CHOICES,
+import { ALERT_LEVEL_TEXT, choices, COOLDOWN_CHOICES, deliveryText, durationText, normalizePhone, phoneError, RELOCK_CHOICES,
   serviceText } from "../settings/logic";
 
 const RELOAD_ON = new Set(["settings", "camera_connected", "camera_disconnected", "door_state", "system",
@@ -376,15 +376,14 @@ function NotificationsCard({ ctx, dc, onConfigure }: { ctx: Ctx; dc: DraftCtl; o
   const on = dc.value("alerts_enabled") as boolean | undefined;
   const n = ctx.s?.notifications;
   const svc = serviceText(n?.status);
-  const base = { both: ["SMS", "Email"], email: ["Email"], sms: ["SMS"], none: [] as string[] }[n?.status.method ?? "sms"] ?? ["SMS"];
-  const method = [...base, ...(n?.status.whatsapp_on ? ["WhatsApp"] : [])].join(" + ") || "No channel";
+  const method = [...(n?.status.whatsapp_on ? ["WhatsApp"] : []), ...(n?.status.sms_on ? ["SMS backup"] : [])].join(" + ") || "No channel";
   return (
     <MainCard cls="st3-notify" icon="bell" title="Notifications" delay={140} testid="st-alerts-main"
       right={<><Staged on={dc.changed.includes("alerts_enabled")} />
         <Toggle label="Security Alerts" checked={!!on} disabled={!ctx.s || ctx.locked || dc.busy} onChange={(x) => dc.set("alerts_enabled", x)} /></>}>
-      <Desc>{on === false ? "Off: events are still recorded in the app." : "Get alerts for security events (SMS / Email / WhatsApp)."}</Desc>
+      <Desc>{on === false ? "Off: events are still recorded in the app." : "Get alerts for security events (WhatsApp, with SMS as backup)."}</Desc>
       <div class="mt-6 flex min-w-0 flex-wrap items-center gap-x-8 gap-y-2">
-        {n ? <Line tone={svc.tone === "ok" ? "ok" : svc.tone === "bad" ? "bad" : "warn"} testid="st-n-summary">{svc.connect ? "Service not connected" : `${method} · ${svc.tone === "bad" ? "last message refused" : "connected"}`}</Line>
+        {n ? <Line tone={svc.tone === "ok" ? "ok" : svc.tone === "bad" ? "bad" : "warn"} testid="st-n-summary">{svc.connect ? "WhatsApp not connected" : `${method} · ${svc.tone === "bad" ? "last message refused" : "connected"}`}</Line>
           : <Line tone="muted"><Unknown ctx={ctx} /></Line>}
         <button type="button" class="am-link mt-6 inline-flex shrink-0 cursor-pointer items-center gap-2 whitespace-nowrap border-0 bg-transparent p-0 text-11 font-semibold" data-testid="st-notify-configure"
           onClick={onConfigure}>Configure <Icon name="chevronRight" size="0.7rem" /></button>
@@ -586,36 +585,32 @@ function NotifyCard({ ctx, save, onConnect, onTested }: {
   const now = useClock().getTime();
   const profile = useProfile();
   const n = ctx.s?.notifications;
-  const saved = ctx.s?.alerts.method;
+  // nothing is shown as on until the backend said so (offline: every switch off and disabled)
+  const savedSms = ctx.s ? ctx.s.alerts.method === "sms" : false;
+  const savedWa = ctx.s ? ctx.s.alerts.whatsapp ?? true : false;
   const [name, setName] = useState<string | null>(null);
   const [phone, setPhone] = useState<string | null>(null);
-  const [email, setEmail] = useState<string | null>(null);
-  const [method, setMethod] = useState<NotifyMethod | null>(null);
+  const [sms, setSms] = useState<boolean | null>(null);
   const [wa, setWa] = useState<boolean | null>(null);
   const [testing, setTesting] = useState(false);
-  const savedWa = !!ctx.s?.alerts.whatsapp;
   const vWa = wa ?? savedWa;
+  const vSms = sms ?? savedSms;
   // shown values: what the user is typing, else what the backend saved
   const vName = name ?? profile?.name ?? "";
   const vPhone = phone ?? (profile ? profile.phone || "+91 " : "");
-  const vEmail = email ?? profile?.email ?? "";
-  const vMethod = method ?? saved ?? "sms";
   const pErr = phoneError(vPhone.trim() === "+91" ? "" : vPhone);
-  const eErr = emailError(vEmail);
-  const needPhone = (vMethod === "sms" || vMethod === "both" || vWa) && !normalizePhone(vPhone);
-  const needEmail = (vMethod === "email" || vMethod === "both") && !vEmail.trim();
-  const dirty = name !== null || phone !== null || email !== null || (method !== null && method !== saved) || (wa !== null && wa !== savedWa);
-  const invalid = !!pErr || !!eErr || vName.trim().length > 80 || needPhone || needEmail;
+  const needPhone = (vSms || vWa) && !normalizePhone(vPhone);
+  const dirty = name !== null || phone !== null || (sms !== null && sms !== savedSms) || (wa !== null && wa !== savedWa);
+  const invalid = !!pErr || vName.trim().length > 80 || needPhone;
   const svc = serviceText(n?.status);
 
   const saveAll = () => save("notify", "your notification details", async () => {
-    const p = await api.updateProfile({ name: vName.trim(), phone: normalizePhone(vPhone) ?? "", email: vEmail.trim() });
+    const p = await api.updateProfile({ name: vName.trim(), phone: normalizePhone(vPhone) ?? "" });
     publishProfile(p);
-    const change = { ...(vMethod !== saved ? { method: vMethod } : {}), ...(vWa !== savedWa ? { whatsapp: vWa } : {}) };
-    const a = Object.keys(change).length ? await api.updateAlertPrefs(change) : null;
-    return a;
+    const change: Partial<AlertPrefsDto> = { ...(vSms !== savedSms ? { method: vSms ? "sms" : "none" } : {}), ...(vWa !== savedWa ? { whatsapp: vWa } : {}) };
+    return Object.keys(change).length ? await api.updateAlertPrefs(change) : null;
   }, () => {
-    setName(null); setPhone(null); setEmail(null); setMethod(null); setWa(null);
+    setName(null); setPhone(null); setSms(null); setWa(null);
     ctx.reload?.();
   });
   const test = async () => {
@@ -623,13 +618,7 @@ function NotifyCard({ ctx, save, onConnect, onTested }: {
     setTesting(true);
     try {
       const r = await api.notifyTest();
-      for (const x of r.results) {
-        const ch = CHANNEL_NAME[x.channel ?? "sms"] ?? "SMS";
-        if (x.status === "submitted") onTested(`Test ${ch} submitted${{ sms: " to MSG91", whatsapp: " to WhatsApp" }[x.channel ?? ""] ?? " to the mail server"}. Not confirmed as delivered yet.`, "ok");
-        else if (x.status === "delivered") onTested(`Test ${ch} delivered.`, "ok");
-        else if (x.status === "not_configured") onTested(`Test ${ch} not sent: notification service needs to be connected.`, "warn");
-        else onTested(`Test ${ch} failed: ${x.errors?.join(" · ") ?? "not sent"}`, "bad");
-      }
+      for (const x of r.results) onTested(...testText(x));
       ctx.reload?.();
     } catch (e) {
       onTested(`Test not sent: ${errText(e)}`, "bad");
@@ -638,45 +627,51 @@ function NotifyCard({ ctx, save, onConnect, onTested }: {
   };
   const off = !n || ctx.locked;
   return (
-    <SCard cls="st3-sub-card" id="st-notify-details" icon="bell" title="Notification details" sub="Your contact and the message type" delay={0} ctx={ctx}
-      right={<Seg label="Notification method" testid="st-n-method" value={vMethod} disabled={off}
-        options={[["sms", "SMS"], ["email", "Email"], ["both", "SMS + Email"], ["none", "None"]]} onChange={(v) => setMethod(v)} />}>
+    <SCard cls="st3-sub-card" id="st-notify-details" icon="bell" title="Notification details" sub="Your phone and the channels" delay={0} ctx={ctx}>
       <div class="st2-details grid gap-8" data-testid="st-notify-form">
         <Field label="Your name" htmlFor="st-n-name">
           <input id="st-n-name" data-testid="st-n-name" class={fieldClass(false)} maxLength={80} placeholder="Homeowner name" autoComplete="name" value={vName} disabled={off}
             onInput={(e) => setName((e.target as HTMLInputElement).value)} />
         </Field>
-        <Field label="Phone number" htmlFor="st-n-phone" error={pErr}>
+        <Field label="Your phone number (receives the alerts)" htmlFor="st-n-phone" error={pErr}>
           <input id="st-n-phone" data-testid="st-n-phone" class={fieldClass(false)} type="tel" inputMode="tel" maxLength={20} placeholder="+91 98123 45678" autoComplete="tel"
             value={vPhone} disabled={off} onInput={(e) => setPhone((e.target as HTMLInputElement).value)} />
         </Field>
-        <Field label="Email address" htmlFor="st-n-email" error={eErr}>
-          <input id="st-n-email" data-testid="st-n-email" class={fieldClass(false)} type="email" maxLength={120} placeholder="you@example.com" autoComplete="email"
-            value={vEmail} disabled={off} onInput={(e) => setEmail((e.target as HTMLInputElement).value)} />
-        </Field>
       </div>
-      <Row title={<span class="text-12">Also send by WhatsApp</span>} sub="To the phone number above (it must have WhatsApp)" testid="st-n-whatsapp">
-        <Toggle label="Also send by WhatsApp" checked={vWa} disabled={off} onChange={(v) => setWa(v)} />
+      <Row title={<span class="text-12">WhatsApp (main)</span>} sub="Photo of the visitor with Approve / Reject links, to the number above" testid="st-n-whatsapp">
+        <Toggle label="WhatsApp alerts" checked={vWa} disabled={off} onChange={(v) => setWa(v)} />
+      </Row>
+      <Row title={<span class="text-12">SMS backup (MSG91)</span>} sub="A short SMS as well, in case WhatsApp is not connected" testid="st-n-sms">
+        <Toggle label="SMS backup" checked={vSms} disabled={off} onChange={(v) => setSms(v)} />
       </Row>
       <div class="mt-8 flex flex-wrap items-center gap-8">
         <button type="button" class="am-btn am-btn-sm am-btn-primary" data-testid="st-n-save" disabled={off || !dirty || invalid || ctx.busy === "notify"}
-          title={needPhone ? "SMS and WhatsApp need your phone number" : needEmail ? "Email needs your email address" : undefined} onClick={saveAll}>
-          {ctx.busy === "notify" ? "Saving…" : "Save & Connect"}</button>
+          title={needPhone ? "WhatsApp and SMS need your phone number" : undefined} onClick={saveAll}>
+          {ctx.busy === "notify" ? "Saving…" : "Save"}</button>
         <button type="button" class="am-btn am-btn-sm" data-testid="st-n-test" disabled={off || testing || dirty || !n?.status.ready} onClick={test}
-          title={dirty ? "Save first" : !n?.status.ready ? "Notification service needs to be connected" : "Sends one test message by the chosen method"}>
+          title={dirty ? "Save first" : !n?.status.ready ? "Connect WhatsApp or the SMS service first" : "Sends one test message on each channel that is on"}>
           <Icon name="arrowRight" size="0.8rem" /> {testing ? "Sending…" : "Send Test Message"}</button>
       </div>
       <div class="mt-auto flex min-w-0 flex-wrap items-center gap-x-6 pt-6 text-11" data-testid="st-n-status">
         <span class={`status-dot inline-block h-8 w-8 shrink-0 rounded-full ${svc.tone === "ok" ? "bg-ok text-ok" : svc.tone === "bad" ? "bg-bad text-bad" : "bg-hold text-hold"}`} />
-        <span class="shrink-0">{svc.text}</span>
+        <span class="min-w-0">{svc.text}</span>
         {n && svc.connect && (
           <button type="button" class="am-link shrink-0 cursor-pointer border-0 bg-transparent p-0 text-11 font-semibold" data-testid="st-n-connect"
-            disabled={ctx.locked} onClick={onConnect}>Connect Service</button>
+            disabled={ctx.locked} onClick={onConnect}>Connect</button>
         )}
         {n && !svc.connect && <span class="ml-auto min-w-0 truncate text-10 text-(color:--text-muted)" data-testid="st-last-delivery">{deliveryText(n.last_delivery, now)}</span>}
       </div>
     </SCard>
   );
+}
+
+/** What a test send result means, never claiming more than the provider confirmed. */
+function testText(x: ChannelTestResult): [string, "ok" | "warn" | "bad"] {
+  const ch = CHANNEL_NAME[x.channel ?? "sms"] ?? "SMS";
+  if (x.status === "submitted") return [`Test ${ch} ${x.channel === "whatsapp" ? "accepted by WhatsApp Web" : "submitted to MSG91"}. Check your phone (not confirmed as delivered yet).`, "ok"];
+  if (x.status === "delivered") return [`Test ${ch} delivered.`, "ok"];
+  if (x.status === "not_configured") return [`Test ${ch} not sent: needs ${(x.missing ?? ["setting up"]).join(", ")}.`, "warn"];
+  return [`Test ${ch} failed: ${x.errors?.join(" · ") ?? "not sent"}`, "bad"];
 }
 
 /* ------------------------------------------------------------------ D. Alert Preferences */
@@ -781,7 +776,7 @@ function Advanced({ ctx, open, onToggle, focusConnect, save, onSaveAlerts, onSys
       <button type="button" class="st2-adv-toggle flex w-full cursor-pointer items-center gap-10 border-0 bg-transparent px-16 py-7 text-left text-13 font-semibold"
         aria-expanded={open} aria-controls="st-advanced-body" data-testid="st-advanced-toggle" onClick={onToggle}>
         <Icon name="chevronDown" size="1rem" class={`shrink-0 transition-transform ${open ? "rotate-180" : ""}`} /> <span class="shrink-0 whitespace-nowrap">More settings</span>
-        {!open && <span class="st2-adv-hint truncate text-11 font-normal text-(color:--text-muted)">Manual override, notification details and SMS / Email service, alert types, profile and admin, theme, thresholds, HOLD, backup, AI</span>}
+        {!open && <span class="st2-adv-hint truncate text-11 font-normal text-(color:--text-muted)">Manual override, notification details, WhatsApp and SMS, alert types, profile and admin, theme, thresholds, HOLD, backup, AI</span>}
       </button>
       {open && (
         <div id="st-advanced-body" class="st2-adv-grid grid gap-12 px-16 pb-14" data-testid="st-advanced">
@@ -837,109 +832,48 @@ function AdvSystem({ ctx, onSystem, onBackup, onRestore }: {
   );
 }
 
-const STATE_TEXT = { not_connected: "Not connected", ready: "Saved, not tested yet", ok: "Connected", error: "Last message refused" } as const;
-const CHANNEL_NAME: Record<string, string> = { sms: "SMS", email: "Email", whatsapp: "WhatsApp" };
+const STATE_TEXT = { not_connected: "Not connected", ready: "Set up, not tested yet", ok: "Connected", error: "Last message refused" } as const;
+const CHANNEL_NAME: Record<string, string> = { sms: "SMS", whatsapp: "WhatsApp" };
+const LINK_TEXT: Record<WhatsAppLinkState, string> = {
+  off: "Not connected", unavailable: "Cannot start", starting: "Starting WhatsApp Web…", qr: "Scan the QR code", authenticating: "Linking…",
+  ready: "Connected", disconnected: "Disconnected", failed: "Problem",
+};
+const HISTORY_TEXT: Partial<Record<DeliveryStatus, string>> = {
+  submitted: "Submitted", sent: "Sent", delivered: "Delivered", failed: "Failed", skipped: "Not sent", interrupted: "Not confirmed",
+};
 
 function ConnectService({ ctx, save }: { ctx: Ctx; save: Save }) {
   const [cfg, setCfg] = useState<NotifyConfigDto | null>(null);
   const [err, setErr] = useState<string | null>(null);
-  const [f, setF] = useState<Record<string, string>>({});
   const [hist, setHist] = useState<NotifyHistoryItem[] | null>(null);
-  const [check, setCheck] = useState<string | null>(null);
   const load = () => {
     api.notifyConfig().then((c) => { setCfg(c); setErr(null); }, (e) => setErr(errText(e)));
     api.notifyHistory().then((h) => setHist(h.items), () => setHist(null));
   };
   useEffect(() => { if (!ctx.locked) load(); }, [ctx.locked, ctx.s?.notifications.last_delivery?.created_at]);
-  const [waTest, setWaTest] = useState<string | null>(null);
-  const input = (k: string, label: string, placeholder: string, type: "text" | "password" | "number" = "text", max = 200) => (
-    <Field label={label} htmlFor={`st-c-${k}`}>
-      <input id={`st-c-${k}`} class={fieldClass(false)} type={type as "text"} autoComplete="off" spellcheck={false} maxLength={max} placeholder={placeholder}
-        value={f[k] ?? ""} data-testid={`st-c-${k}`} onInput={(e) => setF((x) => ({ ...x, [k]: (e.target as HTMLInputElement).value }))} />
-    </Field>
-  );
-  const dirty = Object.values(f).some((v) => v !== "");
-  const submit = () => save("connect", "notification service", () => {
-    const body: Record<string, string | number> = {};
-    for (const [k, v] of Object.entries(f)) if (v !== "") body[k] = k === "smtp_port" ? Number(v) : v.trim();
-    return api.setNotifyConfig(body as Parameters<typeof api.setNotifyConfig>[0]);
-  }, (c) => { setCfg(c); setF({}); ctx.reload?.(); });
-  const st = cfg?.status;
   return (
     <div class="st2-sub" id="st-connect" data-testid="st-connect">
-      <h3 class="st2-h3">Notification service (administrator)</h3>
-      {ctx.locked ? <p class="m-0 text-11 text-(color:--text-muted)">Only the laptop running the backend, or a device with the admin token, can connect the service.</p>
-        : err ? <p class="am-error m-0 rounded-8 px-10 py-6 text-11" role="alert">{err}</p> : !cfg || !st ? <p class="m-0 text-11">Loading…</p> : <>
-        <p class="m-0 mb-6 text-11" data-testid="st-c-state">
-          SMS (MSG91): <b>{STATE_TEXT[st.sms_state]}</b> · Email: <b>{STATE_TEXT[st.email_state]}</b> · WhatsApp: <b>{STATE_TEXT[st.whatsapp_state ?? "not_connected"]}</b>
-          {cfg.latest_error && <span class="block text-10 text-(color:--text-muted)" data-testid="st-c-error">Latest problem: {cfg.latest_error.detail ?? cfg.latest_error.status}</span>}
+      <h3 class="st2-h3">WhatsApp and SMS (administrator)</h3>
+      {ctx.locked ? <p class="m-0 text-11 text-(color:--text-muted)">Only the laptop running the backend, or a device with the admin token, can connect the services.</p>
+        : err ? <p class="am-error m-0 rounded-8 px-10 py-6 text-11" role="alert">{err}</p> : !cfg ? <p class="m-0 text-11">Loading…</p> : <>
+        <WhatsAppService cfg={cfg} onChange={load} />
+        <SmsService ctx={ctx} cfg={cfg} save={save} onSaved={(c) => { setCfg(c); ctx.reload?.(); }} onTested={load} />
+        <p class="m-0 mt-8 text-11" data-testid="st-c-public">
+          <b>Approval links:</b>{" "}
+          {cfg.public.url ? <>the WhatsApp alert links to <code class="[overflow-wrap:anywhere]">{cfg.public.url}</code>
+            {cfg.public.mode === "quick" && " (Cloudflare quick tunnel: a new address on every start, so links sent before a restart stop working)"}.
+            Each link asks for the admin token and works once, for {durationText(cfg.hold_timeout_s)}.</>
+            : cfg.public.problem ? <span class="am-warn-text">{cfg.public.problem}</span>
+            : cfg.public.mode === "quick" ? "starting the Cloudflare tunnel…"
+            : <>off. Set <code>SHS_TUNNEL=quick</code> in backend\.env (and install cloudflared) to approve visitors from anywhere; until then approve in Live Monitoring.</>}
         </p>
-        <div class="st2-cfg grid gap-8">
-          {input("msg91_authkey", `MSG91 auth key${cfg.msg91.authkey_set ? " (saved)" : ""}`, cfg.msg91.authkey_set ? "Saved · type to replace" : "From the MSG91 panel (Authkey)", "password")}
-          {input("msg91_template_id", "MSG91 alert template ID", cfg.msg91.template_id ?? "Template with ##name## ##alert## ##time##")}
-          {input("msg91_sender", "Sender ID (optional)", cfg.msg91.sender ?? "6 letters, e.g. SHSALR")}
-          {input("smtp_host", "Email (SMTP) server", cfg.smtp.host ?? "smtp.gmail.com")}
-          {input("smtp_port", "SMTP port", String(cfg.smtp.port), "number")}
-          {input("smtp_user", "SMTP user name", cfg.smtp.user ?? "you@gmail.com")}
-          {input("smtp_password", `SMTP password${cfg.smtp.password_set ? " (saved)" : ""}`, cfg.smtp.password_set ? "Saved · type to replace" : "App password", "password")}
-          {input("smtp_from", "Sender email", cfg.smtp.from ?? "alerts@example.com")}
-          <Field label="SMTP security" htmlFor="st-c-smtp_security">
-            <select id="st-c-smtp_security" data-testid="st-c-smtp_security" class="st-select st2-wide w-full" value={f.smtp_security ?? cfg.smtp.security}
-              onChange={(e) => setF((x) => ({ ...x, smtp_security: (e.target as HTMLSelectElement).value }))}>
-              <option value="starttls">STARTTLS (port 587)</option><option value="ssl">SSL (port 465)</option><option value="none">None (local relay)</option>
-            </select>
-          </Field>
-        </div>
-        {cfg.whatsapp && <>
-          <h4 class="m-0 mt-10 mb-4 text-12 font-semibold" data-testid="st-c-wa-title">WhatsApp (Meta WhatsApp Cloud API)</h4>
-          <p class="m-0 mb-6 text-10 text-(color:--text-muted)">From developers.facebook.com: your app &gt; WhatsApp &gt; API Setup. Add your own phone number under "To" there first.</p>
-          <div class="st2-cfg grid gap-8">
-            {input("whatsapp_token", `WhatsApp access token${cfg.whatsapp.token_set ? " (saved)" : ""}`, cfg.whatsapp.token_set ? "Saved · type to replace" : "Temporary or system user token", "password", 600)}
-            {input("whatsapp_phone_number_id", "Phone number ID", cfg.whatsapp.phone_number_id ?? "The long number under 'Phone number ID'")}
-            {input("whatsapp_template", "Message template", cfg.whatsapp.template)}
-            {input("whatsapp_language", "Template language", cfg.whatsapp.language)}
-            {input("whatsapp_app_secret", `App secret (optional)${cfg.whatsapp.app_secret_set ? " (saved)" : ""}`, cfg.whatsapp.app_secret_set ? "Saved · type to replace" : "Checks webhook signatures", "password")}
-          </div>
-          <p class="m-0 mt-4 text-10 text-(color:--text-muted)">
-            hello_world is Meta's ready-made test template (fixed text). For the alert text, create a template with {"{{1}}"} name, {"{{2}}"} alert and {"{{3}}"} time, and enter its name here.</p>
-        </>}
-        <div class="mt-8 flex flex-wrap items-center gap-8">
-          <button type="button" class="am-btn am-btn-sm am-btn-primary" disabled={!dirty || ctx.busy === "connect"} onClick={submit} data-testid="st-c-save">
-            {ctx.busy === "connect" ? "Saving…" : "Save service"}</button>
-          <button type="button" class="am-btn am-btn-sm" disabled={!st.email_service} data-testid="st-c-check-email"
-            onClick={async () => { setCheck("Checking…"); try { const r = await api.checkEmail(); setCheck(`${r.ok ? "Email server OK" : "Email server problem"}: ${r.detail}`); } catch (e) { setCheck(errText(e)); } }}>
-            Check email server</button>
-          {check && <span class="text-11" data-testid="st-c-check">{check}</span>}
-          {cfg.whatsapp && <button type="button" class="am-btn am-btn-sm" disabled={!st.whatsapp_ready} data-testid="st-c-test-whatsapp"
-            title={st.whatsapp_service && !st.whatsapp_ready ? "Add your phone number in Notification details" : undefined}
-            onClick={async () => {
-              setWaTest("Sending…");
-              try {
-                const r = (await api.notifyTest("whatsapp")).results[0];
-                setWaTest(r.status === "submitted" ? "WhatsApp test accepted by Meta: check your phone (delivery not confirmed yet)"
-                  : r.status === "not_configured" ? `WhatsApp test not sent: needs ${(r.missing ?? []).join(", ")}` : `WhatsApp test failed: ${(r.errors ?? []).join(" · ")}`);
-                load();
-              } catch (e) { setWaTest(errText(e)); }
-            }}>Send WhatsApp test</button>}
-          {waTest && <span class="text-11" data-testid="st-c-wa-test">{waTest}</span>}
-        </div>
-        <p class="m-0 mt-8 text-11" data-testid="st-c-webhook">
-          <b>Delivery reports:</b>{" "}
-          {cfg.webhook.url ? <>add this URL as the MSG91 delivery webhook: <code class="[overflow-wrap:anywhere]">{cfg.webhook.url}</code></>
-            : cfg.webhook.public_base_url_set ? "save the MSG91 auth key to create the webhook URL."
-            : "off. MSG91 can only report delivery to a public https address of this app (see the setup guide); until then SMS stay \"Submitted\"."}
-          {cfg.whatsapp && " "}
-          {cfg.whatsapp && (cfg.whatsapp.webhook_url
-            ? <span class="mt-2 block" data-testid="st-c-wa-webhook">WhatsApp: in Meta's App Dashboard &gt; WhatsApp &gt; Configuration, set the callback URL{" "}
-              <code class="[overflow-wrap:anywhere]">{cfg.whatsapp.webhook_url}</code> and the verify token <code class="[overflow-wrap:anywhere]">{cfg.whatsapp.verify_token}</code>, then subscribe to "messages".</span>
-            : <span class="mt-2 block" data-testid="st-c-wa-webhook">WhatsApp: the same public https address is needed for delivered / read reports; until then WhatsApp messages stay "Submitted".</span>)}
-        </p>
+        {cfg.latest_error && <p class="m-0 mt-4 text-10 text-(color:--text-muted)" data-testid="st-c-error">Latest problem ({CHANNEL_NAME[cfg.latest_error.channel] ?? cfg.latest_error.channel}): {cfg.latest_error.detail ?? cfg.latest_error.status}</p>}
         {hist && hist.length > 0 && (
           <ul class="m-0 mt-8 grid list-none gap-3 p-0" data-testid="st-c-history">
             {hist.slice(0, 8).map((h) => (
               <li key={h.id} class="flex min-w-0 items-center gap-8 text-10" data-status={h.status} title={h.label}>
                 <span class={`am-outcome shrink-0 rounded-4 px-5 font-bold ${h.status === "delivered" ? "am-outcome-allow" : h.status === "failed" ? "am-outcome-deny" : "am-outcome-hold"}`}>
-                  {h.status === "submitted" ? "Submitted" : h.status === "delivered" ? "Delivered" : h.status === "failed" ? "Failed" : "Pending"}</span>
+                  {h.status === "delivered" && h.read ? "Read" : HISTORY_TEXT[h.status] ?? "Pending"}</span>
                 <span class="shrink-0 tabular-nums text-(color:--text-muted)">{fmtFull(h.created_at * 1000)}</span>
                 <span class="shrink-0">{CHANNEL_NAME[h.channel ?? "sms"] ?? "SMS"}</span>
                 <span class="truncate">{h.event_type === "test" ? "Test message" : h.text}{h.error ? ` · ${h.error}` : ""}</span>
@@ -948,6 +882,120 @@ function ConnectService({ ctx, save }: { ctx: Ctx; save: Save }) {
           </ul>
         )}
       </>}
+    </div>
+  );
+}
+
+function WhatsAppService({ cfg, onChange }: { cfg: NotifyConfigDto; onChange: () => void }) {
+  const [w, setW] = useState<WhatsAppDto>(cfg.whatsapp);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [msg, setMsg] = useState<string | null>(null);
+  useEffect(() => setW(cfg.whatsapp), [cfg.whatsapp]);
+  // while WhatsApp Web starts or waits for the QR code, ask for the state every 2 s
+  const waiting = w.state === "starting" || w.state === "qr" || w.state === "authenticating";
+  useEffect(() => {
+    if (!waiting) return;
+    const t = setInterval(() => api.whatsapp().then((x) => { setW(x); if (x.state === "ready") onChange(); }, () => {}), 2000);
+    return () => clearInterval(t);
+  }, [waiting]);
+  const act = async (a: "connect" | "disconnect" | "reconnect") => {
+    if (a === "disconnect" && !confirm("Disconnect WhatsApp? This computer is unlinked from your WhatsApp and alerts go by SMS only until you scan a new QR code.")) return;
+    setBusy(a); setMsg(null);
+    try { setW(await api.whatsappAction(a)); onChange(); } catch (e) { setMsg(errText(e)); }
+    setBusy(null);
+  };
+  const test = async () => {
+    setBusy("test"); setMsg("Sending…");
+    try { setMsg(testText((await api.notifyTest("whatsapp")).results[0])[0]); onChange(); } catch (e) { setMsg(errText(e)); }
+    setBusy(null);
+  };
+  const tone = w.state === "ready" ? "ok" : w.state === "failed" || w.state === "unavailable" || w.state === "disconnected" ? "bad" : "warn";
+  return (
+    <div class="mb-10" data-testid="st-wa">
+      <h4 class="m-0 mb-4 text-12 font-semibold">WhatsApp (main) · your own WhatsApp account</h4>
+      <p class="m-0 mb-4 text-11" data-testid="st-wa-state" data-state={w.state}>
+        <span class={`status-dot mr-6 inline-block h-8 w-8 rounded-full ${tone === "ok" ? "bg-ok text-ok" : tone === "bad" ? "bg-bad text-bad" : "bg-hold text-hold"}`} />
+        <b>{LINK_TEXT[w.state]}</b>{w.linked_number && w.state === "ready" ? ` as ${w.linked_number}` : ""}
+        {" · "}{STATE_TEXT[cfg.status.whatsapp_state]}{w.test_double && " · TEST DOUBLE (not WhatsApp)"}
+        {w.error && w.state !== "ready" && <span class="block text-10 am-warn-text" data-testid="st-wa-error">{w.error}</span>}
+      </p>
+      {w.state === "qr" && w.qr && (
+        <div class="my-6 flex flex-wrap items-center gap-10" data-testid="st-wa-qr">
+          <img src={w.qr} alt="WhatsApp QR code" width={180} height={180} class="rounded-8 bg-white p-6" style={{ width: "180px", height: "180px" }} />
+          <ol class="m-0 max-w-[22rem] pl-16 text-11 leading-snug">
+            <li>Open WhatsApp on the phone that will <b>send</b> the alerts (a second number is best).</li>
+            <li>Settings (iPhone) or the three-dot menu (Android) &gt; <b>Linked devices</b> &gt; <b>Link a device</b>.</li>
+            <li>Point the phone at this QR code. It changes every few seconds; keep this page open.</li>
+          </ol>
+        </div>
+      )}
+      <div class="flex flex-wrap items-center gap-8">
+        {(w.state === "off" || w.state === "failed" || w.state === "disconnected" || w.state === "unavailable") && !w.session &&
+          <button type="button" class="am-btn am-btn-sm am-btn-primary" disabled={!!busy || !w.enabled} onClick={() => act("connect")} data-testid="st-wa-connect">
+            {busy === "connect" ? "Starting…" : "Connect (show QR code)"}</button>}
+        {w.session && w.state !== "ready" &&
+          <button type="button" class="am-btn am-btn-sm am-btn-primary" disabled={!!busy} onClick={() => act("reconnect")} data-testid="st-wa-reconnect">
+            {busy === "reconnect" ? "Reconnecting…" : "Reconnect"}</button>}
+        {w.state === "ready" &&
+          <button type="button" class="am-btn am-btn-sm" disabled={!!busy || !cfg.status.whatsapp_ready} onClick={test} data-testid="st-wa-test"
+            title={!cfg.status.whatsapp_ready ? "Add your phone number in Notification details" : "Sends a test message to your phone number"}>
+            {busy === "test" ? "Sending…" : "Send WhatsApp test"}</button>}
+        {(w.session || w.state === "qr" || w.state === "ready") &&
+          <button type="button" class="am-btn am-btn-sm am-btn-quiet" disabled={!!busy} onClick={() => act("disconnect")} data-testid="st-wa-disconnect">
+            {busy === "disconnect" ? "Disconnecting…" : "Disconnect"}</button>}
+        {msg && <span class="text-11" data-testid="st-wa-msg">{msg}</span>}
+      </div>
+      <p class="m-0 mt-4 text-10 text-(color:--text-muted)">
+        Unofficial: works like WhatsApp Web on this computer. WhatsApp may unlink it or restrict a number that sends automated messages.
+        The login stays on this computer (backend\data\whatsapp-session).</p>
+    </div>
+  );
+}
+
+function SmsService({ ctx, cfg, save, onSaved, onTested }: {
+  ctx: Ctx; cfg: NotifyConfigDto; save: Save; onSaved: (c: NotifyConfigDto) => void; onTested: () => void;
+}) {
+  const [f, setF] = useState<Record<string, string>>({});
+  const [msg, setMsg] = useState<string | null>(null);
+  const input = (k: string, label: string, placeholder: string, type: "text" | "password" = "text") => (
+    <Field label={label} htmlFor={`st-c-${k}`}>
+      <input id={`st-c-${k}`} class={fieldClass(false)} type={type as "text"} autoComplete="off" spellcheck={false} maxLength={200} placeholder={placeholder}
+        value={f[k] ?? ""} data-testid={`st-c-${k}`} onInput={(e) => setF((x) => ({ ...x, [k]: (e.target as HTMLInputElement).value }))} />
+    </Field>
+  );
+  const dirty = Object.values(f).some((v) => v !== "");
+  const submit = () => save("connect", "SMS service", () => {
+    const body: Record<string, string> = {};
+    for (const [k, v] of Object.entries(f)) if (v !== "") body[k] = v.trim();
+    return api.setNotifyConfig(body as Parameters<typeof api.setNotifyConfig>[0]);
+  }, (c) => { setF({}); onSaved(c); });
+  const test = async () => {
+    setMsg("Sending…");
+    try { setMsg(testText((await api.notifyTest("sms")).results[0])[0]); onTested(); } catch (e) { setMsg(errText(e)); }
+  };
+  const st = cfg.status;
+  return (
+    <div data-testid="st-sms">
+      <h4 class="m-0 mb-4 text-12 font-semibold">SMS backup (MSG91)</h4>
+      <p class="m-0 mb-6 text-11" data-testid="st-c-state">SMS: <b>{STATE_TEXT[st.sms_state]}</b>{!st.sms_on && " · turned off in Notification details"}</p>
+      <div class="st2-cfg grid gap-8">
+        {input("msg91_authkey", `MSG91 auth key${cfg.msg91.authkey_set ? " (saved)" : ""}`, cfg.msg91.authkey_set ? "Saved · type to replace" : "From the MSG91 panel (Authkey)", "password")}
+        {input("msg91_template_id", "MSG91 alert template ID", cfg.msg91.template_id ?? "Template with ##name## ##alert## ##time##")}
+        {input("msg91_sender", "Sender ID (optional)", cfg.msg91.sender ?? "6 letters, e.g. SHSALR")}
+      </div>
+      <div class="mt-8 flex flex-wrap items-center gap-8">
+        <button type="button" class="am-btn am-btn-sm am-btn-primary" disabled={!dirty || ctx.busy === "connect"} onClick={submit} data-testid="st-c-save">
+          {ctx.busy === "connect" ? "Saving…" : "Save SMS service"}</button>
+        <button type="button" class="am-btn am-btn-sm" disabled={!st.sms} onClick={test} data-testid="st-c-test-sms"
+          title={!st.sms_service ? "Save the MSG91 auth key and template first" : !st.phone ? "Add your phone number in Notification details" : undefined}>Send SMS test</button>
+        {msg && <span class="text-11" data-testid="st-c-sms-test">{msg}</span>}
+      </div>
+      <p class="m-0 mt-6 text-11" data-testid="st-c-webhook">
+        <b>Delivery reports:</b>{" "}
+        {cfg.webhook.url ? <>add this URL as the MSG91 delivery webhook: <code class="[overflow-wrap:anywhere]">{cfg.webhook.url}</code></>
+          : cfg.webhook.public_base_url_set ? "save the MSG91 auth key to create the webhook URL."
+          : "off. MSG91 can only report delivery to a public https address of this app; until then SMS stay \"Submitted\"."}
+      </p>
     </div>
   );
 }

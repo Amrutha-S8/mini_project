@@ -52,7 +52,7 @@ def test_health_and_status_hide_secrets(client):
     assert client.get("/api/health").json()["ok"] is True
     s = client.get("/api/system/status").json()
     assert s["vision"]["ready"] is True and s["door"]["state"] == "LOCKED"
-    assert s["notifications"] == {"sms": False, "email": False, "whatsapp": False}
+    assert s["notifications"] == {"whatsapp": False, "sms": False}
     assert "test-admin-token" not in str(s)
 
 

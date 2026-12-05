@@ -127,7 +127,7 @@ export interface SystemStatusDto {
   enrolled_faces: number;
   members: number;
   door: DoorDto;
-  notifications: { sms: boolean; email: boolean };
+  notifications: { whatsapp: boolean; sms: boolean };
   admin_enabled: boolean;
 }
 
@@ -410,7 +410,7 @@ export interface DeliveryDto {
   created_at: number;
   event_id: number | null;
   channel: string;
-  status: "submitted" | "accepted" | "sent" | "delivered" | "failed" | "not_configured" | "retrying";
+  status: "submitted" | "accepted" | "sent" | "delivered" | "read" | "failed" | "not_configured" | "retrying" | "skipped";
   detail: string | null;
 }
 
@@ -421,7 +421,7 @@ export interface SettingsDto {
   alerts: AlertPrefsDto;
   camera: CameraPrefsDto & { status: { active_sessions: CameraSessionDto[] }; vision: VisionInfo; enrolled_faces: number };
   notifications: {
-    channels: { sms: boolean; email: boolean };
+    channels: { whatsapp: boolean; sms: boolean };
     recipient: string | null;
     last_delivery: DeliveryDto | null;
     status: NotifyStatus;
@@ -534,7 +534,7 @@ export interface SystemHealthDto {
   database: boolean;
   face_recognition: boolean;
   face_recognition_reason: string | null;
-  notifications: { sms: boolean; email: boolean };
+  notifications: { whatsapp: boolean; sms: boolean };
   ai_queue: number;
   network: { scheme: string; client_is_local: boolean; allowed_hosts: string[]; allowed_origins: number; lan_addresses: string[]; lan_ready: boolean; websocket_clients_need_token: boolean };
 }
@@ -648,44 +648,76 @@ export interface ApproveResult {
   entry_error: string | null;
 }
 
-/* ---------------------------------------------------------------- Notifications: MSG91 SMS + Email + WhatsApp (Meta Cloud API) */
+/* ---------------------------------------------------------------- Notifications: WhatsApp (own account, linked device) + MSG91 SMS backup */
 
-export type NotifyMethod = "sms" | "email" | "both" | "none";
+/** the SMS backup switch: "sms" on, "none" off (WhatsApp has its own switch, AlertPrefsDto.whatsapp) */
+export type NotifyMethod = "sms" | "none";
 export type ProviderState = "not_connected" | "ready" | "ok" | "error";
+/** the WhatsApp link: off (not started) | unavailable (Node.js / packages missing) | starting | qr | authenticating | ready | disconnected | failed */
+export type WhatsAppLinkState = "off" | "unavailable" | "starting" | "qr" | "authenticating" | "ready" | "disconnected" | "failed";
 
 export interface NotifyStatus {
-  sms_service: boolean;
-  email_service: boolean;
   phone: boolean;
-  email: boolean;
-  sms: boolean;
-  email_ready: boolean;
   method: NotifyMethod;
   ready: boolean;
+  sms_service: boolean;
+  sms: boolean;
+  sms_on: boolean;
   sms_state: ProviderState;
-  email_state: ProviderState;
-  whatsapp_service?: boolean;
-  whatsapp_ready?: boolean;
-  whatsapp_on?: boolean;
-  whatsapp_state?: ProviderState;
+  whatsapp_service: boolean;
+  whatsapp_ready: boolean;
+  whatsapp_on: boolean;
+  whatsapp_state: ProviderState;
+  whatsapp_link: WhatsAppLinkState;
 }
 
 export interface NotifyRecord { created_at: number; channel: string; status: string; detail: string | null }
 
+export interface WhatsAppDto {
+  state: WhatsAppLinkState;
+  /** QR code image (data URL) while waiting to be scanned; null otherwise */
+  qr: string | null;
+  /** the linked WhatsApp number, partly hidden */
+  linked_number: string | null;
+  error: string | null;
+  since: number | null;
+  session: boolean;
+  test_double: boolean;
+  enabled: boolean;
+}
+
+export interface PublicAddressDto { mode: "off" | "quick" | "fixed"; url: string | null; problem: string | null; running: boolean }
+
 export interface NotifyConfigDto {
   status: NotifyStatus;
-  missing: { sms: string[]; email: string[]; whatsapp?: string[] };
+  missing: { whatsapp: string[]; sms: string[] };
+  whatsapp: WhatsAppDto;
   msg91: { authkey_set: boolean; template_id: string | null; sender: string | null };
-  smtp: { host: string | null; port: number; user: string | null; password_set: boolean; from: string | null; security: "starttls" | "ssl" | "none" };
-  whatsapp?: { token_set: boolean; phone_number_id: string | null; template: string; language: string; api_version: string;
-    app_secret_set: boolean; webhook_url: string | null; verify_token: string | null };
   webhook: { url_ready: boolean; public_base_url_set: boolean; url: string | null };
+  public: PublicAddressDto;
+  hold_timeout_s: number;
   persisted_to: string | null;
   latest_error: NotifyRecord | null;
   last_delivery: (NotifyRecord & { event_id: number | null }) | null;
 }
 
-export type DeliveryStatus = "pending" | "retrying" | "sending" | "submitted" | "delivered" | "failed" | "interrupted";
+/** Approval page (#/approval/<token>): one waiting visitor, opened from the WhatsApp alert */
+export interface ApprovalDto {
+  hold_id: number;
+  created_at: number;
+  camera_id: string | null;
+  visitor: string;
+  state: "pending" | "resolved" | "expired";
+  remaining_s: number;
+  timeout_s: number;
+  result: { outcome: "ALLOW" | "DENY"; actor: string; created_at: number } | null;
+  has_photo: boolean;
+  used: boolean;
+  detail?: string;
+  decision?: DecisionDto;
+}
+
+export type DeliveryStatus = "pending" | "retrying" | "sending" | "submitted" | "sent" | "delivered" | "failed" | "skipped" | "interrupted";
 
 export interface NotifyHistoryItem {
   id: number;
@@ -701,11 +733,13 @@ export interface NotifyHistoryItem {
   attempt: number;
   next_at: number | null;
   error: string | null;
+  /** WhatsApp reported the message read (blue ticks) */
+  read?: boolean;
   ref_tail: string | null;
 }
 
 export interface ChannelTestResult {
-  status: "submitted" | "delivered" | "failed" | "not_configured" | "retrying";
+  status: "submitted" | "delivered" | "failed" | "not_configured" | "retrying" | "skipped";
   channel: string | null;
   job_id?: number;
   state?: DeliveryStatus | null;
@@ -713,4 +747,4 @@ export interface ChannelTestResult {
   missing?: string[];
 }
 
-export interface NotifyTestDto { results: ChannelTestResult[]; method: NotifyMethod; status: NotifyStatus }
+export interface NotifyTestDto { results: ChannelTestResult[]; method: NotifyMethod; whatsapp: boolean; status: NotifyStatus }

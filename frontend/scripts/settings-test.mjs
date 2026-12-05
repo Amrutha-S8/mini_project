@@ -3,7 +3,7 @@
  *
  *   node scripts/settings-test.mjs <baseUrl> <outDir> [data|msg91|notoken|offline]
  *
- * data:    backend with SHS_ADMIN_TOKEN (= env SHS_TEST_TOKEN) and no MSG91 / SMTP values. Every shown value is compared
+ * data:    backend with SHS_ADMIN_TOKEN (= env SHS_TEST_TOKEN) and no MSG91 values. Every shown value is compared
  *          with GET /api/settings; each change is made in the UI and checked in the backend, after a reload too.
  * msg91:   .vt/notify_ui_server.py in "fake" mode (env SHS_TEST_DIR = its directory): the service is connected from
  *          Advanced Settings, test messages go to the local MSG91 / mail fakes (outbox.jsonl), a delivery report is
@@ -44,7 +44,6 @@ const toastText = async () => (await page.locator(".am-toast").allTextContents()
 const clearToasts = async () => {
   for (const b of await page.locator(".am-toast button[aria-label=Dismiss]").all()) await b.click().catch(() => {});
 };
-const methodShown = async () => (await tid("st-n-method").locator("[aria-checked=true]").textContent())?.trim();
 const cardsText = async () => (await page.locator(".st3-status, .st3-card, .st2-card").allTextContents()).join(" ");
 const closeAdvanced = async () => {
   if ((await tid("st-advanced-toggle").getAttribute("aria-expanded")) === "true") await tid("st-advanced-toggle").click();
@@ -129,6 +128,7 @@ if (mode === "offline") {
   await sw("Automatic Relock").click();
   await saveChanges();
 } else if (mode === "msg91") {
+  // SMS backup only (WhatsApp is off in this server: SHS_WHATSAPP=0; WhatsApp is tested by scripts/whatsapp-test.mjs)
   const dir = process.env.SHS_TEST_DIR;
   const outbox = () => (existsSync(`${dir}/outbox.jsonl`) ? readFileSync(`${dir}/outbox.jsonl`, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
   // safety: only ever type credentials into the fake test server (its settings file is SHS_TEST_DIR/test.env and it has
@@ -140,67 +140,49 @@ if (mode === "offline") {
     process.exit(1);
   }
   const AUTHKEY = `fakeauthkey${Math.random().toString(36).slice(2, 14)}`;
-  const PASSWORD = `app-pass-${Math.random().toString(36).slice(2, 12)}`;
-  check("Notifications card: service not connected, Configure link", /Service not connected/.test(await ttext("st-n-summary")) && (await tid("st-notify-configure").count()) === 1, await ttext("st-n-summary"));
   await tid("st-notify-configure").click();
   await settle(1300);
   check("Configure opens More settings at the notification details", (await tid("st-advanced-toggle").getAttribute("aria-expanded")) === "true" && (await page.locator("#st-notify-details").isVisible()));
-  check("Before connecting: one plain line and a Connect Service link",
-    /Notification service needs to be connected\./.test(await ttext("st-n-status")) && (await tid("st-n-connect").count()) === 1 && (await tid("st-n-test").isDisabled()));
-  // your details: SMS + Email
+  check("No email field and no SMTP / Meta fields any more", (await page.locator("#st-n-email").count()) === 0 && (await tid("st-c-smtp_host").count()) === 0
+    && (await tid("st-c-whatsapp_token").count()) === 0 && (await tid("st-c-check-email").count()) === 0);
+  check("Before connecting: one plain line and a Connect link",
+    /SMS service needs to be connected\./.test(await ttext("st-n-status")) && (await tid("st-n-connect").count()) === 1 && (await tid("st-n-test").isDisabled()), await ttext("st-n-status"));
   await page.locator("#st-n-name").fill("Asha Rao");
   await page.locator("#st-n-phone").fill("+91 98123 45678");
-  await page.locator("#st-n-email").fill("asha@example.com");
-  await tid("st-n-method").getByRole("radio", { name: "SMS + Email" }).click();
   await tid("st-n-save").click();
   await settle(1200);
-  let prof = await apiGet("/api/profile");
-  check("Save & Connect stores name, phone (E.164) and email in the profile, and the method", prof.name === "Asha Rao" && prof.phone === "+919812345678"
-    && prof.email === "asha@example.com" && (await apiGet("/api/settings")).alerts.method === "both", JSON.stringify(prof));
-  // Connect Service -> Advanced Settings, administrator form
+  const prof = await apiGet("/api/profile");
+  check("Save stores name and phone (E.164) in the profile", prof.name === "Asha Rao" && prof.phone === "+919812345678", JSON.stringify(prof));
   await tid("st-n-connect").click();
   await settle(1500);
-  check("Connect Service opens Advanced Settings at the service form", (await tid("st-advanced-toggle").getAttribute("aria-expanded")) === "true" && (await tid("st-connect").isVisible()));
+  check("Connect opens the service form", (await tid("st-connect").isVisible()));
   await tid("st-c-msg91_authkey").fill(AUTHKEY);
   await tid("st-c-msg91_template_id").fill("64f0c0ffee1234567890abcd");
-  await tid("st-c-smtp_host").fill("smtp.example.com");
-  await tid("st-c-smtp_user").fill("alerts@example.com");
-  await tid("st-c-smtp_password").fill(PASSWORD);
-  await tid("st-c-smtp_from").fill("alerts@example.com");
   await snap("m1-connect-form");
   await tid("st-c-save").click();
   await settle(1500);
   const env = readFileSync(`${dir}/test.env`, "utf8");
-  check("Service values saved to the .env file (with a webhook token)", env.includes(`MSG91_AUTHKEY=${AUTHKEY}`) && env.includes(`SMTP_PASSWORD=${PASSWORD}`)
-    && /MSG91_TEMPLATE_ID=64f0c0ffee1234567890abcd/.test(env) && /MSG91_WEBHOOK_TOKEN=\S{20,}/.test(env));
-  check("Auth key and password are not in the page after saving", !(await page.content()).includes(AUTHKEY) && !(await page.content()).includes(PASSWORD)
-    && (await tid("st-c-msg91_authkey").inputValue()) === "");
-  check("Advanced shows both services saved", /SMS \(MSG91\): Saved, not tested yet · Email: Saved, not tested yet/.test(await ttext("st-c-state")), await ttext("st-c-state"));
+  check("SMS values saved to the .env file (with a webhook token)", env.includes(`MSG91_AUTHKEY=${AUTHKEY}`)
+    && /MSG91_TEMPLATE_ID=64f0c0ffee1234567890abcd/.test(env) && /MSG91_WEBHOOK_TOKEN=\S{20,}/.test(env) && !/SMTP_|WHATSAPP_TOKEN/.test(env));
+  check("Auth key not in the page after saving", !(await page.content()).includes(AUTHKEY) && (await tid("st-c-msg91_authkey").inputValue()) === "");
+  check("Service form shows SMS saved", /SMS: Set up, not tested yet/.test(await ttext("st-c-state")), await ttext("st-c-state"));
   const hook = await ttext("st-c-webhook");
   const url = (hook.match(/https:\/\/\S+/) ?? [""])[0];
   check("Delivery webhook URL shown for the MSG91 panel", /\/api\/notifications\/msg91-dlr\/\S{20,}/.test(url), hook);
-  check("Details card: connected, Connect Service gone", /Connected\. Send a test message/.test(await ttext("st-n-status")) && (await tid("st-n-connect").count()) === 0, await ttext("st-n-status"));
-  check("Notifications card: SMS + Email connected", /SMS \+ Email · connected/.test(await ttext("st-n-summary")), await ttext("st-n-summary"));
-  await tid("st-c-check-email").click();
-  await settle(900);
-  check("Check email server logs in without sending", /Email server OK/.test(await ttext("st-c-check")) && outbox().length === 0, await ttext("st-c-check"));
-  // test both
+  check("Details card: connected", /Connected\. Send a test message/.test(await ttext("st-n-status")) && (await tid("st-n-connect").count()) === 0, await ttext("st-n-status"));
+  check("Notifications card: SMS backup connected", /SMS backup · connected/.test(await ttext("st-n-summary")), await ttext("st-n-summary"));
   await clearToasts();
   await tid("st-n-test").click();
   await settle(2500);
   const box = outbox();
   const sms = box.find((x) => x.kind === "sms");
-  const mail = box.find((x) => x.kind === "email");
-  check("Send Test Message (SMS + Email) sends one SMS through MSG91 Flow and one email", box.length === 2 && sms?.url === "https://control.msg91.com/api/v5/flow"
-    && sms.body.template_id === "64f0c0ffee1234567890abcd" && sms.body.recipients?.[0]?.mobiles === "919812345678" && sms.authkey_sent && mail?.to === "asha@example.com",
-    JSON.stringify(box).slice(0, 300));
+  check("Send Test Message sends one SMS through MSG91 Flow", box.length === 1 && sms?.url === "https://control.msg91.com/api/v5/flow"
+    && sms.body.template_id === "64f0c0ffee1234567890abcd" && sms.body.recipients?.[0]?.mobiles === "919812345678" && sms.authkey_sent, JSON.stringify(box).slice(0, 300));
   const t = await toastText();
-  check("Both results shown as Submitted, not Delivered", /Test SMS submitted to MSG91/.test(t) && /Test Email submitted to the mail server/.test(t) && !/delivered\./i.test(t), t);
+  check("Shown as Submitted, not Delivered", /Test SMS submitted to MSG91/.test(t) && !/delivered\./i.test(t), t);
   await settle(1500);
   let hist = await tid("st-c-history").locator("li").evaluateAll((xs) => xs.map((x) => x.dataset.status));
-  check("History: SMS and Email Submitted", hist.filter((s) => s === "submitted").length >= 2, hist.join(","));
-  // delivery report from MSG91 (form field "data")
-  // MSG91 posts the request id it returned when the SMS was submitted; the page only shows its tail, so read it from the database
+  check("History: SMS Submitted", hist.includes("submitted"), hist.join(","));
   const smsJob = (await apiGet("/api/notifications/history")).items.find((x) => x.channel === "sms");
   const { execFileSync } = await import("node:child_process");
   const requestId = execFileSync("python3", ["-c", "import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute('SELECT sid FROM notification_jobs WHERE id=?', (int(sys.argv[2]),)).fetchone()[0])",
@@ -208,18 +190,13 @@ if (mode === "offline") {
   const path = url.replace(/^https:\/\/[^/]+/, "");
   const r1 = await page.request.post(base + path, { form: { data: JSON.stringify([{ requestId, report: [{ status: "1", desc: "DELIVERED", number: "919812345678" }] }]) } });
   const r2 = await page.request.post(`${base}/api/notifications/msg91-dlr/wrong-token-123456789`, { form: { data: "[]" } });
-  await settle(6000); // settings refresh
+  await settle(6000);
   hist = await tid("st-c-history").locator("li").evaluateAll((xs) => xs.map((x) => x.dataset.status));
   check("MSG91 delivery report marks the SMS Delivered; a wrong webhook token is refused", r1.ok() && r2.status() === 404 && hist.includes("delivered"), `${r1.status()} ${r2.status()} ${hist}`);
-  check("Email stays Submitted (mail servers report no delivery)", (await apiGet("/api/notifications/history")).items.find((x) => x.channel === "email")?.status === "submitted");
-  check("Main card shows the latest delivery", /Delivered \(SMS\)|Submitted \(Email\)/.test(await ttext("st-last-delivery")), await ttext("st-last-delivery"));
+  check("Main card shows the latest delivery", /Delivered \(SMS\)/.test(await ttext("st-last-delivery")), await ttext("st-last-delivery"));
   await snap("m2-delivered");
-  // MSG91 refuses
   writeFileSync(`${dir}/fail_sms`, "1");
   await clearToasts();
-  await tid("st-n-method").getByRole("radio", { name: "SMS", exact: true }).click();
-  await tid("st-n-save").click();
-  await settle(1000);
   await tid("st-n-test").click();
   await settle(2500);
   check("A refused SMS shows Failed with MSG91's reason", /Test SMS failed: .*(auth key|Authentication)/i.test(await toastText()), await toastText());
@@ -227,44 +204,22 @@ if (mode === "offline") {
   hist = await tid("st-c-history").locator("li").evaluateAll((xs) => xs.map((x) => x.dataset.status));
   check("History shows Failed", hist[0] === "failed", hist.join(","));
   check("Details card: the last message was refused", /last message was refused/.test(await ttext("st-n-status")), await ttext("st-n-status"));
-  check("Notifications card: last message refused", /last message refused/.test(await ttext("st-n-summary")), await ttext("st-n-summary"));
   rmSync(`${dir}/fail_sms`);
   await snap("m3-failed");
-  // ---- WhatsApp (Meta Cloud API, local fake): connect, test, also by WhatsApp next to SMS
-  const WATOKEN = `EAAGfake${Math.random().toString(36).slice(2, 14)}${Math.random().toString(36).slice(2, 14)}`;
-  check("WhatsApp part of the service form, not connected yet", /WhatsApp: Not connected/.test(await ttext("st-c-state")) && (await tid("st-c-test-whatsapp").isDisabled()), await ttext("st-c-state"));
-  await tid("st-c-whatsapp_token").fill(WATOKEN);
-  await tid("st-c-whatsapp_phone_number_id").fill("106540352242922");
-  await tid("st-c-save").click();
-  await settle(1500);
-  check("WhatsApp saved to the .env file, token never in the page", readFileSync(`${dir}/test.env`, "utf8").includes(`WHATSAPP_TOKEN=${WATOKEN}`)
-    && /WhatsApp: Saved, not tested yet/.test(await ttext("st-c-state")) && !(await page.content()).includes(WATOKEN), await ttext("st-c-state"));
-  const before = outbox().length;
-  await tid("st-c-test-whatsapp").click();
-  await settle(2000);
-  const wmsg = outbox().slice(before).find((x) => x.kind === "whatsapp");
-  check("Send WhatsApp test: one Cloud API template message to the homeowner, shown as accepted (not delivered)",
-    wmsg?.url === "https://graph.facebook.com/v26.0/106540352242922/messages" && wmsg.body.to === "919812345678" && wmsg.body.template?.name === "hello_world" && wmsg.bearer_sent
-    && /accepted by Meta/.test(await ttext("st-c-wa-test")) && !/delivered\b(?! not)/i.test((await ttext("st-c-wa-test")).replace("delivery not confirmed", "")), JSON.stringify(wmsg).slice(0, 200));
-  writeFileSync(`${dir}/fail_whatsapp`, "1");
-  await tid("st-c-test-whatsapp").click();
-  await settle(2000);
-  check("A WhatsApp refusal says what to do", /recipient list/.test(await ttext("st-c-wa-test")), await ttext("st-c-wa-test"));
-  rmSync(`${dir}/fail_whatsapp`);
-  await sw("Also send by WhatsApp").click();
+  await sw("SMS backup").click();
   await tid("st-n-save").click();
   await settle(1500);
-  check("Also send by WhatsApp is saved, and the Notifications card says so", (await apiGet("/api/settings")).alerts.whatsapp === true
-    && /SMS \+ WhatsApp/.test(await ttext("st-n-summary")), await ttext("st-n-summary"));
-  await snap("m4-whatsapp");
+  check("Turning the SMS backup off is saved", (await apiGet("/api/settings")).alerts.method === "none");
+  await sw("SMS backup").click();
+  await tid("st-n-save").click();
+  await settle(1500);
   const html = await page.content();
-  check("No MSG91 auth key, SMTP password, WhatsApp token or admin token in the page", ![AUTHKEY, PASSWORD, TOKEN, WATOKEN].some((x) => x && html.includes(x)));
-  // reload: details and method come back
+  check("No MSG91 auth key or admin token in the page", ![AUTHKEY, TOKEN].some((x) => x && html.includes(x)));
   await page.reload({ waitUntil: "load" });
   await settle(3000);
   await openAdvanced();
-  check("After a reload: saved name, phone, email and method", (await page.locator("#st-n-name").inputValue()) === "Asha Rao" && (await page.locator("#st-n-phone").inputValue()) === "+919812345678"
-    && (await page.locator("#st-n-email").inputValue()) === "asha@example.com" && (await methodShown()) === "SMS");
+  check("After a reload: saved name, phone and the SMS switch", (await page.locator("#st-n-name").inputValue()) === "Asha Rao" && (await page.locator("#st-n-phone").inputValue()) === "+919812345678"
+    && (await apiGet("/api/settings")).alerts.method === "sms");
 } else {
   // ---------------------------------------------------------------- layout
   check("Settings is highlighted in the sidebar", (await text('nav a[aria-current="page"]')) === "Settings");
@@ -297,14 +252,14 @@ if (mode === "offline") {
       secs: v.access.auto_relock_enabled ? Number(await tid("st-relock-seconds").inputValue()) : null,
       alerts: await checked("Security Alerts"), unknown: await checked("Alert: Unknown Face Detected"), denied: await checked("Alert: Entry Denied"),
       repeated: await checked("Alert: Repeated Failed Attempts"), camera: await checked("Alert: Camera Disconnected"), system: await checked("Alert: System Warnings"),
-      method: await methodShown(),
+      whatsapp: await checked("WhatsApp alerts"), sms: await checked("SMS backup"),
     };
     const exp = {
       face: v.access.face_access_enabled, manual: v.access.manual_override_enabled, relock: v.access.auto_relock_enabled,
       secs: v.access.auto_relock_enabled ? v.access.relock_seconds : null,
       alerts: v.alerts.alerts_enabled, unknown: v.alerts.notify_unknown_person, denied: v.alerts.notify_access_denied,
       repeated: v.alerts.notify_repeated_failures, camera: v.alerts.notify_tampering, system: v.alerts.notify_system,
-      method: { sms: "SMS", email: "Email", both: "SMS + Email" }[v.alerts.method],
+      whatsapp: v.alerts.whatsapp, sms: v.alerts.method === "sms",
     };
     return [JSON.stringify(got) === JSON.stringify(exp), `ui ${JSON.stringify(got)} api ${JSON.stringify(exp)}`];
   };
@@ -313,8 +268,8 @@ if (mode === "offline") {
   check("More settings open: no inner scrollbars, nothing cut off", lay.bad.length === 0, JSON.stringify(lay));
   await snap("02-more-settings");
   check("Relock choices are 5 / 10 / 30 sec / 1 min", (await tid("st-relock-seconds").locator("option").allTextContents()).join(",").startsWith("5 sec,10 sec,30 sec,1 min"));
-  check("Notifications: missing service shown as one plain line with Connect Service",
-    (await ttext("st-n-status")).startsWith("Notification service needs to be connected.") && (await tid("st-n-connect").count()) === 1 && (await tid("st-n-test").isDisabled()), await ttext("st-n-status"));
+  check("Notifications: WhatsApp not linked shown as one plain line with Connect",
+    (await ttext("st-n-status")).startsWith("WhatsApp is not linked yet: connect it and scan the QR code.") && (await tid("st-n-connect").count()) === 1 && (await tid("st-n-test").isDisabled()), await ttext("st-n-status"));
   check("Phone field starts with +91", (await page.locator("#st-n-phone").inputValue()).startsWith("+91"));
 
   // ---------------------------------------------------------------- change on this laptop: no token prompt
@@ -415,22 +370,18 @@ if (mode === "offline") {
   await settle(200);
   check("A wrong phone number is explained and cannot be saved", /country code/.test(await ttext("st-notify-form")) && (await tid("st-n-save").isDisabled()));
   await page.locator("#st-n-phone").fill("98123 45678");
-  await page.locator("#st-n-email").fill("not-an-email");
-  await settle(200);
-  check("A wrong email is explained and cannot be saved", /valid email/.test(await ttext("st-notify-form")) && (await tid("st-n-save").isDisabled()));
-  await page.locator("#st-n-email").fill("");
-  await tid("st-n-method").getByRole("radio", { name: "Email", exact: true }).click();
-  check("Email method without an email address cannot be saved", await tid("st-n-save").isDisabled());
   await page.locator("#st-n-name").fill("Ravi Kumar");
-  await page.locator("#st-n-email").fill("ravi@example.com");
-  await tid("st-n-method").getByRole("radio", { name: "SMS + Email" }).click();
+  await sw("SMS backup").click();
   check("Send Test Message waits for Save", await tid("st-n-test").isDisabled());
   await tid("st-n-save").click();
   await settle(1200);
   const prof = await apiGet("/api/profile");
   v = await apiGet("/api/settings");
-  check("Save & Connect saves name, phone (+91 added), email and method", prof.name === "Ravi Kumar" && prof.phone === "+919812345678" && prof.email === "ravi@example.com"
-    && v.alerts.method === "both", `${JSON.stringify(prof)} ${v.alerts.method}`);
+  check("Save stores name, phone (+91 added) and the switches", prof.name === "Ravi Kumar" && prof.phone === "+919812345678"
+    && v.alerts.method === "none" && v.alerts.whatsapp === true, `${JSON.stringify(prof)} ${v.alerts.method}`);
+  await sw("SMS backup").click();
+  await tid("st-n-save").click();
+  await settle(1200);
   check("Sidebar shows the saved name", /Ravi Kumar/.test(await text("aside, .sidebar")), await text("aside, .sidebar"));
 
   // ---------------------------------------------------------------- camera
@@ -489,11 +440,13 @@ if (mode === "offline") {
   check("More settings: thresholds, HOLD timeout and retention from the backend",
     Number(await sysSel("recognized_at_similarity")) === v.system.recognized_at_similarity && Number(await sysSel("unknown_below_similarity")) === v.system.unknown_below_similarity
     && Number(await sysSel("hold_timeout_s")) === v.system.hold_timeout_s && Number(await sysSel("snapshot_retention_days")) === v.system.snapshot_retention_days);
+  await tid("st-sys-hold_timeout_s-select").selectOption("300"); // the default is already 2 min: change it, then back
+  await settle(900);
   await tid("st-sys-hold_timeout_s-select").selectOption("120");
   await settle(900);
   check("HOLD timeout saved", (await apiGet("/api/settings")).system.hold_timeout_s === 120);
-  check("Advanced: service form says not connected, nothing secret", /SMS \(MSG91\): Not connected · Email: Not connected/.test(await ttext("st-c-state"))
-    && (await tid("st-c-msg91_authkey").getAttribute("type")) === "password" && (await tid("st-c-smtp_password").getAttribute("type")) === "password", await ttext("st-c-state"));
+  check("Advanced: service form says not connected, nothing secret", /SMS: Not connected/.test(await ttext("st-c-state")) && /Not connected/.test(await ttext("st-wa-state"))
+    && (await tid("st-c-msg91_authkey").getAttribute("type")) === "password", await ttext("st-c-state"));
   check("Advanced: webhook explained without env names", /public https address/.test(await ttext("st-c-webhook")) && !/[A-Z]+_[A-Z]+/.test(await ttext("st-c-webhook")));
   await tid("st-c-msg91_authkey").fill("short");
   await tid("st-c-save").click();
@@ -511,10 +464,10 @@ if (mode === "offline") {
   await settle(3000);
   v = await apiGet("/api/settings");
   check("After a reload every control shows the saved backend value", ...(await shownMatches(v)));
-  check("After a reload the notification details are shown", (await page.locator("#st-n-name").inputValue()) === "Ravi Kumar" && (await page.locator("#st-n-email").inputValue()) === "ravi@example.com"
-    && (await methodShown()) === "SMS + Email");
+  check("After a reload the notification details are shown", (await page.locator("#st-n-name").inputValue()) === "Ravi Kumar" && (await page.locator("#st-n-phone").inputValue()) === "+919812345678"
+    && (await checked("WhatsApp alerts")) && (await checked("SMS backup")));
   check("Saved values survived (relock 30 s, HOLD 2 min)", v.access.relock_seconds === 30 && v.system.hold_timeout_s === 120);
-  const evs = (await apiGet("/api/events?type=settings&limit=80")).items.map((e) => e.data?.key);
+  const evs = (await apiGet("/api/events?type=settings&limit=200")).items.map((e) => e.data?.key);
   check("Every change is logged as a settings event", ["face_access_enabled", "relock_seconds", "manual_override_enabled", "auto_relock_enabled", "alert.notify_access_denied", "alert.alerts_enabled", "alert.method", "system.hold_timeout_s"]
     .every((k) => evs.includes(k)), evs.join(","));
   check("No admin token in the page", !(await page.content()).includes(TOKEN));

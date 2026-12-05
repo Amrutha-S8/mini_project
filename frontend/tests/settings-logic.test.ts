@@ -46,36 +46,39 @@ describe("phone and email", () => {
 });
 
 describe("serviceText", () => {
-  const base: NotifyStatus = { sms_service: true, email_service: true, phone: true, email: true, sms: true, email_ready: true, method: "sms",
-    ready: true, sms_state: "ready", email_state: "ready" };
-  test("missing credentials: one plain line and the Connect Service link", () => {
-    const t = serviceText({ ...base, sms_service: false });
-    expect(t).toEqual({ tone: "warn", text: "Notification service needs to be connected.", connect: true });
-    expect(t.text).not.toMatch(/MSG91_|SMTP_|TWILIO|_/);
-    // email only does not need the SMS service
-    expect(serviceText({ ...base, sms_service: false, method: "email" }).connect).toBeUndefined();
-    expect(serviceText({ ...base, email_service: false, method: "both" }).connect).toBe(true);
+  const base: NotifyStatus = { phone: true, method: "sms", ready: true, sms_service: true, sms: true, sms_on: true, sms_state: "ready",
+    whatsapp_service: true, whatsapp_ready: true, whatsapp_on: true, whatsapp_state: "ready", whatsapp_link: "ready" };
+  test("WhatsApp not linked: one plain line and the Connect link", () => {
+    const t = serviceText({ ...base, whatsapp_service: false });
+    expect(t).toEqual({ tone: "warn", text: "WhatsApp is not linked yet: connect it and scan the QR code.", connect: true });
+    expect(t.text).not.toMatch(/MSG91_|SMTP|TWILIO|Meta|_/);
+    // WhatsApp off: only the SMS service matters
+    expect(serviceText({ ...base, whatsapp_on: false, sms_service: false }).connect).toBe(true);
+    expect(serviceText({ ...base, whatsapp_on: false }).tone).toBe("ok");
   });
-  test("WhatsApp next to Email, or on its own with method none", () => {
-    const wa = { ...base, method: "email" as const, whatsapp_on: true, whatsapp_service: true, whatsapp_state: "ready" as const };
-    expect(serviceText(wa).tone).toBe("ok");
-    expect(serviceText({ ...wa, whatsapp_service: false }).connect).toBe(true);
-    expect(serviceText({ ...wa, phone: false }).text).toBe("Add your phone number to receive WhatsApp alerts.");
-    expect(serviceText({ ...wa, whatsapp_state: "error" }).tone).toBe("bad");
-    expect(serviceText({ ...wa, method: "none", sms_service: false, email_service: false }).tone).toBe("ok"); // WhatsApp only
-    expect(serviceText({ ...base, method: "none" }).text).toContain("No channel chosen");
+  test("a linked WhatsApp that is disconnected right now is shown as a problem", () => {
+    expect(serviceText({ ...base, whatsapp_link: "disconnected" })).toMatchObject({ tone: "bad", connect: true });
+    expect(serviceText({ ...base, whatsapp_link: "starting" }).tone).toBe("ok"); // reconnecting after a restart
+  });
+  test("SMS backup missing is mentioned, not hidden", () => {
+    const t = serviceText({ ...base, sms_service: false, sms: false });
+    expect(t.tone).toBe("warn");
+    expect(t.text).toContain("SMS backup is not set up");
+    expect(serviceText({ ...base, method: "none", sms_on: false, sms_service: false }).tone).toBe("ok"); // WhatsApp only
+    expect(serviceText({ ...base, whatsapp_on: false, sms_on: false, method: "none" }).text).toContain("No channel is on");
   });
   test("delivery line names WhatsApp", () => {
     expect(deliveryText({ created_at: 1000, channel: "whatsapp", status: "delivered", event_id: 1, detail: null } as never, 1_000_500)).toBe("Delivered (WhatsApp) just now");
+    expect(deliveryText({ created_at: 1000, channel: "whatsapp", status: "sent", event_id: 1, detail: null } as never, 1_000_500)).toBe("Sent (WhatsApp) just now, not delivered to the phone yet");
   });
-  test("asks for the missing contact detail", () => {
+  test("asks for the missing phone number", () => {
     expect(serviceText({ ...base, phone: false }).text).toContain("phone number");
-    expect(serviceText({ ...base, email: false, method: "email" }).text).toContain("email address");
   });
   test("never says delivered unless the provider said so", () => {
     expect(serviceText(base)).toMatchObject({ tone: "ok", text: "Connected. Send a test message to check it." });
-    expect(serviceText({ ...base, sms_state: "ok" }).text).toBe("Connected. Alerts will be sent.");
+    expect(serviceText({ ...base, sms_state: "ok", whatsapp_state: "ok" }).text).toBe("Connected. Alerts will be sent.");
     expect(serviceText({ ...base, sms_state: "error" }).tone).toBe("bad");
+    expect(serviceText({ ...base, whatsapp_state: "error" }).tone).toBe("bad");
     expect(serviceText(undefined).text).toBe("Loading…");
   });
 });
@@ -83,14 +86,16 @@ describe("serviceText", () => {
 describe("deliveryText", () => {
   const now = 1_800_000_000_000;
   const d = (ago: number, channel: string, status: string) => ({ created_at: now / 1000 - ago, event_id: 1, channel, status, detail: null }) as never;
-  test("Submitted / Delivered / Failed / Pending, never claiming more than confirmed", () => {
+  test("Submitted / Sent / Delivered / Failed / Pending, never claiming more than confirmed", () => {
     expect(deliveryText(null, now)).toBe("No messages sent yet");
     expect(deliveryText(d(5, "none", "not_configured"), now)).toBe("Not sent just now: service not connected");
     expect(deliveryText(d(600, "sms", "failed"), now)).toBe("Failed (SMS) 10 min ago");
-    expect(deliveryText(d(7200, "email", "submitted"), now)).toBe("Submitted (Email) 2 h ago, delivery not confirmed yet");
+    expect(deliveryText(d(7200, "whatsapp", "submitted"), now)).toBe("Submitted (WhatsApp) 2 h ago, delivery not confirmed yet");
     expect(deliveryText(d(30, "sms", "submitted"), now)).toBe("Submitted (SMS) just now, delivery not confirmed yet");
     expect(deliveryText(d(30, "sms", "delivered"), now)).toBe("Delivered (SMS) just now");
+    expect(deliveryText(d(30, "whatsapp", "read"), now)).toBe("Delivered and read (WhatsApp) just now");
     expect(deliveryText(d(5, "sms", "retrying"), now)).toBe("Pending (SMS) just now: retrying automatically");
+    expect(deliveryText(d(5, "whatsapp", "skipped"), now)).toBe("Not sent just now: the request was already answered");
   });
 });
 

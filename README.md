@@ -18,7 +18,7 @@ says so, and with the backend down it says "Backend offline". Nothing shows inve
 | 3. Access Management | Family members: register, guided five-angle face scan, photo upload or webcam capture, edit, access schedule, deactivate, remove (with confirmation); guests: requests, approval, permissions and validity, revoke / deactivate / delete face data (with confirmation), visit history; HOLD approvals |
 | 4. Security Events | Event history with tabs, member, event type (granted, denied, unknown, guest, manual override, door, camera, system, notification failures) and severity filters, Today / 24 h / 7 / 30 / 90 days / all / custom range, search, pages, details with the decision chain, CSV export, HOLD resolution, advisory analysis. The header bell shows real alerts on every page |
 | 5. Analytics | Success / denial rate (defined denominator), attempts, unknown faces (visits), guest entries, alerts and repeated failures, manual overrides, notification results, camera connected / not connected time; trend per hour / day / week / month, decision distribution, time of day, busiest hour and weekday (only with enough data), per-person statistics; Today / 24 h / 7 / 30 / 90 days / all / custom; filters; CSV and PDF that match the page |
-| 6. Settings | Six sections: Access Control (face recognition, manual override, automatic relock 5/10/30/60 s), Camera (choice, connected status), Notifications (SMS by MSG91 and email: your details, method, Save & Connect, Send Test Message), Alert Preferences, Admin & Security (profile, admin access), System (theme, status). Advanced Settings (collapsed): thresholds, HOLD timeout, snapshot retention, backup/restore, MSG91 / SMTP connection and webhook, more alert types, AI model |
+| 6. Settings | Six sections: Access Control (face recognition, manual override, automatic relock 5/10/30/60 s), Camera (choice, connected status), Notifications (WhatsApp with the visitor photo and approval links, SMS backup by MSG91: your phone, two switches, Send Test Message), Alert Preferences, Admin & Security (profile, admin access), System (theme, status). Advanced Settings (collapsed): thresholds, HOLD timeout, snapshot retention, backup/restore, WhatsApp QR link, MSG91 connection and webhook, more alert types, AI model |
 
 Documents: [`docs/windows-setup.md`](docs/windows-setup.md) (install and test on Windows),
 [`docs/architecture.md`](docs/architecture.md), [`docs/api.md`](docs/api.md), `backend/.env.example`.
@@ -128,20 +128,21 @@ The full API is in [`docs/api.md`](docs/api.md). How recognition works, what was
 
 ## Notifications
 
-Alerts go out as **SMS through MSG91** and/or **email through an SMTP server** (Gmail works with an app password).
-On the Settings page: type your name, phone and email, choose SMS, Email or SMS + Email, then **Save & Connect**;
-the MSG91 auth key, DLT template ID and SMTP login are entered once under **Advanced Settings → Notification
-service** and saved only in `backend/.env` (never shown back or logged). Which events send a message is chosen under
-Alert Preferences; every event is recorded either way. Without a connected service alerts are recorded as
-"not configured" and nothing is sent.
+Alerts go out by **WhatsApp from your own WhatsApp account** (linked to the laptop like WhatsApp Web, by scanning a QR
+code in Settings; no Facebook / Meta account) and, as a backup, as a short **SMS through MSG91**. There is no email.
+For an unknown visitor the WhatsApp message carries the camera's photo and two links, **APPROVE ACCESS** and **REJECT
+ACCESS**. A link only opens a phone-sized approval page: it asks for the admin token, shows the photo, and asks to
+confirm; AccessEngine then decides as for Approve / Reject in the app. Links are signed, work once, and expire with
+the request (2 minutes). To use them away from home, `SHS_TUNNEL=quick` starts a Cloudflare quick tunnel
+(cloudflared, no account; its address changes on every start). The WhatsApp link is **unofficial** (whatsapp-web.js):
+WhatsApp may unlink it or restrict an automated number, so a second WhatsApp number is the safer sender.
 
-Statuses never claim more than the provider confirmed: *Submitted* (MSG91 or the mail server accepted it),
-*Delivered* (only from an MSG91 delivery report), *Failed* (with the reason) or *Pending* (retrying because the
-provider could not be reached). Email has no delivery reports, so it stays *Submitted*. Delivery reports need a
-public https address in `SHS_PUBLIC_BASE_URL`; the webhook URL to add in MSG91 is then shown in Advanced Settings.
-Every alert is a notification job first, so retries survive a restart and an alert is never sent twice; with one
-method chosen, a definite failure is sent once by the other method. Step-by-step: [`docs/windows-setup.md`](docs/windows-setup.md)
-sections K–M. Check your settings with `python scripts/check_config.py` (prints names and problems, never values).
+The two channels are independent: each alert is one job per channel, and one failing never stops the other. Statuses
+never claim more than the provider confirmed: *Submitted* (accepted), *Sent* (WhatsApp's server has it),
+*Delivered* (WhatsApp's ticks, or an MSG91 delivery report), *Failed* (with the reason) or *Pending* (retrying because
+the provider could not be reached). Jobs survive a restart and an alert is never sent twice. The MSG91 key is saved
+only in `backend/.env`; the WhatsApp login only in `backend/data/whatsapp-session`. Step-by-step:
+[`docs/windows-setup.md`](docs/windows-setup.md) sections K–M. Check your settings with `python scripts/check_config.py`.
 
 ## Tests
 
@@ -163,7 +164,7 @@ ONNX Runtime or the models are missing.
 | Browser (headless Chromium, real backend): Dashboard 59/59, Live Monitoring, Access Management 31/31, face scan 20/20, Security Events 42/42, Analytics 97/97, Settings 88/88, persistence and restart 37/37 + 7/7, connectivity 50/50, guests 28/28, notifications 16/16 + 12/12, integration 22/22, features 29/29, AI 26/26, LAN 12/12, strict 8/8, audit 11/11, search 15/15, structure 17/17 | Similarity thresholds and the liveness threshold on your camera |
 | The real SCRFD + ArcFace model files run with ONNX Runtime (Node) on sample photos: see [`docs/recognition.md`](docs/recognition.md) | Recognition accuracy with real people, light and distance |
 | Layout at 1920×1080, 1366×768, 1280×720 and 390 px, dark and light | A real phone on your Wi-Fi |
-| MSG91 / SMTP request format, statuses, webhook and failures against local fakes and the real code without internet | Real MSG91 SMS, SMTP email and MSG91 delivery reports |
+| WhatsApp bridge process with its test double (QR, send with photo, ticks, logout), approval links (approve, reject, expired, reused, forged, token through the tunnel), MSG91 against local fakes and the real code without internet | Linking your real WhatsApp, real WhatsApp and SMS delivery, the Cloudflare tunnel |
 
 ## Known limits
 

@@ -1,7 +1,7 @@
 """Page 6 (Settings) backend: the combined settings view, alert and camera preferences, the admin check,
 and what the view must never contain (credentials, tokens, full phone numbers).
 
-Alert preferences only decide which recorded events also send an SMS / email. They never change access.
+Alert preferences only decide which recorded events also send a WhatsApp / SMS. They never change access.
 """
 
 from __future__ import annotations
@@ -16,8 +16,7 @@ from app.main import create_app
 from conftest import FakeAnalyzer, remote
 from test_api import ADMIN, stream
 
-CREDS = dict(msg91_authkey="msg91SecretKey12345", msg91_template_id="6650f1a2d6fc05", smtp_host="smtp.example.com",
-             smtp_from="alerts@example.com", smtp_password="smtp-secret-pass", homeowner_phone="+919812345678", homeowner_email="me@example.com")
+CREDS = dict(msg91_authkey="msg91SecretKey12345", msg91_template_id="6650f1a2d6fc05", homeowner_phone="+919812345678")
 
 
 class Transport:
@@ -58,10 +57,10 @@ def deny(ev, track):
 
 
 def sent_for(client, etype):
-    """Notification rows recorded for events of this type (sent / failed / not_configured)."""
+    """SMS notification rows recorded for events of this type (sent / failed / not_configured)."""
     db = client.app_.state.db
     client.app_.state.notifier.drain()
-    return db.query("SELECT n.status FROM notifications n JOIN events e ON e.id = n.event_id WHERE e.type = ?", (etype,))
+    return db.query("SELECT n.status FROM notifications n JOIN events e ON e.id = n.event_id WHERE e.type = ? AND n.channel = 'sms'", (etype,))
 
 
 # ------------------------------------------------------------ view
@@ -75,10 +74,10 @@ def test_settings_view_shows_saved_values_and_honest_notification_state(client):
     assert v["camera"]["vision"]["ready"] is True and v["camera"]["status"] == {"active_sessions": []}
     # nothing configured: said so, with the missing variable names
     n = v["notifications"]
-    assert n["channels"] == {"sms": False, "email": False, "whatsapp": False} and n["recipient"] is None and n["last_delivery"] is None
+    assert n["channels"] == {"whatsapp": False, "sms": False} and n["recipient"] is None and n["last_delivery"] is None
     assert n["status"]["sms_state"] == "not_connected" and n["status"]["ready"] is False
     assert v["admin"]["admin_token_set"] is True and "test-admin-token" not in json.dumps(v)
-    assert v["system"]["decision_authority"] == "AccessEngine" and v["system"]["hold_timeout_s"] == 60.0
+    assert v["system"]["decision_authority"] == "AccessEngine" and v["system"]["hold_timeout_s"] == 120.0
 
 
 def test_settings_view_never_contains_credentials_or_full_phone(settings, clock):
@@ -86,9 +85,9 @@ def test_settings_view_never_contains_credentials_or_full_phone(settings, clock)
     try:
         text = c.get("/api/settings").text
         n = json.loads(text)["notifications"]
-        assert n["channels"] == {"sms": True, "email": True, "whatsapp": False} and n["status"]["ready"] is True
+        assert n["channels"] == {"whatsapp": False, "sms": True} and n["status"]["ready"] is True
         assert n["recipient"] == "•••• 5678"
-        for secret in ("msg91SecretKey12345", "smtp-secret-pass", "+919812345678", "9812345678", "test-admin-token"):
+        for secret in ("msg91SecretKey12345", "+919812345678", "9812345678", "test-admin-token"):
             assert secret not in text
     finally:
         c.__exit__(None, None, None)
@@ -98,7 +97,7 @@ def test_provider_errors_are_stored_without_credentials(settings, clock):
     t = Transport((401, '{"type": "error", "message": "bad auth for msg91SecretKey12345"}'))
     c = make_client(replace(settings, **CREDS), clock, t)
     try:
-        r = c.post("/api/notifications/test", headers=ADMIN).json()["results"][0]
+        r = c.post("/api/notifications/test?channel=sms", headers=ADMIN).json()["results"][0]
         assert r["status"] == "failed"
         stored = json.dumps(c.app_.state.db.query("SELECT detail FROM notifications")) + json.dumps(r) + c.get("/api/settings").text
         assert "msg91SecretKey12345" not in stored and "[redacted]" in stored

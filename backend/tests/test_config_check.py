@@ -13,7 +13,6 @@ SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 GOOD = dict(
     admin_token="Zk3s9QpL2mXv7bNw4tYc8rHd6fJg1aE5uKoP0iSx",
     msg91_authkey="385291AbCdEfGh12345678", msg91_template_id="6650f1a2d6fc05", msg91_webhook_token="w" * 32,
-    smtp_host="smtp.example.com", smtp_from="alerts@example.com", smtp_user="alerts@example.com", smtp_password="smtp-secret-pw",
     homeowner_phone="+919812345678",
     llm_base_url="https://api.openai.com/v1", llm_model="gpt-4o-mini", llm_api_key="sk-proj-SECRETSECRETSECRET",
     public_base_url="https://door.example.net",
@@ -41,20 +40,19 @@ def test_complete_configuration_has_no_errors_and_hides_secrets(settings, tmp_pa
     items = check(s, {})
     assert not [i for i in items if i.level == "ERROR"], [i for i in items if i.level == "ERROR"]
     text = report(items)
-    for secret in (GOOD["admin_token"], GOOD["msg91_authkey"], GOOD["smtp_password"], GOOD["msg91_webhook_token"], GOOD["llm_api_key"], "9812345678"):
+    for secret in (GOOD["admin_token"], GOOD["msg91_authkey"], GOOD["msg91_webhook_token"], GOOD["llm_api_key"], "9812345678"):
         assert secret not in text, secret
     assert "9812345678" not in text
 
 
 def test_each_missing_or_malformed_setting_is_named(settings):
-    bad = replace(settings, admin_token="short", msg91_authkey="bad key!", msg91_template_id=None, smtp_host="smtp.example.com",
-                  smtp_from=None, smtp_user="u", smtp_password=None,
+    bad = replace(settings, admin_token="short", msg91_authkey="bad key!", msg91_template_id=None,
                   llm_base_url="http://api.example.com/v1", llm_model=None, embed_model="nomic-embed-text")
     items = check(bad, {})
     got = levels(items)
-    for name in ("MSG91_AUTHKEY", "MSG91_TEMPLATE_ID", "SMTP_FROM", "SHS_LLM_BASE_URL", "SHS_LLM_MODEL", "SHS_LLM_API_KEY"):
+    for name in ("MSG91_AUTHKEY", "MSG91_TEMPLATE_ID", "SHS_LLM_BASE_URL", "SHS_LLM_MODEL", "SHS_LLM_API_KEY"):
         assert (name, "ERROR") in got, name
-    assert ("SHS_ADMIN_TOKEN", "WARN") in got and ("SMTP_PASSWORD", "WARN") in got
+    assert ("SHS_ADMIN_TOKEN", "WARN") in got
     assert "DLT" in report(items)
 
 
@@ -89,3 +87,18 @@ def test_command_exit_code_and_no_secret_output(tmp_path):
     assert GOOD["admin_token"] not in r.stdout and GOOD["msg91_authkey"] not in r.stdout
     assert "[Admin]" in r.stdout and "OK    SHS_ADMIN_TOKEN" in r.stdout
     assert not env_file.exists()
+
+
+def test_whatsapp_and_tunnel_checks(settings, monkeypatch):
+    import shutil
+
+    real = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name: None if name in ("node", "cloudflared") else real(name))
+    items = check(replace(settings, tunnel="quick"), {})
+    got = levels(items)
+    assert ("SHS_WHATSAPP_NODE", "WARN") in got and ("SHS_TUNNEL", "ERROR") in got
+    assert "nodejs.org" in report(items) and "winget install --id Cloudflare.cloudflared" in report(items)
+    got = levels(check(replace(settings, tunnel="quick", admin_token=None), {}))
+    assert ("SHS_ADMIN_TOKEN", "ERROR") in got  # approval links from the internet need the admin token
+    assert ("SHS_WHATSAPP", "INFO") in levels(check(replace(settings, whatsapp_enabled=False), {}))
+    assert ("SHS_TUNNEL", "INFO") in levels(check(settings, {}))

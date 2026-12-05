@@ -52,7 +52,7 @@ describe("eventRow: other records", () => {
   test("notification history", () => {
     expect(eventRow(ev({ type: "notification_sent", data: { channel: "sms" }, for_message: "Unknown person detected" })).title).toBe("Alert Sent via SMS");
     expect(eventRow(ev({ type: "notification_sent", data: { channel: "sms", delivery: "delivered" } })).title).toBe("Alert Delivered via SMS");
-    expect(eventRow(ev({ type: "notification_accepted", data: { channel: "email" } })).title).toBe("Alert Submitted (Email)");
+    expect(eventRow(ev({ type: "notification_accepted", data: { channel: "whatsapp" } })).title).toBe("Alert Submitted (WhatsApp)");
     const nc = eventRow(ev({ type: "notification_not_configured", severity: "warning", for_message: "Unknown person detected" }));
     expect([nc.title, nc.badge]).toEqual(["Alert Not Sent", "WARN"]);
   });

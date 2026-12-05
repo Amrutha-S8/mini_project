@@ -76,36 +76,47 @@ def check(s: Settings, env: dict | None = None) -> list[Item]:
         add("Face models", f, "OK" if not bad else "ERROR",
             f"{purpose}, {size // 1_000_000} MB, SHA-256 verified" if not bad else f"{bad}: run python scripts/download_models.py")
 
-    # Notifications: MSG91 SMS + SMTP email (the homeowner's phone and email are in Settings, stored in the database)
+    # Notifications: WhatsApp (own account, linked device) + MSG91 SMS backup (the homeowner's phone is in Settings)
+    if not s.whatsapp_enabled:
+        add("WhatsApp (linked device)", "SHS_WHATSAPP", "INFO", "turned off (SHS_WHATSAPP=0): alerts go by SMS only")
+    else:
+        import shutil
+
+        bridge = Path(__file__).resolve().parent.parent / "whatsapp_bridge"
+        if shutil.which(s.whatsapp_node) is None and not Path(s.whatsapp_node).is_file():
+            add("WhatsApp (linked device)", "SHS_WHATSAPP_NODE", "WARN", "Node.js not found: install Node.js 18+ from nodejs.org (needed for WhatsApp)")
+        elif not (bridge / "node_modules" / "whatsapp-web.js").is_dir():
+            add("WhatsApp (linked device)", "whatsapp_bridge", "WARN", "packages not installed: run  npm install  in backend/whatsapp_bridge "
+                "(start-windows.bat does it)")
+        else:
+            linked = (s.data_dir / "whatsapp-session").is_dir()
+            add("WhatsApp (linked device)", "whatsapp_bridge", "OK" if linked else "INFO",
+                "installed; linked before (reconnects at start)" if linked else "installed; not linked yet: Settings > WhatsApp > Connect, scan the QR code")
     if not s.msg91_authkey and not s.msg91_template_id:
-        add("SMS (MSG91)", "MSG91_AUTHKEY", "INFO", "not connected: SMS alerts are recorded as 'not configured' and nothing is sent")
+        add("SMS (MSG91)", "MSG91_AUTHKEY", "INFO", "not connected: the SMS backup is recorded as 'not configured' and nothing is sent")
     else:
         add("SMS (MSG91)", "MSG91_AUTHKEY", "OK" if s.msg91_authkey and re.fullmatch(r"[A-Za-z0-9_-]{8,80}", s.msg91_authkey) else "ERROR",
             "set" if s.msg91_authkey else "missing (MSG91 panel > Authkey)")
         add("SMS (MSG91)", "MSG91_TEMPLATE_ID", "OK" if s.msg91_template_id else "ERROR",
             "set (template needs ##name##, ##alert##, ##time##)" if s.msg91_template_id else "missing: SMS needs an approved (DLT) template")
-    if not s.smtp_host and not s.smtp_from:
-        add("Email (SMTP)", "SMTP_HOST", "INFO", "not connected: email alerts are off")
-    else:
-        add("Email (SMTP)", "SMTP_HOST", "OK" if s.smtp_host else "ERROR", f"{s.smtp_host}:{s.smtp_port} ({s.smtp_security})" if s.smtp_host else "missing")
-        add("Email (SMTP)", "SMTP_FROM", "OK" if s.smtp_from else "ERROR", "set" if s.smtp_from else "missing: the sender address")
-        if s.smtp_user and not s.smtp_password:
-            add("Email (SMTP)", "SMTP_PASSWORD", "WARN", "a user name is set but no password")
-    if not s.whatsapp_token and not s.whatsapp_phone_number_id:
-        add("WhatsApp (Meta Cloud API)", "WHATSAPP_TOKEN", "INFO", "not connected: WhatsApp alerts are off")
-    else:
-        add("WhatsApp (Meta Cloud API)", "WHATSAPP_TOKEN", "OK" if s.whatsapp_token else "ERROR",
-            "set (Meta's temporary test token expires within about a day)" if s.whatsapp_token else "missing (WhatsApp > API Setup)")
-        add("WhatsApp (Meta Cloud API)", "WHATSAPP_PHONE_NUMBER_ID", "OK" if s.whatsapp_phone_number_id else "ERROR",
-            f"set; template {s.whatsapp_template} ({s.whatsapp_language})" if s.whatsapp_phone_number_id else "missing (WhatsApp > API Setup > Phone number ID)")
 
-    # public https (SMS delivery reports, snapshots)
+    # public https (WhatsApp approval links, SMS delivery reports)
     if s.public_base_url:
         add("Public https", "SHS_PUBLIC_BASE_URL", "OK" if s.msg91_webhook_token or not s.msg91_authkey else "WARN",
-            "set: MSG91 delivery reports can reach the app" if s.msg91_webhook_token or not s.msg91_authkey
+            "set: approval links work from anywhere; MSG91 delivery reports can reach the app" if s.msg91_webhook_token or not s.msg91_authkey
             else "set, but no MSG91_WEBHOOK_TOKEN yet: save the SMS settings in the app to create it")
+    elif s.tunnel == "quick":
+        import shutil
+
+        found = shutil.which(os.environ.get("SHS_CLOUDFLARED") or "cloudflared") is not None
+        add("Public https", "SHS_TUNNEL", "OK" if found else "ERROR",
+            "Cloudflare quick tunnel: a new https://*.trycloudflare.com address on every start (links sent before a restart stop working)"
+            if found else "cloudflared not found: on Windows run  winget install --id Cloudflare.cloudflared")
     else:
-        add("Public https", "SHS_PUBLIC_BASE_URL", "INFO", "not set: MSG91 cannot send delivery reports, so SMS stay 'Submitted' (never shown as delivered)")
+        add("Public https", "SHS_TUNNEL", "INFO", "not set: WhatsApp alerts carry no approval links (approve in the app); "
+            "set SHS_TUNNEL=quick to answer from anywhere")
+    if s.admin_token is None and (s.public_base_url or s.tunnel == "quick"):
+        add("Public https", "SHS_ADMIN_TOKEN", "ERROR", "approval links need the admin token: set SHS_ADMIN_TOKEN in backend/.env")
 
     # AI
     if not s.llm_base_url and not s.llm_model:

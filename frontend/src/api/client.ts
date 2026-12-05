@@ -37,6 +37,8 @@ import type {
   GuestPermissionInput,
   ApproveResult,
   NotifyConfigDto,
+  WhatsAppDto,
+  ApprovalDto,
   NotifyTestDto,
   NotifyHistoryItem,
   NotifyRecord,
@@ -326,15 +328,19 @@ export const api = {
   streamTicket: (cameraId = "front-door") => admin<{ ticket: string; expires_at: number; url: string; live: boolean }>("POST", `/api/camera/stream-ticket?camera_id=${encodeURIComponent(cameraId)}`),
   lockDoor: () => admin<DoorDto>("POST", "/api/door/lock", { reason: "from Settings" }),
   notifyConfig: () => admin<NotifyConfigDto>("GET", "/api/notifications/config"),
-  /** Connect Service (administrator). Omitted = keep, "" = clear. Secrets are write-only: never returned. */
-  setNotifyConfig: (c: Partial<Record<"msg91_authkey" | "msg91_template_id" | "msg91_sender" | "smtp_host" | "smtp_user"
-    | "smtp_password" | "smtp_from" | "smtp_security" | "whatsapp_token" | "whatsapp_phone_number_id" | "whatsapp_template" | "whatsapp_language"
-    | "whatsapp_api_version" | "whatsapp_app_secret", string>> & { smtp_port?: number; generate_webhook_token?: boolean }) =>
+  /** SMS backup (MSG91) set-up (administrator). Omitted = keep, "" = clear. The auth key is write-only: never returned. */
+  setNotifyConfig: (c: Partial<Record<"msg91_authkey" | "msg91_template_id" | "msg91_sender", string>> & { generate_webhook_token?: boolean }) =>
     admin<NotifyConfigDto>("PUT", "/api/notifications/config", c),
-  /** Send Test Message: one message on each chosen method, or only `channel`. */
-  notifyTest: (channel?: "sms" | "email" | "whatsapp") => admin<NotifyTestDto>("POST", `/api/notifications/test${channel ? `?channel=${channel}` : ""}`),
+  /** Send test: one message on each channel that is on, or only `channel`. */
+  notifyTest: (channel?: "whatsapp" | "sms") => admin<NotifyTestDto>("POST", `/api/notifications/test${channel ? `?channel=${channel}` : ""}`),
   notifyHistory: () => admin<{ items: NotifyHistoryItem[]; latest_error: NotifyRecord | null }>("GET", "/api/notifications/history?limit=30"),
-  checkEmail: () => admin<{ ok: boolean; detail: string }>("POST", "/api/notifications/check-email"),
+  /** WhatsApp through your own account (linked device): status with the QR code while it waits to be scanned */
+  whatsapp: () => admin<WhatsAppDto>("GET", "/api/notifications/whatsapp"),
+  whatsappAction: (action: "connect" | "disconnect" | "reconnect") => admin<WhatsAppDto>("POST", `/api/notifications/whatsapp/${action}`),
+  /** Approval page (from the WhatsApp alert's link). The admin token is required on other devices. */
+  approval: (token: string) => admin<ApprovalDto>("GET", `/api/approvals/${encodeURIComponent(token)}`),
+  decideApproval: (token: string, action: "approve" | "reject") => admin<ApprovalDto>("POST", `/api/approvals/${encodeURIComponent(token)}`, { action }),
+  approvalPhotoPath: (token: string) => `/api/approvals/${encodeURIComponent(token)}/photo`,
   systemHealth: (signal?: AbortSignal) => get<SystemHealthDto>("/api/system/health", signal),
   systemLogs: () => admin<SystemLogsDto>("GET", "/api/system/logs?limit=100"),
 

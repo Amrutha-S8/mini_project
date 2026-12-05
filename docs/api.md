@@ -48,10 +48,14 @@ API description.
 | GET | `/api/events/{id}/snapshot` | reader | JPEG snapshot of an `unknown_person` event (404 if none) |
 | GET | `/api/door` | reader | Virtual door state, including `auto_relock` and `relock_seconds` |
 | POST | `/api/door/lock` | admin | Lock the virtual door now. There is no direct door-unlock endpoint; see manual override above |
-| POST | `/api/notifications/test` | admin | `?channel=sms\|email` (default: the chosen method). Sends one test message per channel now, no retry, no fallback. `results[]` with `status`: `not_configured`, `failed` (with redacted `errors`) or `submitted` (MSG91 / the mail server accepted it). An SMS later becomes `delivered` only through an MSG91 delivery report |
-| GET | `/api/notifications/config` | admin | MSG91 / SMTP connection for Advanced Settings: `msg91` (`authkey_set`, template IDs, sender), `smtp` (host, port, user, `password_set`, from, security), `webhook` (`url` or null, `public_base_url_set`), `status`, `latest_error`. Never returns the auth key or password |
-| PUT | `/api/notifications/config` | admin | Partial `{msg91_authkey, msg91_template_id, msg91_sender, smtp_host, smtp_port, smtp_user, smtp_password, smtp_from, smtp_security: starttls\|ssl\|none}`. Validated (422 with a plain reason), written to `backend/.env`, read back to confirm, applied without a restart. A webhook token is created with the auth key. Logged as a `settings` event with field **names** only |
-| POST | `/api/notifications/check-email` | admin | Connects and logs in to the SMTP server without sending anything: `{ok, detail}` |
+| POST | `/api/notifications/test` | admin | `?channel=whatsapp\|sms` (default: every channel that is on). Sends one test message per channel now, no retry. `results[]` with `status`: `not_configured` (with `missing`), `failed` (with redacted `errors`) or `submitted`. Later `sent` / `delivered` only from WhatsApp's acks or an MSG91 delivery report |
+| GET | `/api/notifications/config` | admin | `whatsapp` (link state, QR code while waiting, linked number masked), `msg91` (`authkey_set`, template ID, sender), `webhook`, `public` (approval-link address: `off` / `quick` tunnel / `fixed`), `hold_timeout_s`, `status`, `missing`, `latest_error`. Never returns the auth key |
+| GET | `/api/notifications/whatsapp` | admin | WhatsApp link: `state` (`off`, `unavailable`, `starting`, `qr`, `authenticating`, `ready`, `disconnected`, `failed`), `qr` (data URL), `linked_number`, `error`, `session` |
+| POST | `/api/notifications/whatsapp/connect` \| `/reconnect` \| `/disconnect` | admin | Start WhatsApp Web (QR code when not linked), restart it with the saved session, or unlink and delete the session |
+| GET | `/api/approvals/{token}` | admin | The approval page for a signed link from the WhatsApp alert: visitor, time, camera, `state`, `remaining_s`, `result`, `used`. 404 invalid / forged, 410 expired |
+| GET | `/api/approvals/{token}/photo` | admin | The visitor's photo (JPEG) |
+| POST | `/api/approvals/{token}` | admin | `{action: approve\|reject}`. Uses the link up (409 when already used), then AccessEngine `resolve_hold` (actor `admin (WhatsApp link)`) |
+| PUT | `/api/notifications/config` | admin | Partial `{msg91_authkey, msg91_template_id, msg91_sender}`. Validated (422 with a plain reason), written to `backend/.env`, read back to confirm, applied without a restart. A webhook token is created with the auth key. Logged as a `settings` event with field **names** only |
 | GET | `/api/notifications/history` | admin | Recent notification jobs `{items: [{channel, status: pending\|retrying\|sending\|submitted\|delivered\|failed\|interrupted, text, error, ...}], latest_error}` |
 | POST | `/api/notifications/msg91-dlr/{token}` | secret URL | MSG91 delivery reports (form field `data` or a JSON body). MSG91 does not sign webhooks, so the long random `{token}` in the URL is the check: any other token gets 404. Status 1 → `delivered`; 2, 9, 16, 17, 25, 26 → `failed`. Never downgrades a delivered message |
 | GET | `/api/security/events` | reader | Security Events feed. `?range=today\|24h\|7d\|30d\|90d\|all\|custom(&from_ts&to_ts)&category=all\|access\|suspicious\|alerts\|notifications\|guests&member=<id>\|unknown&kind=granted\|denied\|unknown\|hold\|guest\|manual\|door\|camera\|system\|notify_failed&severity=info\|warning\|critical&q&page&page_size(≤100)&after_id`. The same filters apply to `/api/security/export.csv`. Returns `{items, total, page, page_size}`; decision events carry their current `hold_state`, notification events the `for_message` they were sent for. `alerts` also feeds the header bell |
@@ -64,8 +68,8 @@ API description.
 | GET | `/api/analytics/export.csv` | reader | Same parameters. The same report as CSV: summary, previous period, trend, time of day, day of week, members, HOLD outcomes, and `figure` rows (rates, manual overrides, unknown faces, repeated failures, alerts, guests, notifications, camera time, filters). Values equal `/api/analytics` for the same request. Cells are escaped against spreadsheet formulas. `/api/analytics/report.pdf`: the same figures as a PDF |
 | GET | `/api/dashboard/summary` | reader | `?range=today\|7d\|30d`. Dashboard counts, members, guests, camera, recognition, door, pending HOLDs, tampering and `notifications` (service connected per channel, chosen method, last result; no numbers or keys) |
 
-| GET | `/api/settings` | reader | Page 6. Everything the Settings page shows: `access` (same as `/api/access/settings`), `door`, `alerts` (alert preferences), `camera` (`frame_rate`, live `status`, `vision`), `notifications` (`channels` sms/email connected yes/no, `recipient` masked to the last 4 digits, `last_delivery`, `status`), `admin` (`admin_token_set`, `allowed_origins`) and `system` values. It never contains a token, MSG91 auth key, SMTP password or full phone number (tested) |
-| PATCH | `/api/settings/alerts` | admin | Partial `{alerts_enabled (main switch), method: "sms"\|"email"\|"both", notify_unknown_person, notify_access_denied, notify_repeated_failures, notify_tampering (camera disconnected / covered), notify_system, notify_hold, notify_manual_override, notify_guests, notify_access_granted: bool, security_alert_level: "off"\|"high"\|"medium", cooldown_seconds: 30..3600}`. Decides which recorded events also send an SMS / email. Events are always recorded. Each change is logged as a `settings` event |
+| GET | `/api/settings` | reader | Page 6. Everything the Settings page shows: `access` (same as `/api/access/settings`), `door`, `alerts` (alert preferences), `camera` (`frame_rate`, live `status`, `vision`), `notifications` (`channels` whatsapp/sms connected yes/no, `recipient` masked to the last 4 digits, `last_delivery`, `status`), `admin` (`admin_token_set`, `allowed_origins`) and `system` values. It never contains a token, MSG91 auth key or full phone number (tested) |
+| PATCH | `/api/settings/alerts` | admin | Partial `{alerts_enabled (main switch), method: "sms"\|"none" (SMS backup on / off; old "email" = off, "both" = on), whatsapp: bool, notify_unknown_person, notify_access_denied, notify_repeated_failures, notify_tampering (camera disconnected / covered), notify_system, notify_hold, notify_manual_override, notify_guests, notify_access_granted: bool, security_alert_level: "off"\|"high"\|"medium", cooldown_seconds: 30..3600}`. Decides which recorded events also send a WhatsApp / SMS. Events are always recorded. Each change is logged as a `settings` event |
 | PATCH | `/api/settings/camera` | admin | `{frame_rate: 1..10}` frames per second Live Monitoring sends; sent to the browser in the `/ws/camera` `ready` message. Logged as a `settings` event |
 | GET | `/api/settings/admin-check` | admin | `{ok: true}` when the token is accepted. Changes nothing; lets the Settings page verify the token in the tab |
 
@@ -73,16 +77,16 @@ All `/api/security/*` and `/api/analytics*` routes are read-only (GET), enforced
 and none of them can unlock the door or record an access decision (tested).
 
 Settings stay in two places on purpose:
-* `backend/.env` (read at startup, never returned by the API): admin token, MSG91 auth key and template IDs, SMTP login, recognition thresholds, HOLD timeout. The MSG91 / SMTP values can also be written from Advanced Settings (`PUT /api/notifications/config`).
+* `backend/.env` (read at startup, never returned by the API): admin token, MSG91 auth key and template ID, tunnel, recognition thresholds, HOLD timeout. The MSG91 values can also be written from Settings (`PUT /api/notifications/config`). The WhatsApp login is in `data/whatsapp-session`, the approval-link key in `data/approval.key`.
 * `settings` table (changed from the Settings page): `access.*` (face recognition, manual override, relock), `alerts.*` and `camera.*`.
-Provider error text is stored with the MSG91 auth key, SMTP password and the homeowner's number replaced by `[redacted]` / masked. Analytics never decides access and never touches the door.
+Provider error text is stored with the MSG91 auth key and the homeowner's number replaced by `[redacted]` / masked. Analytics never decides access and never touches the door.
 
 ### Security analysis (`app/security/analysis.py`)
 
 Deterministic pattern detection over recorded decisions and events. No model or network call is made. It flags
 and explains; it never decides access, never writes `access_decisions`, and does not import AccessEngine or the
 door. After each new decision, unknown person or failed notification it re-checks the last hour and logs new
-medium/high findings once as `security_alert` events; `high` ones are also sent to the homeowner by SMS / email.
+medium/high findings once as `security_alert` events; `high` ones are also sent to the homeowner by WhatsApp / SMS.
 
 | Finding | Severity | Rule |
 |---|---|---|
@@ -94,7 +98,7 @@ medium/high findings once as `security_alert` events; `high` ones are also sent 
 | Alerts could not be delivered | medium | `notification_failed` events |
 | HOLD requests not answered | low | HOLDs that expired |
 | Door unlocked by manual override | low | every manual override |
-| SMS / email not set up | low | alerts recorded as not sent |
+| WhatsApp / SMS not set up | low | alerts recorded as not sent |
 
 ## Camera view (MJPEG) and network
 

@@ -19,7 +19,8 @@ from app.main import create_app
 from conftest import EMB, FakeAnalyzer, frame
 from test_intel import FakeLLM, burst, run
 from test_intel import build as build_intel
-from test_notify import FakeMailer, FakeMsg91, deny_unknown, make
+from fake_whatsapp import FakeWhatsApp
+from test_notify import FakeMsg91, make, visitor
 
 ADMIN = {"Authorization": "Bearer test-admin-token"}
 ORIGIN = {"origin": "http://127.0.0.1:8000"}
@@ -209,26 +210,26 @@ def test_manual_report_does_not_block_the_daily_one(settings, clock):
         assert daily == ["auto", "manual"]  # was ["manual"]: the manual report blocked the automatic one
 
 
-# ------------------------------------------------------------------ notifications (MSG91 / email; were Twilio)
-def test_fallback_never_resends_sms_after_an_ambiguous_sms_error(settings, clock):
+# ------------------------------------------------------------------ notifications (WhatsApp + MSG91; were Twilio, then email)
+def test_an_ambiguous_sms_error_is_never_resent_and_whatsapp_still_goes(settings, clock):
     import socket
     import urllib.error
 
-    t, m = FakeMsg91(urllib.error.URLError(socket.timeout("timed out"))), FakeMailer()  # SMS timed out: MSG91 may have it
-    db, ev, n = make(settings, clock, sms=t, mail=m)
-    deny_unknown(ev)
+    t, wa = FakeMsg91(urllib.error.URLError(socket.timeout("timed out"))), FakeWhatsApp()  # SMS timed out: MSG91 may have it
+    db, ev, n = make(settings, clock, sms=t, wa=wa, whatsapp=True)
+    visitor(db, ev, clock, settings=settings)
     n.drain()
     n.drain()
     clock.advance(600)
     n.run_due_retries()
-    assert len(t.calls) == 1 and len(m.sent) == 1  # never a second SMS; the email fallback once
-    assert [j["channel"] for j in db.query("SELECT channel FROM notification_jobs ORDER BY id")] == ["sms", "email"]
+    assert len(t.calls) == 1 and len(wa.sent) == 1  # never a second SMS; WhatsApp is independent and sent once
+    assert sorted(j["channel"] for j in db.query("SELECT channel FROM notification_jobs ORDER BY id")) == ["sms", "whatsapp"]
 
 
 def test_an_internal_error_while_sending_does_not_strand_the_job(settings, clock, monkeypatch):
     db, ev, n = make(settings, clock)
     monkeypatch.setattr(n, "_send_job", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
-    deny_unknown(ev)
+    visitor(db, ev, clock)
     n.drain()
     job = db.one("SELECT state, last_error FROM notification_jobs")
     assert job["state"] == "failed" and "RuntimeError" in job["last_error"]  # was "sending" forever
@@ -246,7 +247,8 @@ def test_non_ascii_webhook_tokens_and_signatures_are_rejected_not_500(settings, 
     from dataclasses import replace
 
     s = replace(settings, public_base_url="https://door.example.net", msg91_webhook_token="tok" * 10)
-    app = create_app(s, analyzer_factory=lambda s: (FakeAnalyzer(), None), notifier_transport=FakeMsg91(), clock=clock, background=False)
+    app = create_app(s, analyzer_factory=lambda s: (FakeAnalyzer(), None), notifier_transport=FakeMsg91(), clock=clock, background=False,
+                     whatsapp_bridge=FakeWhatsApp())
     with TestClient(app, raise_server_exceptions=False) as c:
         assert c.post("/api/notifications/msg91-dlr/%C3%A9", content="data=[]",
                       headers={"Content-Type": "application/x-www-form-urlencoded"}).status_code == 404

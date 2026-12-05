@@ -69,7 +69,7 @@ class AccessPolicy:
     unknown_frames: int = 3
     decision_cooldown_s: float = 10.0
     min_decision_gap_s: float = 2.0
-    hold_timeout_s: float = 60.0
+    hold_timeout_s: float = 120.0  # an approval request (HOLD) waits 2 minutes for the administrator
     # liveness (access/liveness.py): off | hold. "hold" = an automatic ALLOW needs proof of a 3D head; otherwise HOLD.
     liveness: str = "off"
     liveness_min_range: float = 0.08  # nose parallax / eye distance needed; measure with scripts/liveness_probe.py
@@ -106,24 +106,13 @@ class Settings:
     msg91_template_id: str | None = None  # alert template; variables ##name##, ##alert##, ##time##
     msg91_sender: str | None = None  # optional; only when the template uses a sender id from the API
     msg91_webhook_token: str | None = None  # secret part of the delivery-report URL (generated on save)
-    # Email: SMTP. The password stays in backend/.env only.
-    smtp_host: str | None = None
-    smtp_port: int = 587
-    smtp_user: str | None = None
-    smtp_password: str | None = None
-    smtp_from: str | None = None
-    smtp_security: str = "starttls"  # starttls | ssl | none
-    # WhatsApp: Meta WhatsApp Cloud API (graph.facebook.com/<version>/<phone number id>/messages). The token stays in .env only.
-    whatsapp_token: str | None = None  # access token (Meta's test token expires within about a day; use a system user token)
-    whatsapp_phone_number_id: str | None = None  # the sending number's ID (WhatsApp > API Setup), not the phone number itself
-    whatsapp_template: str = "hello_world"  # approved template; any other template gets the body variables {{1}} name, {{2}} alert, {{3}} time
-    whatsapp_language: str = "en_US"  # the template's language code
-    whatsapp_api_version: str = "v26.0"
-    whatsapp_webhook_token: str | None = None  # secret part of the status webhook URL and its verify token (generated on save)
-    whatsapp_app_secret: str | None = None  # optional: when set, status webhooks must carry Meta's X-Hub-Signature-256
+    # WhatsApp: your own WhatsApp account as a linked device (whatsapp-web.js bridge, backend/whatsapp_bridge). UNOFFICIAL:
+    # not supported by WhatsApp, may disconnect, and may get the number restricted. The session stays in data_dir.
+    whatsapp_enabled: bool = True  # start the bridge when a linked session exists (Settings > Connect starts it otherwise)
+    whatsapp_node: str = "node"  # Node.js 18+ executable
+    whatsapp_chrome: str | None = None  # optional: a Chrome/Edge executable instead of the one puppeteer downloads
     # recipients when the homeowner profile has none (older installs kept them in .env)
     homeowner_phone: str | None = None
-    homeowner_email: str | None = None
 
     max_photo_bytes: int = 5_000_000  # member profile / enrolment photos
 
@@ -143,6 +132,9 @@ class Settings:
     # https address MSG91 can reach (e.g. a tunnel): enables SMS delivery reports (webhook). Also used for signed snapshot links.
     # 15-minute link. Unset (default) = no snapshot leaves the laptop.
     public_base_url: str | None = None
+    # "quick": run a Cloudflare quick tunnel (cloudflared, no account) at start and use its https address for approval
+    # links. Its address changes on every start. "off" (default): only SHS_PUBLIC_BASE_URL (e.g. a named tunnel).
+    tunnel: str = "off"
     # first-time visitors: request limits and the homeowner's approval window
     visitor_host_hourly_limit: int = 10  # new visitor requests per device per hour
     visitor_approval_timeout_s: float = 1800.0  # a verified request waits this long for the homeowner, then expires
@@ -173,7 +165,7 @@ def load_settings() -> Settings:
         unknown_frames=_i("SHS_UNKNOWN_FRAMES", 3),
         decision_cooldown_s=_f("SHS_DECISION_COOLDOWN_S", 10.0),
         min_decision_gap_s=_f("SHS_MIN_DECISION_GAP_S", 2.0),
-        hold_timeout_s=_f("SHS_HOLD_TIMEOUT_S", 60.0),
+        hold_timeout_s=_f("SHS_HOLD_TIMEOUT_S", 120.0),
         liveness=(os.environ.get("SHS_LIVENESS") or "off").strip().lower(),
         liveness_min_range=_f("SHS_LIVENESS_MIN_RANGE", 0.08),
         liveness_frames=_i("SHS_LIVENESS_FRAMES", 6),
@@ -191,7 +183,9 @@ def load_settings() -> Settings:
         admin_token=os.environ.get("SHS_ADMIN_TOKEN") or None,
         loopback_trusted=(os.environ.get("SHS_LOOPBACK_TRUSTED", "1").strip().lower() not in ("0", "false", "no", "off")),
         allowed_origins=tuple(o.strip() for o in origins.split(",") if o.strip()) if origins else Settings.allowed_origins,
-        allowed_hosts=tuple(h.strip() for h in hosts.split(",") if h.strip()) if hosts else Settings.allowed_hosts,
+        allowed_hosts=(tuple(h.strip() for h in hosts.split(",") if h.strip()) if hosts else Settings.allowed_hosts)
+        + (("*.trycloudflare.com",) if _tunnel(os.environ.get("SHS_TUNNEL")) == "quick" else ())
+        + _public_host(os.environ.get("SHS_PUBLIC_BASE_URL")),
         policy=policy,
         det_size=_i("SHS_DET_SIZE", 640),
         min_det_score=_f("SHS_MIN_DET_SCORE", 0.60),
@@ -205,21 +199,7 @@ def load_settings() -> Settings:
         msg91_template_id=(os.environ.get("MSG91_TEMPLATE_ID") or "").strip() or None,
         msg91_sender=(os.environ.get("MSG91_SENDER") or "").strip() or None,
         msg91_webhook_token=(os.environ.get("MSG91_WEBHOOK_TOKEN") or "").strip() or None,
-        smtp_host=(os.environ.get("SMTP_HOST") or "").strip() or None,
-        smtp_port=_i("SMTP_PORT", 587),
-        smtp_user=(os.environ.get("SMTP_USER") or "").strip() or None,
-        smtp_password=os.environ.get("SMTP_PASSWORD") or None,
-        smtp_from=(os.environ.get("SMTP_FROM") or "").strip() or None,
-        smtp_security=_security(os.environ.get("SMTP_SECURITY")),
-        whatsapp_token=(os.environ.get("WHATSAPP_TOKEN") or "").strip() or None,
-        whatsapp_phone_number_id=(os.environ.get("WHATSAPP_PHONE_NUMBER_ID") or "").strip() or None,
-        whatsapp_template=(os.environ.get("WHATSAPP_TEMPLATE") or "").strip() or "hello_world",
-        whatsapp_language=(os.environ.get("WHATSAPP_LANGUAGE") or "").strip() or "en_US",
-        whatsapp_api_version=(os.environ.get("WHATSAPP_API_VERSION") or "").strip() or "v26.0",
-        whatsapp_webhook_token=(os.environ.get("WHATSAPP_WEBHOOK_TOKEN") or "").strip() or None,
-        whatsapp_app_secret=(os.environ.get("WHATSAPP_APP_SECRET") or "").strip() or None,
         homeowner_phone=os.environ.get("HOMEOWNER_PHONE") or None,
-        homeowner_email=(os.environ.get("HOMEOWNER_EMAIL") or "").strip() or None,
         env_file=BACKEND_ROOT / ".env",
         llm_base_url=(os.environ.get("SHS_LLM_BASE_URL") or "").strip().rstrip("/") or None,
         llm_model=(os.environ.get("SHS_LLM_MODEL") or "").strip() or None,
@@ -231,15 +211,19 @@ def load_settings() -> Settings:
         ai_daily_report_hour=_i("SHS_AI_DAILY_REPORT_HOUR", 21),
         knowledge_dir=_path("SHS_KNOWLEDGE_DIR", BACKEND_ROOT / "knowledge"),
         public_base_url=_https_or_none(os.environ.get("SHS_PUBLIC_BASE_URL")),
+        tunnel=_tunnel(os.environ.get("SHS_TUNNEL")),
+        whatsapp_enabled=(os.environ.get("SHS_WHATSAPP", "1").strip().lower() not in ("0", "false", "no", "off")),
+        whatsapp_node=(os.environ.get("SHS_WHATSAPP_NODE") or "").strip() or "node",
+        whatsapp_chrome=(os.environ.get("SHS_WHATSAPP_CHROME") or "").strip() or None,
         visitor_host_hourly_limit=int(_bounded("SHS_VISITOR_HOST_HOURLY_LIMIT", 10, 1, 100)),
         visitor_approval_timeout_s=_bounded("SHS_VISITOR_APPROVAL_TIMEOUT_S", 1800.0, 60.0, 86400.0),
     )
 
 
-def _security(v: str | None) -> str:
-    v = (v or "starttls").strip().lower()
-    if v not in ("starttls", "ssl", "none"):
-        raise ValueError("SMTP_SECURITY must be starttls, ssl or none")
+def _tunnel(v: str | None) -> str:
+    v = (v or "off").strip().lower()
+    if v not in ("off", "quick"):
+        raise ValueError("SHS_TUNNEL must be off or quick")
     return v
 
 
@@ -248,6 +232,14 @@ def _bounded(name: str, default: float, lo: float, hi: float) -> float:
     if not lo <= v <= hi:
         raise ValueError(f"{name} must be between {lo:g} and {hi:g}")
     return v
+
+
+def _public_host(v: str | None) -> tuple[str, ...]:
+    """The public address's host name is accepted as a Host header (requests through it still need the admin token)."""
+    from urllib.parse import urlparse
+
+    u = _https_or_none(v)
+    return (urlparse(u).hostname,) if u and urlparse(u).hostname else ()
 
 
 def _https_or_none(v: str | None) -> str | None:

@@ -3,7 +3,7 @@
     python scripts\\setup_wizard.py            ask (Enter keeps the current value; secrets are typed hidden)
     python scripts\\setup_wizard.py --check    exit 0 if setup was done before, 1 if not (used by start-windows.bat)
 
-Everything is optional: with no answers the app runs on this laptop, without SMS/email alerts and without an AI model.
+Everything is optional: with no answers the app runs on this laptop, without WhatsApp/SMS alerts and without an AI model.
 Secrets are only written to backend\\.env (git-ignored) and are never printed.
 """
 
@@ -61,8 +61,8 @@ def main() -> int:
     print("\nSmart Home Security - setup")
     print("Press Enter to keep a value, type - to clear it. Everything can be changed later by running this again.\n")
     v: dict[str, str] = {}
-    print("1. Alerts (optional): your phone number, email address and the SMS service are set in the app:")
-    print("   Settings > Notifications (your details) and Settings > Advanced Settings > Connect Service (MSG91 / SMTP).")
+    print("1. Alerts (optional): your phone number, WhatsApp and the SMS service are set in the app:")
+    print("   Settings > Notifications (your details) and Settings > WhatsApp (scan the QR code) and SMS backup (MSG91).")
     print("\n3. AI model (optional; without it the reports use rule-based summaries).")
     print("   Local Ollama: http://127.0.0.1:11434/v1 with a model such as llama3.1. Cloud: the provider's /v1 address and key.")
     v["SHS_LLM_BASE_URL"] = ask("AI address", cur.get("SHS_LLM_BASE_URL", ""),

@@ -31,6 +31,10 @@ class HoldResolve(BaseModel):
     note: Optional[str] = Field(None, max_length=200)
 
 
+class ApprovalAction(BaseModel):
+    action: Literal["approve", "reject"]
+
+
 class LockRequest(BaseModel):
     reason: Optional[str] = Field(None, max_length=200)
 
@@ -44,7 +48,7 @@ class AccessSettingsUpdate(BaseModel):
 
 class AlertPrefsUpdate(BaseModel):
     alerts_enabled: Optional[bool] = None
-    method: Optional[Literal["sms", "email", "both", "none"]] = None
+    method: Optional[Literal["sms", "none", "email", "both"]] = None  # SMS backup on ("sms") or off ("none"); "email" / "both" are old values
     whatsapp: Optional[bool] = None
     notify_repeated_failures: Optional[bool] = None
     notify_unknown_person: Optional[bool] = None

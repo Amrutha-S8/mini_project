@@ -22,7 +22,7 @@ from typing import Callable, List, Optional
 
 from datetime import datetime, timedelta
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Path, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -49,10 +49,13 @@ from .intel.routes import register as register_intel
 from .intel.service import IntelService
 from .events import EventLog
 from .notify import Notifier
-from .providers import Mailer, Transport, msg91_transport, smtp_send
+from .approvals import ApprovalError, ApprovalLinks
+from .providers import Transport, msg91_transport
+from .tunnel import QuickTunnel, backend_port
+from .whatsapp import NoWhatsApp, WhatsAppBridge
 from .prefs import (ALERT_LEVELS, COOLDOWN_MAX_S, COOLDOWN_MIN_S, FRAME_RATE_MAX, FRAME_RATE_MIN, AlertPrefs, CameraPrefs,
                     PrefsStore, mask_phone)
-from .schemas import (AccessSettingsUpdate, AlertPrefsUpdate, CameraPrefsUpdate, HoldResolve, LockRequest, ManualUnlock, MemberCreate,
+from .schemas import (AccessSettingsUpdate, AlertPrefsUpdate, CameraPrefsUpdate, ApprovalAction, HoldResolve, LockRequest, ManualUnlock, MemberCreate,
                       MemberUpdate, Schedule, TestNotification)
 from .vision.matcher import Gallery
 from .guests.service import VisitorError, VisitorService
@@ -205,8 +208,8 @@ def create_app(
     settings: Optional[Settings] = None,
     analyzer_factory: Optional[Callable[[Settings], tuple]] = None,
     notifier_transport: Transport = msg91_transport,
-    whatsapp_transport: Transport | None = None,
-    mailer: Mailer = smtp_send,
+    whatsapp_bridge=None,
+    tunnel=None,
     clock: Callable[[], float] = time.time,
     background: bool = True,
     llm_factory: Optional[Callable[[Settings], tuple]] = None,
@@ -241,13 +244,23 @@ def create_app(
     alert_prefs = PrefsStore(db, "alerts.", AlertPrefs(cooldown_seconds=min(COOLDOWN_MAX_S, max(COOLDOWN_MIN_S, settings.notify_cooldown_s))))
     camera_prefs = PrefsStore(db, "camera.", CameraPrefs())
     def homeowner() -> dict:
-        """Name, phone and email from the homeowner profile (Settings); .env values are the fallback for older installs."""
+        """Name and phone from the homeowner profile (Settings); the .env value is the fallback for older installs."""
         saved = db.get_settings()
-        return {"name": saved.get("profile.name") or "", "phone": saved.get("profile.phone") or settings.homeowner_phone or "",
-                "email": saved.get("profile.email") or settings.homeowner_email or ""}
+        return {"name": saved.get("profile.name") or "", "phone": saved.get("profile.phone") or settings.homeowner_phone or ""}
 
-    notifier = Notifier(settings, db, events, transport=notifier_transport, clock=clock, prefs=alert_prefs.get, mailer=mailer, recipient=homeowner,
-                        **({"whatsapp_transport": whatsapp_transport} if whatsapp_transport is not None else {}))
+    # WhatsApp through the homeowner's own account (linked device, backend/whatsapp_bridge); tests pass a test double
+    if whatsapp_bridge is not None:
+        whatsapp = whatsapp_bridge
+    elif settings.whatsapp_enabled:
+        whatsapp = WhatsAppBridge(settings.data_dir, node=settings.whatsapp_node, chrome=settings.whatsapp_chrome)
+    else:
+        whatsapp = NoWhatsApp()
+    # public https address for the approval links: a Cloudflare quick tunnel (SHS_TUNNEL=quick) unless SHS_PUBLIC_BASE_URL is set
+    if tunnel is None and settings.tunnel == "quick" and not settings.public_base_url:
+        tunnel = QuickTunnel(*backend_port())
+    approvals = ApprovalLinks(db, settings.data_dir, clock=clock)
+    notifier = Notifier(settings, db, events, transport=notifier_transport, clock=clock, prefs=alert_prefs.get, recipient=homeowner,
+                        whatsapp=whatsapp, approvals=approvals)
     events.add_listener(notifier.on_event)
     # advisory only: reads recorded decisions/events and logs security_alert events; it has no access to the door
     analyzer = SecurityAnalyzer(db, events, settings.policy, clock=clock)
@@ -258,6 +271,9 @@ def create_app(
     llm, llm_reason = make_llm(settings)
     intel = IntelService(settings, db, events, notifier, llm=llm, llm_reason=llm_reason, clock=clock)
     events.add_listener(intel.on_event)
+    from .vision.tracker import continue_track_ids_after
+
+    continue_track_ids_after(db.one("SELECT MAX(track_id) AS n FROM access_decisions")["n"] or 0)
     camera = CameraService(vision, gallery, engine, events, db, settings.snapshots_dir, clock=clock)
     # visitor requests and guests: homeowner approval, consent (no one-time codes). It hands evidence to AccessEngine,
     # which decides; it has no reference to the door.
@@ -345,6 +361,11 @@ def create_app(
         log.info("notifications: %s", ", ".join(k for k, v in ch.items() if v) or "not configured")
         log.info("loading face recognition models...")
         cleanup_snapshots()
+        if tunnel is not None:
+            await run_in_threadpool(tunnel.start)
+        if settings.whatsapp_enabled and getattr(whatsapp, "has_session", False):
+            # linked before: reconnect in the background (WhatsApp Web takes a while to open)
+            threading.Thread(target=whatsapp.start, name="whatsapp-start", daemon=True).start()
         notifier.start()
         intel.start()
         if background:
@@ -357,6 +378,9 @@ def create_app(
             task.cancel()
         notifier.stop()
         intel.stop()
+        await run_in_threadpool(whatsapp.stop)
+        if tunnel is not None:
+            await run_in_threadpool(tunnel.stop)
 
     async def _housekeeping():
         last_cleanup = time.time()
@@ -382,7 +406,7 @@ def create_app(
     app.state.analyzer = analyzer
     app.state.intel = intel
     app.state.visitors = visitors
-    app.state.smtp_check = None  # tests replace the SMTP login check
+    app.state.whatsapp, app.state.approvals, app.state.tunnel = whatsapp, approvals, tunnel
     app.state.alert_prefs, app.state.camera_prefs = alert_prefs, camera_prefs
     app.add_middleware(
         CORSMiddleware, allow_origins=list(settings.allowed_origins), allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
@@ -483,7 +507,8 @@ def create_app(
     def _via_public_address(conn) -> bool:
         """A request that arrived through the public https address (e.g. a tunnel running on this laptop) comes from
         the internet even though the tunnel connects from 127.0.0.1: never treat it as this computer."""
-        if public_host and (conn.headers.get("host") or "").split(":")[0].lower() == public_host.lower():
+        host = (conn.headers.get("host") or "").split(":")[0].lower()
+        if public_host and host == public_host.lower() or host.endswith(".trycloudflare.com"):
             return True
         # a tunnel or reverse proxy on this laptop may rewrite Host; it still adds forwarding headers, a browser never does
         return any(conn.headers.get(h) for h in ("x-forwarded-for", "forwarded", "cf-connecting-ip", "x-real-ip", "true-client-ip"))
@@ -1602,7 +1627,7 @@ def create_app(
         door.lock(f"manual lock by homeowner{': ' + body.reason if body and body.reason else ''}")
         return door.snapshot()
 
-    # ------------------------------------------------------------ notifications (MSG91 SMS + Email + WhatsApp Cloud API)
+    # ------------------------------------------------------------ notifications (WhatsApp linked device + MSG91 SMS backup)
     @app.post("/api/notifications/msg91-dlr/{token}")
     async def msg91_dlr(token: str, request: Request):
         """MSG91 delivery reports. MSG91 does not sign webhooks, so the URL carries a long random secret (MSG91_WEBHOOK_TOKEN);
@@ -1620,44 +1645,12 @@ def create_app(
         await run_in_threadpool(notifier.handle_dlr, payload)
         return {"ok": True}
 
-    def _wa_token_ok(token: str) -> bool:
-        return bool(settings.whatsapp_webhook_token) and hmac.compare_digest(token.encode(), settings.whatsapp_webhook_token.encode())
-
-    @app.get("/api/notifications/whatsapp-webhook/{token}")
-    def whatsapp_verify(token: str, request: Request):
-        """Meta's webhook check (App Dashboard > WhatsApp > Configuration): echo hub.challenge when the verify token matches.
-        The verify token is the same secret as in the URL."""
-        q = request.query_params
-        if not _wa_token_ok(token) or q.get("hub.mode") != "subscribe" or not hmac.compare_digest(
-                (q.get("hub.verify_token") or "").encode(), settings.whatsapp_webhook_token.encode()):
-            raise HTTPException(404, "not found")
-        return Response(content=(q.get("hub.challenge") or "")[:200], media_type="text/plain")
-
-    @app.post("/api/notifications/whatsapp-webhook/{token}")
-    async def whatsapp_status(token: str, request: Request):
-        """WhatsApp message statuses (sent / delivered / read / failed). The URL carries a long random secret; with
-        WHATSAPP_APP_SECRET set, Meta's X-Hub-Signature-256 must match too. The body is never logged."""
-        if not _wa_token_ok(token):
-            raise HTTPException(404, "not found")
-        raw = await request.body()
-        if len(raw) > 500_000:
-            raise HTTPException(413, "too large")
-        if settings.whatsapp_app_secret:
-            from .providers import whatsapp_signature_ok
-
-            if not whatsapp_signature_ok(settings.whatsapp_app_secret, raw, request.headers.get("x-hub-signature-256")):
-                raise HTTPException(403, "bad signature")
-        await run_in_threadpool(notifier.handle_whatsapp, raw)
-        return {"ok": True}
-
     # ---- provider set-up (administrator). Secrets are write-only: never returned, logged or put in an event.
     _TOKENISH = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
-    _HOSTNAME = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
-    _EMAIL = re.compile(r"^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+$")
 
     def _provider_state(ch: str) -> str:
-        """not_connected | ready (saved, not tried yet) | ok (last message submitted) | error (last message refused)."""
-        ready = {"sms": notifier.sms_provider_ready, "email": notifier.email_provider_ready, "whatsapp": notifier.whatsapp_provider_ready}[ch]
+        """not_connected | ready (set up, not tried yet) | ok (last message submitted) | error (last message refused)."""
+        ready = {"sms": notifier.sms_provider_ready, "whatsapp": notifier.whatsapp_provider_ready}[ch]
         if not ready:
             return "not_connected"
         r = db.one("SELECT status FROM notifications WHERE channel = ? AND status IN ('submitted','delivered','failed') ORDER BY id DESC LIMIT 1", (ch,))
@@ -1665,27 +1658,47 @@ def create_app(
 
     def _notify_status() -> dict:
         who = notifier._who()
-        return {"sms_service": notifier.sms_provider_ready, "email_service": notifier.email_provider_ready,
-                "phone": bool(who["phone"]), "email": bool(who["email"]), "sms": notifier.sms_configured, "email_ready": notifier.email_configured,
-                "method": notifier.method(), "ready": notifier.ready(),
-                "sms_state": _provider_state("sms"), "email_state": _provider_state("email"),
+        wa = whatsapp.status()
+        return {"phone": bool(who["phone"]), "method": notifier.method(), "ready": notifier.ready(),
+                "sms_service": notifier.sms_provider_ready, "sms": notifier.sms_configured, "sms_on": notifier.sms_on(),
+                "sms_state": _provider_state("sms"),
                 "whatsapp_service": notifier.whatsapp_provider_ready, "whatsapp_ready": notifier.whatsapp_configured,
-                "whatsapp_on": notifier.whatsapp_on(), "whatsapp_state": _provider_state("whatsapp")}
+                "whatsapp_on": notifier.whatsapp_on(), "whatsapp_state": _provider_state("whatsapp"), "whatsapp_link": wa.get("state")}
+
+    def public_url() -> str | None:
+        """The https address for approval links: SHS_PUBLIC_BASE_URL, else the quick tunnel's address while it runs."""
+        if settings.public_base_url:
+            return settings.public_base_url
+        return tunnel.url if tunnel is not None else None
+
+    notifier.public_url = public_url
+
+    def _tunnel_view() -> dict:
+        if settings.public_base_url:
+            return {"mode": "fixed", "url": settings.public_base_url, "problem": None, "running": True}
+        if tunnel is None:
+            return {"mode": "off", "url": None, "problem": None, "running": False}
+        return tunnel.status()
+
+    def _whatsapp_view() -> dict:
+        st = whatsapp.status()
+        me = st.get("me") or None
+        return {"state": st.get("state"), "qr": st.get("qr") if st.get("state") == "qr" else None,
+                # the linked account's number, partly hidden (it is shown to the administrator only)
+                "linked_number": mask_phone("+" + str(me)) if me else None, "error": st.get("error"), "since": st.get("since"),
+                "session": bool(st.get("session")), "test_double": bool(st.get("test_double")), "enabled": settings.whatsapp_enabled}
 
     def _notify_view() -> dict:
         s = settings
         return {
             "status": _notify_status(), "missing": notifier.missing(),
+            "whatsapp": _whatsapp_view(),
             "msg91": {"authkey_set": bool(s.msg91_authkey), "template_id": s.msg91_template_id, "sender": s.msg91_sender},
-            "smtp": {"host": s.smtp_host, "port": s.smtp_port, "user": s.smtp_user, "password_set": bool(s.smtp_password), "from": s.smtp_from,
-                     "security": s.smtp_security},
-            "whatsapp": {"token_set": bool(s.whatsapp_token), "phone_number_id": s.whatsapp_phone_number_id, "template": s.whatsapp_template,
-                         "language": s.whatsapp_language, "api_version": s.whatsapp_api_version, "app_secret_set": bool(s.whatsapp_app_secret),
-                         # webhook URL and verify token are secrets: only the administrator's view shows them
-                         "webhook_url": notifier.whatsapp_callback_url(), "verify_token": s.whatsapp_webhook_token if notifier.whatsapp_callback_url() else None},
-            "webhook": {"url_ready": bool(notifier.callback_url()), "public_base_url_set": bool(s.public_base_url),
+            "webhook": {"url_ready": bool(notifier.callback_url()), "public_base_url_set": bool(public_url()),
                         # the URL holds the secret token: only the administrator's view shows it, never a log or event
                         "url": notifier.callback_url()},
+            "public": _tunnel_view(),
+            "hold_timeout_s": s.policy.hold_timeout_s,
             "persisted_to": ".env" if s.env_file else None,
             "latest_error": notifier.latest_error(), "last_delivery": notifier.last_delivery(),
         }
@@ -1695,65 +1708,33 @@ def create_app(
         return _notify_view()
 
     ENV_NAMES = {"msg91_authkey": "MSG91_AUTHKEY", "msg91_template_id": "MSG91_TEMPLATE_ID",
-                 "msg91_sender": "MSG91_SENDER", "msg91_webhook_token": "MSG91_WEBHOOK_TOKEN", "smtp_host": "SMTP_HOST", "smtp_port": "SMTP_PORT",
-                 "smtp_user": "SMTP_USER", "smtp_password": "SMTP_PASSWORD", "smtp_from": "SMTP_FROM", "smtp_security": "SMTP_SECURITY",
-                 "whatsapp_token": "WHATSAPP_TOKEN", "whatsapp_phone_number_id": "WHATSAPP_PHONE_NUMBER_ID", "whatsapp_template": "WHATSAPP_TEMPLATE",
-                 "whatsapp_language": "WHATSAPP_LANGUAGE", "whatsapp_api_version": "WHATSAPP_API_VERSION",
-                 "whatsapp_webhook_token": "WHATSAPP_WEBHOOK_TOKEN", "whatsapp_app_secret": "WHATSAPP_APP_SECRET"}
-    WA_DEFAULTS = {"whatsapp_template": "hello_world", "whatsapp_language": "en_US", "whatsapp_api_version": "v26.0"}
+                 "msg91_sender": "MSG91_SENDER", "msg91_webhook_token": "MSG91_WEBHOOK_TOKEN"}
 
     @app.put("/api/notifications/config", dependencies=[Depends(require_admin)])
     def set_notify_config(body: dict):
-        """Connect Service: MSG91 and SMTP values, saved to backend/.env (git-ignored) and applied at once.
+        """SMS backup: MSG91 values, saved to backend/.env (git-ignored) and applied at once.
         Omitted or null = keep, "" = clear. Each value must be one line (no .env injection)."""
         nonlocal settings
-        if not isinstance(body, dict) or set(body) - set(ENV_NAMES) - {"generate_webhook_token"} or "msg91_webhook_token" in body \
-                or "whatsapp_webhook_token" in body:
+        if not isinstance(body, dict) or set(body) - set(ENV_NAMES) - {"generate_webhook_token"} or "msg91_webhook_token" in body:
             raise HTTPException(422, "unknown field")
         new: dict = {}
         for k, v in body.items():
             if k == "generate_webhook_token" or v is None:
                 continue
-            if k == "smtp_port":
-                if isinstance(v, bool) or not isinstance(v, int) or not 1 <= v <= 65535:
-                    raise HTTPException(422, "SMTP port must be a number from 1 to 65535")
-                new[k] = v
-                continue
-            if not isinstance(v, str) or len(v) > (600 if k == "whatsapp_token" else 200) or any(c in v for c in "\r\n\0"):
+            if not isinstance(v, str) or len(v) > 200 or any(c in v for c in "\r\n\0"):
                 raise HTTPException(422, f"{k} must be one line of text")
-            v = v.strip() if k != "smtp_password" else v
+            v = v.strip()
             bad = {"msg91_authkey": lambda x: not _TOKENISH.match(x), "msg91_template_id": lambda x: not re.fullmatch(r"[A-Za-z0-9]{6,40}", x),
-                   "msg91_sender": lambda x: not re.fullmatch(r"[A-Za-z]{6}", x), "smtp_host": lambda x: not _HOSTNAME.match(x),
-                   "smtp_user": lambda x: len(x) > 120 or " " in x, "smtp_from": lambda x: not _EMAIL.match(x),
-                   "smtp_security": lambda x: x not in ("starttls", "ssl", "none"), "smtp_password": lambda x: " #" in x or len(x) > 120,
-                   "whatsapp_token": lambda x: not re.fullmatch(r"[A-Za-z0-9_.|-]{20,600}", x),
-                   "whatsapp_phone_number_id": lambda x: not re.fullmatch(r"\d{6,25}", x),
-                   "whatsapp_template": lambda x: not re.fullmatch(r"[a-z0-9_]{1,512}", x),
-                   "whatsapp_language": lambda x: not re.fullmatch(r"[a-z]{2,3}(_[A-Z]{2})?", x),
-                   "whatsapp_api_version": lambda x: not re.fullmatch(r"v\d{1,2}\.\d", x),
-                   "whatsapp_app_secret": lambda x: not re.fullmatch(r"[A-Fa-f0-9]{16,64}", x)}
+                   "msg91_sender": lambda x: not re.fullmatch(r"[A-Za-z]{6}", x)}
             if v and bad[k](v):
                 raise HTTPException(422, {"msg91_authkey": "The MSG91 auth key looks wrong (copy it from MSG91 panel > Authkey)",
                                           "msg91_template_id": "The template ID looks wrong (MSG91 panel > SMS > Templates)",
-                                          "msg91_sender": "The sender ID must be 6 letters", "smtp_host": "Enter a mail server name, e.g. smtp.gmail.com",
-                                          "smtp_user": "Enter the SMTP user name without spaces", "smtp_from": "Enter a valid sender email address",
-                                          "smtp_security": "Security must be starttls, ssl or none",
-                                          "smtp_password": "The password cannot contain ' #' or be longer than 120 characters",
-                                          "whatsapp_token": "The WhatsApp access token looks wrong (copy it from WhatsApp > API Setup, no spaces)",
-                                          "whatsapp_phone_number_id": "The phone number ID is the long number under 'Phone number ID' in WhatsApp > API Setup (not the phone number)",
-                                          "whatsapp_template": "The template name is lower case letters, digits and _ (e.g. hello_world)",
-                                          "whatsapp_language": "The language code looks like en_US or en",
-                                          "whatsapp_api_version": "The API version looks like v26.0",
-                                          "whatsapp_app_secret": "The app secret is the hex value in App settings > Basic > App secret"}[k])
-            new[k] = v or ("starttls" if k == "smtp_security" else WA_DEFAULTS.get(k))
+                                          "msg91_sender": "The sender ID must be 6 letters"}[k])
+            new[k] = v or None
         if new.get("msg91_authkey") and not settings.msg91_webhook_token or body.get("generate_webhook_token"):
             import secrets as _secrets
 
             new["msg91_webhook_token"] = _secrets.token_urlsafe(24)
-        if new.get("whatsapp_token") and not settings.whatsapp_webhook_token or body.get("generate_webhook_token") and settings.whatsapp_token:
-            import secrets as _secrets
-
-            new["whatsapp_webhook_token"] = _secrets.token_urlsafe(24)
         updated = replace(settings, **new)
         if settings.env_file and new:
             values = {ENV_NAMES[f]: ("" if getattr(updated, f) is None else str(getattr(updated, f))) for f in new}
@@ -1771,35 +1752,126 @@ def create_app(
         notifier.s = updated
         visitors.s = updated
         events.emit("settings", "info", "Notification service settings changed: "
-                    + ", ".join(sorted(k for k in new if k not in ("msg91_webhook_token", "whatsapp_webhook_token"))),
+                    + ", ".join(sorted(k for k in new if k != "msg91_webhook_token")),
                     data={"key": "notifications", "fields": sorted(new)})  # names only, never values
         return _notify_view()
 
-    @app.post("/api/notifications/check-email", dependencies=[Depends(require_admin)])
-    def check_email():
-        """Connect to the SMTP server and log in, without sending anything."""
-        if not notifier.email_provider_ready:
-            return {"ok": False, "detail": "Email service not connected"}
-        from .providers import smtp_check
+    # ---- WhatsApp: your own account as a linked device (Settings > WhatsApp). The QR code is shown to the administrator only.
+    @app.get("/api/notifications/whatsapp", dependencies=[Depends(require_admin)])
+    def whatsapp_state():
+        return _whatsapp_view()
 
-        try:
-            (app.state.smtp_check or smtp_check)(settings)
-        except Exception as e:  # noqa: BLE001
-            import smtplib
+    @app.post("/api/notifications/whatsapp/connect", dependencies=[Depends(require_admin)])
+    async def whatsapp_connect():
+        """Start WhatsApp Web; when no session is saved it shows a QR code to scan (WhatsApp > Linked devices > Link a device)."""
+        if not settings.whatsapp_enabled:
+            raise HTTPException(409, "WhatsApp is turned off (SHS_WHATSAPP=0 in backend/.env)")
+        await run_in_threadpool(whatsapp.start)
+        events.emit("settings", "info", "WhatsApp: connecting (linked device)", data={"key": "whatsapp", "action": "connect"})
+        return _whatsapp_view()
 
-            detail = ("the mail server rejected the user name or password" if isinstance(e, smtplib.SMTPAuthenticationError)
-                      else f"the mail server could not be reached or refused the connection ({type(e).__name__})")
-            return {"ok": False, "detail": detail}
-        return {"ok": True, "detail": "connected and logged in (nothing was sent)"}
+    @app.post("/api/notifications/whatsapp/reconnect", dependencies=[Depends(require_admin)])
+    async def whatsapp_reconnect():
+        """Restart WhatsApp Web with the saved session (no new QR code unless WhatsApp ended the link)."""
+        if not settings.whatsapp_enabled:
+            raise HTTPException(409, "WhatsApp is turned off (SHS_WHATSAPP=0 in backend/.env)")
+        await run_in_threadpool(whatsapp.restart)
+        events.emit("settings", "info", "WhatsApp: reconnecting", data={"key": "whatsapp", "action": "reconnect"})
+        return _whatsapp_view()
+
+    @app.post("/api/notifications/whatsapp/disconnect", dependencies=[Depends(require_admin)])
+    async def whatsapp_disconnect():
+        """Unlink this computer from your WhatsApp and delete the saved session. Alerts then go by SMS only."""
+        await run_in_threadpool(whatsapp.logout)
+        events.emit("settings", "warning", "WhatsApp disconnected: this computer was unlinked and its session deleted",
+                    data={"key": "whatsapp", "action": "disconnect"})
+        return _whatsapp_view()
 
     @app.post("/api/notifications/test", dependencies=[Depends(require_admin)])
-    def notification_test(channel: Optional[str] = Query(None, pattern="^(sms|email|whatsapp)$")):
-        """Send Test Message: one message on each chosen channel (or `channel`). Reports only what the provider confirmed."""
+    def notification_test(channel: Optional[str] = Query(None, pattern="^(whatsapp|sms)$")):
+        """Send test: one message on each chosen channel (or `channel`). Reports only what the provider confirmed."""
         return {**notifier.send_test(channel), "status": _notify_status()}
 
     @app.get("/api/notifications/history", dependencies=[Depends(require_admin)])
     def notification_history(limit: int = Query(30, ge=1, le=200)):
         return {"items": notifier.history(limit), "latest_error": notifier.latest_error()}
+
+    # ---- approval links (from the WhatsApp alert). The link only opens this page; the administrator token is still
+    # required (require_admin), and AccessEngine makes the decision exactly as for Live Monitoring's Approve / Reject.
+    def _approval(token: str) -> tuple[dict, dict]:
+        try:
+            link = approvals.check(token)
+        except ApprovalError as e:
+            raise HTTPException(e.status, e.message)
+        hold = db.one("SELECT * FROM access_decisions WHERE id = ?", (link["hold_id"],))
+        if hold is None:
+            raise HTTPException(404, "this visitor request no longer exists")
+        return link, hold
+
+    def _hold_event(hold_id: int) -> dict | None:
+        r = db.one("SELECT id FROM events WHERE type = 'access_decision' AND decision_id = ? ORDER BY id LIMIT 1", (hold_id,))
+        return notifier._event(r["id"]) if r else None
+
+    def _approval_view(hold: dict) -> dict:
+        remaining = max(0.0, hold["created_at"] + settings.policy.hold_timeout_s - clock())
+        state = hold["hold_state"]
+        final = db.one("SELECT outcome, actor, created_at FROM access_decisions WHERE parent_id = ? ORDER BY id DESC LIMIT 1", (hold["id"],))
+        if state == "pending" and remaining <= 0:
+            state = "expired"
+        return {"hold_id": hold["id"], "created_at": hold["created_at"], "camera_id": hold["camera_id"], "visitor": "Unknown",
+                "state": state, "remaining_s": round(remaining), "timeout_s": settings.policy.hold_timeout_s,
+                "result": dict(final) if final else None, "has_photo": True, "door": door.snapshot()}
+
+    @app.get("/api/approvals/{token}", dependencies=[Depends(require_admin)])
+    def approval_get(token: str = Path(max_length=200)):
+        try:
+            _link, hold = _approval(token)
+        except HTTPException as e:
+            if e.status_code == 409:  # already used: still show what happened
+                parts = token.split(".")
+                hold = db.one("SELECT * FROM access_decisions WHERE id = ?", (int(parts[0]),)) if parts[0].isdigit() else None
+                if hold is not None:
+                    return {**_approval_view(hold), "used": True, "detail": e.detail}
+            raise
+        ev = _hold_event(hold["id"])
+        return {**_approval_view(hold), "used": False, "has_photo": bool(ev and notifier.visitor_photo(ev))}
+
+    @app.get("/api/approvals/{token}/photo", dependencies=[Depends(require_admin)])
+    def approval_photo(token: str = Path(max_length=200)):
+        try:
+            _link, hold = _approval(token)
+        except HTTPException as e:
+            if e.status_code != 409:
+                raise
+            parts = token.split(".")
+            hold = db.one("SELECT * FROM access_decisions WHERE id = ?", (int(parts[0]),)) if parts[0].isdigit() else None
+            if hold is None:
+                raise
+        ev = _hold_event(hold["id"])
+        data = notifier.visitor_photo(ev) if ev else None
+        if not data:
+            raise HTTPException(404, "no photo was saved for this visitor")
+        return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/approvals/{token}", dependencies=[Depends(require_admin)])
+    def approval_decide(body: ApprovalAction, request: Request, token: str = Path(max_length=200)):
+        """Approve or reject the waiting visitor. The link is used up by the first decision; AccessEngine decides."""
+        link, hold = _approval(token)
+        actor = "admin (WhatsApp link)"
+        if not approvals.claim(hold["id"], body.action, f"{actor}@{_client(request)}"):
+            raise HTTPException(409, "this approval link was already used")
+        try:
+            decision = engine.resolve_hold(hold["id"], Outcome.ALLOW if body.action == "approve" else Outcome.DENY, actor=actor,
+                                           note="from the WhatsApp approval link")
+        except HoldError as e:
+            msg = str(e)
+            if "expired" in msg or "already" in msg:
+                pass  # the request is over either way: the link stays used
+            else:
+                approvals.unclaim(hold["id"])  # nothing was decided (e.g. manual override off): the link still works for Reject
+            raise HTTPException(409, msg)
+        return {**_approval_view(db.one("SELECT * FROM access_decisions WHERE id = ?", (hold["id"],))), "used": True,
+                "decision": decision.to_dict()}
 
     # ------------------------------------------------------------ websockets
     register_intel(app, intel, require_admin, require_reader, lambda r: f"admin@{_client(r)}")

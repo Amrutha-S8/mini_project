@@ -44,24 +44,29 @@ export function emailError(v: string): string | null {
 /** One short line for the notification status, never claiming more than the provider confirmed. */
 export function serviceText(st: NotifyStatus | undefined): { tone: "ok" | "warn" | "bad"; text: string; connect?: boolean } {
   if (!st) return { tone: "warn", text: "Loading…" };
-  const sms = st.method === "sms" || st.method === "both", mail = st.method === "email" || st.method === "both", wa = !!st.whatsapp_on;
-  if (!sms && !mail && !wa) return { tone: "warn", text: "No channel chosen: pick SMS, Email or WhatsApp." };
-  const need = [...(sms ? [st.sms_service] : []), ...(mail ? [st.email_service] : []), ...(wa ? [!!st.whatsapp_service] : [])];
-  if (need.some((x) => !x)) return { tone: "warn", text: "Notification service needs to be connected.", connect: true };
-  if ((sms || wa) && !st.phone) return { tone: "warn", text: `Add your phone number to receive ${sms ? "SMS" : "WhatsApp"} alerts.` };
-  if (mail && !st.email) return { tone: "warn", text: "Add your email address to receive email alerts." };
-  const states = [...(sms ? [st.sms_state] : []), ...(mail ? [st.email_state] : []), ...(wa ? [st.whatsapp_state ?? "ready"] : [])];
-  if (states.includes("error")) return { tone: "bad", text: "Connected, but the last message was refused. See More settings > Notification service." };
-  if (states.every((x) => x === "ok")) return { tone: "ok", text: "Connected. Alerts will be sent." };
-  return { tone: "ok", text: "Connected. Send a test message to check it." };
+  const wa = st.whatsapp_on, sms = st.sms_on;
+  if (!wa && !sms) return { tone: "warn", text: "No channel is on: turn on WhatsApp or the SMS backup." };
+  if (wa && !st.whatsapp_service) return { tone: "warn", text: "WhatsApp is not linked yet: connect it and scan the QR code.", connect: true };
+  if (sms && !st.sms_service && !wa) return { tone: "warn", text: "The SMS service needs to be connected.", connect: true };
+  if (!st.phone) return { tone: "warn", text: "Add your phone number to receive alerts." };
+  if (wa && st.whatsapp_link !== "ready" && st.whatsapp_link !== "starting" && st.whatsapp_link !== "authenticating")
+    return { tone: "bad", text: "WhatsApp is not connected right now: open WhatsApp below and reconnect it.", connect: true };
+  const states = [...(wa ? [st.whatsapp_state] : []), ...(sms && st.sms_service ? [st.sms_state] : [])];
+  if (states.includes("error")) return { tone: "bad", text: "Connected, but the last message was refused. See the message history." };
+  const backup = sms && !st.sms_service ? " The SMS backup is not set up." : "";
+  if (states.every((x) => x === "ok")) return { tone: backup ? "warn" : "ok", text: "Connected. Alerts will be sent." + backup };
+  return { tone: backup ? "warn" : "ok", text: "Connected. Send a test message to check it." + backup };
 }
 
 /** One line for the most recent message. */
 export function deliveryText(d: DeliveryDto | null, nowMs: number): string {
   if (!d) return "No messages sent yet";
   const when = relative(d.created_at * 1000, nowMs);
-  const ch = d.channel && d.channel !== "none" ? ` (${d.channel === "sms" ? "SMS" : d.channel === "whatsapp" ? "WhatsApp" : "Email"})` : "";
+  const ch = d.channel && d.channel !== "none" ? ` (${d.channel === "sms" ? "SMS" : "WhatsApp"})` : "";
   if (d.status === "delivered") return `Delivered${ch} ${when}`;
+  if (d.status === "sent") return `Sent${ch} ${when}, not delivered to the phone yet`;
+  if (d.status === "read") return `Delivered and read${ch} ${when}`;
+  if (d.status === "skipped") return `Not sent ${when}: the request was already answered`;
   if (d.status === "submitted" || d.status === "accepted") return `Submitted${ch} ${when}, delivery not confirmed yet`;
   if (d.status === "not_configured") return `Not sent ${when}: service not connected`;
   if (d.status === "retrying") return `Pending${ch} ${when}: retrying automatically`;

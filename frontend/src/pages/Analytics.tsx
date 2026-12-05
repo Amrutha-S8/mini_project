@@ -228,7 +228,7 @@ function MonitoringStrip({ data }: { data: AnalyticsDto }) {
       <span title="Manual overrides: the homeowner opened the door by hand (recorded by AccessEngine)">
         <b>Manual overrides</b> <span data-testid="an-manual">{data.manual_overrides}</span>
       </span>
-      <span title="Messages to the homeowner. Delivered only when MSG91 reported it; email is never confirmed as delivered.">
+      <span title="Messages to the homeowner. Delivered only when WhatsApp or MSG91 reported it.">
         <b>Notifications</b> {data.notifications.submitted} submitted · {data.notifications.delivered} delivered ·{" "}
         <span class={data.notifications.failed ? "text-bad" : ""} data-testid="an-notify-failed">{data.notifications.failed}</span> failed
         {data.notifications.not_configured ? ` · ${data.notifications.not_configured} not sent (service not connected)` : ""}

@@ -128,7 +128,7 @@ def test_health_reports_the_database(client):
 def test_summary_contains_no_secrets(settings, clock):
     from dataclasses import replace
 
-    s = replace(settings, homeowner_phone="+919812345678", msg91_authkey="tw-secret-auth-token", smtp_password="smtp-secret-pw", llm_api_key="sk-secret-llm-key")
+    s = replace(settings, homeowner_phone="+919812345678", msg91_authkey="tw-secret-auth-token", llm_api_key="sk-secret-llm-key")
     app = create_app(s, analyzer_factory=lambda x: (FakeAnalyzer(), None), clock=clock, background=False)
     with TestClient(app) as c:
         text = json.dumps(c.get("/api/dashboard/summary").json())

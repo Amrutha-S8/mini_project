@@ -116,7 +116,7 @@ export function eventToActivity(e: EventDto): ActivityItem | null {
   }
 }
 
-const channelName = (c: unknown) => ({ email: "Email", whatsapp: "WhatsApp" } as Record<string, string>)[String(c ?? "").toLowerCase()] ?? "SMS";
+const channelName = (c: unknown) => ({ whatsapp: "WhatsApp" } as Record<string, string>)[String(c ?? "").toLowerCase()] ?? "SMS";
 /** "Alert not delivered by SMS (MSG91 rejected the auth key ...)" -> "MSG91 rejected the auth key ..." */
 function failReason(message: string): string {
   const m = message.match(/\((.*)\)(;.*)?$/);

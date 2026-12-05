@@ -10,7 +10,7 @@ Status as of the final audit, before testing on the Windows laptop.
 | Real model loading (`det_10g.onnx`, `w600k_r50.onnx`) | No models or packages in the sandbox | Steps 6 and 8 (`test_vision_runtime.py`) |
 | Real detection and recognition with the webcam | No camera; only Chromium's fake camera and a scripted test server | Steps 11–14 |
 | Thresholds 0.50 / 0.35 / margin 0.08, blur gate 40 | Never measured on a real camera | Step 13 numbers and step 15 |
-| MSG91 SMS and SMTP email delivery, MSG91 delivery reports | No MSG91 account, mail account or internet; tested against local fakes (request format, statuses, webhook) and the real code without internet (honest failures) | Windows guide K, L, M |
+| Real WhatsApp linking and delivery, Cloudflare tunnel, MSG91 SMS and delivery reports | No WhatsApp, npm registry, Cloudflare, MSG91 account or internet here; tested with the bridge's own test double (real Node process), approval links end to end in Chrome, MSG91 against local fakes and the real code without internet | Windows guide K, L, M |
 | A real language model (Ollama or cloud) | No internet or model in the sandbox; tested with a MOCK OpenAI-compatible server | "Later: AI explanations" in the guide |
 | Neural embeddings for the knowledge base | Same; tested with a mock embedder | Set `SHS_EMBED_MODEL`, then `GET /api/intel/kb/eval` |
 
@@ -29,8 +29,10 @@ Status as of the final audit, before testing on the Windows laptop.
 | One admin token, no user accounts or roles | Everyone with the token is "admin"; the audit log records the device, not a person | Needs a decision (see report) |
 | Liveness: implemented, off by default, simulation-tested only | A photo or screen can still pass until it is switched on; a video replay can pass even then | `scripts/liveness_probe.py` on the laptop |
 | ML: Isolation Forest rejected; z-score finding evaluated on scripted scenarios only | Real-home precision unknown | `scripts/evaluate_anomaly.py --db data/shs.db` after a few weeks |
-| SMS "Delivered" needs MSG91 delivery reports, which need a public https address | Without it an SMS stays "Submitted"; email never reports delivery | `SHS_PUBLIC_BASE_URL` + webhook URL in MSG91 |
-| MSG91 DLT variables are limited to 30 characters | The SMS carries one short line; the email has the full text | DLT rule in India |
+| SMS "Delivered" needs MSG91 delivery reports, which need a public https address | Without it an SMS stays "Submitted" | `SHS_TUNNEL=quick` or `SHS_PUBLIC_BASE_URL` + webhook URL in MSG91 |
+| WhatsApp through a linked device is unofficial | WhatsApp may unlink it or restrict an automated number; WhatsApp Web changes can break whatsapp-web.js until it is updated | Use a second number; update with `npm update` in backend/whatsapp_bridge |
+| The quick tunnel's address changes on every start | Approval links sent before a restart stop working | Named Cloudflare tunnel on your own domain + `SHS_PUBLIC_BASE_URL` |
+| MSG91 DLT variables are limited to 30 characters | The SMS carries one short line; WhatsApp has the photo and the links | DLT rule in India |
 
 ## Fixed in the final audit
 
@@ -47,9 +49,9 @@ packages, safer model download, database indexes, stale files and docs removed o
 |---|---|
 | Notification retries lost on restart | Fixed: `notification_jobs` table (schema v4); queued sends, retries and delivery checks survive restarts |
 | Twilio | Removed: replaced by SMS through MSG91 and email through SMTP (Settings redesign round) |
-| WhatsApp | Added back through Meta's WhatsApp Cloud API (template messages, status webhook). Tested with a fake Cloud API only; a real send needs your Meta app, token and phone number ID |
+| WhatsApp | Through your own WhatsApp account as a linked device (whatsapp-web.js bridge). The Meta Cloud API version and email (SMTP) were removed |
 | MSG91 delivery-report webhook | Implemented (secret URL token, status codes 1 / 2, 9, 16, 17, 25, 26); needs `SHS_PUBLIC_BASE_URL`; REAL TEST PENDING |
-| Real SMS / email delivery | REAL TEST PENDING (Windows guide K, L, M) |
+| Real WhatsApp and SMS delivery | REAL TEST PENDING (Windows guide K, L, M) |
 | Spline scene | PENDING (not supplied) — `docs/3d-integration.md` |
 | Admin accounts / roles | NOT IMPLEMENTED (single shared token; review in `docs/architecture.md`) |
 
@@ -58,7 +60,7 @@ packages, safer model download, database indexes, stale files and docs removed o
 | Item | Status |
 |---|---|
 | Real webcam, real face registration and recognition on Windows | NOT VERIFIED here (no camera, no OpenCV / ONNX Runtime for Python in the sandbox). Models verified on sample photos with ONNX Runtime for Node (`docs/recognition.md`) |
-| Real MSG91 SMS / SMTP email / MSG91 delivery reports | EXTERNALLY BLOCKED: needs your MSG91 account (DLT template), a mail account and internet |
+| Real WhatsApp / MSG91 SMS / MSG91 delivery reports | EXTERNALLY BLOCKED: needs your WhatsApp, Node.js packages, cloudflared, your MSG91 account (DLT template) and internet |
 | `start-windows.bat` / `stop-windows.bat` on Windows | NOT RUN on Windows; `scripts/local_app.py` (address, already-running, other program on the port) tested on Linux |
 | Dashboard live picture | Shows the frames the backend receives while Live Monitoring runs (in another tab or window); the Dashboard does not open the camera itself |
 | Signed public snapshot links (`/api/media/snapshot`) | Removed: nothing creates them since WhatsApp was removed |

@@ -375,7 +375,7 @@ const EMPTY_TEXT: Record<SecurityCategory, string> = {
   access: "No access decisions recorded in this period.",
   suspicious: "No suspicious activity recorded in this period.",
   alerts: "No alerts in this period.",
-  notifications: "No SMS or email notifications in this period.",
+  notifications: "No WhatsApp or SMS notifications in this period.",
   guests: "No visitor requests or guest activity in this period.",
 };
 

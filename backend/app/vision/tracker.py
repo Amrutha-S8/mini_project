@@ -53,6 +53,15 @@ def _next_track_id() -> int:
         return next(_track_ids)
 
 
+def continue_track_ids_after(last: int) -> None:
+    """At start: continue after the highest track id already stored, so a restart never reuses one. (A reused id made
+    AccessEngine treat a new visitor as the person whose request was answered before the restart: no new request.)"""
+    global _track_ids
+    with _track_lock:
+        nxt = next(_track_ids)
+        _track_ids = itertools.count(max(nxt, int(last or 0) + 1))
+
+
 class IouTracker:
     def __init__(self, iou_threshold: float = 0.3, max_age_s: float = 1.5, max_centre_shift: float = 0.6):
         self.iou_threshold = iou_threshold

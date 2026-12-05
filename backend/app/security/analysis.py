@@ -375,7 +375,7 @@ class SecurityAnalyzer:
         return [self._finding(
             "hold_expired", "low", "HOLD requests not answered",
             f"{len(expired)} HOLD request(s) were not answered within {self.ap.hold_timeout_s:.0f} s, so AccessEngine denied them.",
-            "Turn on SMS / email alerts so you can answer HOLD requests in time.",
+            "Turn on WhatsApp / SMS alerts so you can answer HOLD requests in time.",
             [f"{len(expired)} HOLD(s) expired", "Denied automatically"], expired)]
 
     def _manual_overrides(self, roots: list[dict]) -> list[dict]:
@@ -438,8 +438,8 @@ class SecurityAnalyzer:
                 key=failed[0]["id"]))
         if missing:
             out.append(self._finding(
-                "notification_not_configured", "low", "SMS / email alerts are not set up",
-                f"{len(missing)} alert(s) were not sent because SMS / email is not configured.",
+                "notification_not_configured", "low", "WhatsApp / SMS alerts are not set up",
+                f"{len(missing)} alert(s) were not sent because WhatsApp / SMS is not configured.",
                 "Connect the notification service in Settings so alerts reach your phone.",
                 [f"{len(missing)} alert(s) not sent"], missing, event_ids=[e["id"] for e in missing], key=missing[0]["id"]))
         return out
