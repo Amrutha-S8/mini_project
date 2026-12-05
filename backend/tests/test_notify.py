@@ -111,7 +111,7 @@ def test_not_configured_is_recorded_and_nothing_is_sent(settings, clock):
     n.drain()
     assert t.calls == [] and db.one("SELECT status FROM notifications")["status"] == "not_configured"
     assert any(e["type"] == "notification_not_configured" for e in ev.list())
-    assert n.channels() == {"sms": False, "email": False} and "MSG91 auth key" in n.missing()["sms"]
+    assert n.channels() == {"sms": False, "email": False, "whatsapp": False} and "MSG91 auth key" in n.missing()["sms"]
 
 
 # ---------------------------------------------------------------- methods: SMS, Email, SMS + Email
@@ -137,9 +137,9 @@ def test_both_sends_one_message_per_channel(settings, clock):
 
 def test_sms_and_email_are_independent(settings, clock):
     _, _, n = make(settings, clock, who={"name": "", "phone": "", "email": "a@b.co"})
-    assert n.channels() == {"sms": False, "email": True}
+    assert n.channels() == {"sms": False, "email": True, "whatsapp": False}
     _, _, n = make(settings, clock, who={"name": "", "phone": "+919812345678", "email": ""})
-    assert n.channels() == {"sms": True, "email": False}
+    assert n.channels() == {"sms": True, "email": False, "whatsapp": False}
 
 
 # ---------------------------------------------------------------- statuses: submitted is not delivered

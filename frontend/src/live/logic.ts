@@ -100,7 +100,7 @@ export function eventToActivity(e: EventDto): ActivityItem | null {
     case "door_state":
       return item(`Door ${String(d.state ?? "").toLowerCase() || "state changed"} (virtual)`, d.state === "UNLOCKED" ? "ok" : "info");
     case "notification_sent": // only sent for a delivery the provider confirmed
-      return item(`Alert delivered by ${channelName(d.channel)} (confirmed by MSG91)`, "ok");
+      return item(`Alert delivered by ${channelName(d.channel)} (confirmed by ${channelName(d.channel) === "WhatsApp" ? "WhatsApp" : "MSG91"})`, "ok");
     case "notification_accepted": // the provider accepted it; delivery is not confirmed (yet)
       return item(`Alert submitted by ${channelName(d.channel)}: delivery not confirmed yet`, "info");
     case "notification_failed":
@@ -116,7 +116,7 @@ export function eventToActivity(e: EventDto): ActivityItem | null {
   }
 }
 
-const channelName = (c: unknown) => (String(c ?? "").toLowerCase() === "email" ? "Email" : "SMS");
+const channelName = (c: unknown) => ({ email: "Email", whatsapp: "WhatsApp" } as Record<string, string>)[String(c ?? "").toLowerCase()] ?? "SMS";
 /** "Alert not delivered by SMS (MSG91 rejected the auth key ...)" -> "MSG91 rejected the auth key ..." */
 function failReason(message: string): string {
   const m = message.match(/\((.*)\)(;.*)?$/);

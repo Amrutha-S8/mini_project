@@ -114,6 +114,14 @@ class Settings:
     smtp_password: str | None = None
     smtp_from: str | None = None
     smtp_security: str = "starttls"  # starttls | ssl | none
+    # WhatsApp: Meta WhatsApp Cloud API (graph.facebook.com/<version>/<phone number id>/messages). The token stays in .env only.
+    whatsapp_token: str | None = None  # access token (Meta's test token expires within about a day; use a system user token)
+    whatsapp_phone_number_id: str | None = None  # the sending number's ID (WhatsApp > API Setup), not the phone number itself
+    whatsapp_template: str = "hello_world"  # approved template; any other template gets the body variables {{1}} name, {{2}} alert, {{3}} time
+    whatsapp_language: str = "en_US"  # the template's language code
+    whatsapp_api_version: str = "v26.0"
+    whatsapp_webhook_token: str | None = None  # secret part of the status webhook URL and its verify token (generated on save)
+    whatsapp_app_secret: str | None = None  # optional: when set, status webhooks must carry Meta's X-Hub-Signature-256
     # recipients when the homeowner profile has none (older installs kept them in .env)
     homeowner_phone: str | None = None
     homeowner_email: str | None = None
@@ -210,6 +218,13 @@ def load_settings() -> Settings:
         smtp_password=os.environ.get("SMTP_PASSWORD") or None,
         smtp_from=(os.environ.get("SMTP_FROM") or "").strip() or None,
         smtp_security=_security(os.environ.get("SMTP_SECURITY")),
+        whatsapp_token=(os.environ.get("WHATSAPP_TOKEN") or "").strip() or None,
+        whatsapp_phone_number_id=(os.environ.get("WHATSAPP_PHONE_NUMBER_ID") or "").strip() or None,
+        whatsapp_template=(os.environ.get("WHATSAPP_TEMPLATE") or "").strip() or "hello_world",
+        whatsapp_language=(os.environ.get("WHATSAPP_LANGUAGE") or "").strip() or "en_US",
+        whatsapp_api_version=(os.environ.get("WHATSAPP_API_VERSION") or "").strip() or "v26.0",
+        whatsapp_webhook_token=(os.environ.get("WHATSAPP_WEBHOOK_TOKEN") or "").strip() or None,
+        whatsapp_app_secret=(os.environ.get("WHATSAPP_APP_SECRET") or "").strip() or None,
         homeowner_phone=os.environ.get("HOMEOWNER_PHONE") or None,
         homeowner_email=(os.environ.get("HOMEOWNER_EMAIL") or "").strip() or None,
         env_file=BACKEND_ROOT / ".env",

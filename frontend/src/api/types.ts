@@ -374,6 +374,7 @@ export type AlertLevel = "off" | "high" | "medium";
 export interface AlertPrefsDto {
   alerts_enabled: boolean;
   method: NotifyMethod;
+  whatsapp?: boolean;
   notify_repeated_failures: boolean;
   notify_unknown_person: boolean;
   notify_hold: boolean;
@@ -652,9 +653,9 @@ export interface ApproveResult {
   entry_error: string | null;
 }
 
-/* ---------------------------------------------------------------- Notifications: MSG91 SMS + Email */
+/* ---------------------------------------------------------------- Notifications: MSG91 SMS + Email + WhatsApp (Meta Cloud API) */
 
-export type NotifyMethod = "sms" | "email" | "both";
+export type NotifyMethod = "sms" | "email" | "both" | "none";
 export type ProviderState = "not_connected" | "ready" | "ok" | "error";
 
 export interface NotifyStatus {
@@ -668,15 +669,21 @@ export interface NotifyStatus {
   ready: boolean;
   sms_state: ProviderState;
   email_state: ProviderState;
+  whatsapp_service?: boolean;
+  whatsapp_ready?: boolean;
+  whatsapp_on?: boolean;
+  whatsapp_state?: ProviderState;
 }
 
 export interface NotifyRecord { created_at: number; channel: string; status: string; detail: string | null }
 
 export interface NotifyConfigDto {
   status: NotifyStatus;
-  missing: { sms: string[]; email: string[] };
+  missing: { sms: string[]; email: string[]; whatsapp?: string[] };
   msg91: { authkey_set: boolean; template_id: string | null; otp_template_id: string | null; sender: string | null };
   smtp: { host: string | null; port: number; user: string | null; password_set: boolean; from: string | null; security: "starttls" | "ssl" | "none" };
+  whatsapp?: { token_set: boolean; phone_number_id: string | null; template: string; language: string; api_version: string;
+    app_secret_set: boolean; webhook_url: string | null; verify_token: string | null };
   webhook: { url_ready: boolean; public_base_url_set: boolean; url: string | null };
   persisted_to: string | null;
   latest_error: NotifyRecord | null;

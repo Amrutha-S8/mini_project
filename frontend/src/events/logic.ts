@@ -104,6 +104,8 @@ function escapeRe(s: string) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+const viaName = (c: unknown) => ({ email: "Email", whatsapp: "WhatsApp" } as Record<string, string>)[String(c ?? "").toLowerCase()] ?? "SMS";
+
 export function eventRow(e: SecurityEventDto): EventRowView {
   const d = (e.data ?? {}) as Record<string, unknown>;
   const base = { id: e.id, at: e.created_at * 1000, pending: false };
@@ -130,13 +132,13 @@ export function eventRow(e: SecurityEventDto): EventRowView {
       return row("Recognition Uncertain", "Unconfirmed face", `Similarity between thresholds${sim}`, "WARN");
     }
     case "notification_sent": {
-      const via = String(d.channel ?? "").toLowerCase() === "email" ? "Email" : "SMS";
-      // "delivered" only when the MSG91 delivery report confirmed it; email is never confirmed as delivered
+      const via = viaName(d.channel);
+      // "delivered" only when the provider's report confirmed it (MSG91 / WhatsApp); email is never confirmed as delivered
       return row(d.delivery === "delivered" ? `Alert Delivered via ${via}` : `Alert Sent via ${via}`, "Homeowner",
-        `${d.delivery === "delivered" ? "Delivery confirmed by MSG91" : "Delivery not confirmed"}${e.for_message ? ` · ${e.for_message}` : ""}`, "INFO", "mail");
+        `${d.delivery === "delivered" ? `Delivery confirmed by ${via === "WhatsApp" ? "WhatsApp" : "MSG91"}${d.read ? " (read)" : ""}` : "Delivery not confirmed"}${e.for_message ? ` · ${e.for_message}` : ""}`, "INFO", "mail");
     }
     case "notification_accepted":
-      return row(`Alert Submitted (${String(d.channel ?? "").toLowerCase() === "email" ? "Email" : "SMS"})`, "Homeowner",
+      return row(`Alert Submitted (${viaName(d.channel)})`, "Homeowner",
         `Delivery not confirmed yet${e.for_message ? ` · ${e.for_message}` : ""}`, "INFO", "mail");
     case "notification_unconfirmed":
       return row("Alert Delivery Not Confirmed", "Homeowner", e.message.replace(/^Alert delivery by \w+ not confirmed:\s*/i, ""), "WARN", "mail");

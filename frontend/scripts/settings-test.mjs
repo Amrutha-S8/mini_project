@@ -230,8 +230,35 @@ if (mode === "offline") {
   check("Notifications card: last message refused", /last message refused/.test(await ttext("st-n-summary")), await ttext("st-n-summary"));
   rmSync(`${dir}/fail_sms`);
   await snap("m3-failed");
+  // ---- WhatsApp (Meta Cloud API, local fake): connect, test, also by WhatsApp next to SMS
+  const WATOKEN = `EAAGfake${Math.random().toString(36).slice(2, 14)}${Math.random().toString(36).slice(2, 14)}`;
+  check("WhatsApp part of the service form, not connected yet", /WhatsApp: Not connected/.test(await ttext("st-c-state")) && (await tid("st-c-test-whatsapp").isDisabled()), await ttext("st-c-state"));
+  await tid("st-c-whatsapp_token").fill(WATOKEN);
+  await tid("st-c-whatsapp_phone_number_id").fill("106540352242922");
+  await tid("st-c-save").click();
+  await settle(1500);
+  check("WhatsApp saved to the .env file, token never in the page", readFileSync(`${dir}/test.env`, "utf8").includes(`WHATSAPP_TOKEN=${WATOKEN}`)
+    && /WhatsApp: Saved, not tested yet/.test(await ttext("st-c-state")) && !(await page.content()).includes(WATOKEN), await ttext("st-c-state"));
+  const before = outbox().length;
+  await tid("st-c-test-whatsapp").click();
+  await settle(2000);
+  const wmsg = outbox().slice(before).find((x) => x.kind === "whatsapp");
+  check("Send WhatsApp test: one Cloud API template message to the homeowner, shown as accepted (not delivered)",
+    wmsg?.url === "https://graph.facebook.com/v26.0/106540352242922/messages" && wmsg.body.to === "919812345678" && wmsg.body.template?.name === "hello_world" && wmsg.bearer_sent
+    && /accepted by Meta/.test(await ttext("st-c-wa-test")) && !/delivered\b(?! not)/i.test((await ttext("st-c-wa-test")).replace("delivery not confirmed", "")), JSON.stringify(wmsg).slice(0, 200));
+  writeFileSync(`${dir}/fail_whatsapp`, "1");
+  await tid("st-c-test-whatsapp").click();
+  await settle(2000);
+  check("A WhatsApp refusal says what to do", /recipient list/.test(await ttext("st-c-wa-test")), await ttext("st-c-wa-test"));
+  rmSync(`${dir}/fail_whatsapp`);
+  await sw("Also send by WhatsApp").click();
+  await tid("st-n-save").click();
+  await settle(1500);
+  check("Also send by WhatsApp is saved, and the Notifications card says so", (await apiGet("/api/settings")).alerts.whatsapp === true
+    && /SMS \+ WhatsApp/.test(await ttext("st-n-summary")), await ttext("st-n-summary"));
+  await snap("m4-whatsapp");
   const html = await page.content();
-  check("No MSG91 auth key, SMTP password or admin token in the page", ![AUTHKEY, PASSWORD, TOKEN].some((x) => x && html.includes(x)));
+  check("No MSG91 auth key, SMTP password, WhatsApp token or admin token in the page", ![AUTHKEY, PASSWORD, TOKEN, WATOKEN].some((x) => x && html.includes(x)));
   // reload: details and method come back
   await page.reload({ waitUntil: "load" });
   await settle(3000);
@@ -259,7 +286,7 @@ if (mode === "offline") {
   let lay = await layout();
   check("1366x768: everything fits, no inner scrollbars, nothing cut off", lay.bad.length === 0 && lay.over <= 0, JSON.stringify(lay));
   const main = await cardsText();
-  check("No env variable names, Twilio or WhatsApp on the main page", !/[A-Z0-9]+_[A-Z0-9_]+/.test(main) && !/twilio|whatsapp|meta/i.test(await page.locator("main").textContent()), main.match(/[A-Z0-9]+_[A-Z0-9_]+|twilio|whatsapp/i)?.[0]);
+  check("No env variable names or Twilio on the main page", !/[A-Z0-9]+_[A-Z0-9_]+/.test(main) && !/twilio/i.test(await page.locator("main").textContent()), main.match(/[A-Z0-9]+_[A-Z0-9_]+|twilio/i)?.[0]);
 
   // ---------------------------------------------------------------- shown values = saved values
   let v = await apiGet("/api/settings");

@@ -46,7 +46,8 @@ packages, safer model download, database indexes, stale files and docs removed o
 | Item | Status |
 |---|---|
 | Notification retries lost on restart | Fixed: `notification_jobs` table (schema v4); queued sends, retries and delivery checks survive restarts |
-| Twilio / WhatsApp | Removed: replaced by SMS through MSG91 and email through SMTP (Settings redesign round) |
+| Twilio | Removed: replaced by SMS through MSG91 and email through SMTP (Settings redesign round) |
+| WhatsApp | Added back through Meta's WhatsApp Cloud API (template messages, status webhook). Tested with a fake Cloud API only; a real send needs your Meta app, token and phone number ID |
 | MSG91 delivery-report webhook | Implemented (secret URL token, status codes 1 / 2, 9, 16, 17, 25, 26); needs `SHS_PUBLIC_BASE_URL`; REAL TEST PENDING |
 | Real SMS / email delivery | REAL TEST PENDING (Windows guide K, L, M) |
 | Spline scene | PENDING (not supplied) — `docs/3d-integration.md` |

@@ -15,7 +15,7 @@ from .access.settings import SettingsError
 from .db import Database
 
 ALERT_LEVELS = ("off", "high", "medium")
-METHODS = ("sms", "email", "both")  # Settings > Notifications: SMS, Email, SMS + Email  # security_alert findings sent: none, high only, medium and high
+METHODS = ("sms", "email", "both", "none")  # Settings > Notifications: SMS, Email, SMS + Email  # security_alert findings sent: none, high only, medium and high
 COOLDOWN_MIN_S, COOLDOWN_MAX_S = 30.0, 3600.0
 FRAME_RATE_MIN, FRAME_RATE_MAX = 1, 10
 
@@ -23,7 +23,8 @@ FRAME_RATE_MIN, FRAME_RATE_MAX = 1, 10
 @dataclass(frozen=True)
 class AlertPrefs:
     alerts_enabled: bool = True  # main Security Alerts switch: off = no message for any event (all still recorded)
-    method: str = "sms"
+    method: str = "sms"  # "none": no SMS / Email (for WhatsApp only)
+    whatsapp: bool = False  # also send each alert by WhatsApp (Meta Cloud API), next to the method's channels
     notify_repeated_failures: bool = True  # analysis finding: repeated failed attempts
     notify_unknown_person: bool = True
     notify_hold: bool = True
@@ -42,11 +43,11 @@ class AlertPrefs:
 
     def validated(self) -> "AlertPrefs":
         for name in ("alerts_enabled", "notify_repeated_failures", "notify_unknown_person", "notify_hold", "notify_manual_override",
-                     "notify_guests", "notify_access_granted", "notify_access_denied", "notify_tampering", "notify_system"):
+                     "notify_guests", "notify_access_granted", "notify_access_denied", "notify_tampering", "notify_system", "whatsapp"):
             if not isinstance(getattr(self, name), bool):
                 raise SettingsError(f"{name} must be true or false")
         if self.method not in METHODS:
-            raise SettingsError("method must be sms, email or both")
+            raise SettingsError("method must be sms, email, both or none")
         if self.security_alert_level not in ALERT_LEVELS:
             raise SettingsError(f"security_alert_level must be one of {', '.join(ALERT_LEVELS)}")
         try:

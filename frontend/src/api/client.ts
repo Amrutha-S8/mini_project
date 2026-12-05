@@ -328,10 +328,11 @@ export const api = {
   notifyConfig: () => admin<NotifyConfigDto>("GET", "/api/notifications/config"),
   /** Connect Service (administrator). Omitted = keep, "" = clear. Secrets are write-only: never returned. */
   setNotifyConfig: (c: Partial<Record<"msg91_authkey" | "msg91_template_id" | "msg91_otp_template_id" | "msg91_sender" | "smtp_host" | "smtp_user"
-    | "smtp_password" | "smtp_from" | "smtp_security", string>> & { smtp_port?: number; generate_webhook_token?: boolean }) =>
+    | "smtp_password" | "smtp_from" | "smtp_security" | "whatsapp_token" | "whatsapp_phone_number_id" | "whatsapp_template" | "whatsapp_language"
+    | "whatsapp_api_version" | "whatsapp_app_secret", string>> & { smtp_port?: number; generate_webhook_token?: boolean }) =>
     admin<NotifyConfigDto>("PUT", "/api/notifications/config", c),
   /** Send Test Message: one message on each chosen method, or only `channel`. */
-  notifyTest: (channel?: "sms" | "email") => admin<NotifyTestDto>("POST", `/api/notifications/test${channel ? `?channel=${channel}` : ""}`),
+  notifyTest: (channel?: "sms" | "email" | "whatsapp") => admin<NotifyTestDto>("POST", `/api/notifications/test${channel ? `?channel=${channel}` : ""}`),
   notifyHistory: () => admin<{ items: NotifyHistoryItem[]; latest_error: NotifyRecord | null }>("GET", "/api/notifications/history?limit=30"),
   checkEmail: () => admin<{ ok: boolean; detail: string }>("POST", "/api/notifications/check-email"),
   systemHealth: (signal?: AbortSignal) => get<SystemHealthDto>("/api/system/health", signal),

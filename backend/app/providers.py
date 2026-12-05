@@ -12,11 +12,17 @@ carries a short alert line; the full text goes by email.
 
 Email: SMTP with STARTTLS (port 587), SSL (465) or none (local relay). An SMTP server accepting the message is reported
 as "submitted": SMTP cannot confirm delivery to the inbox.
+
+WhatsApp: Meta WhatsApp Cloud API, POST https://graph.facebook.com/<version>/<phone number id>/messages with
+"Authorization: Bearer <token>" and a template message (business-initiated messages must use an approved template).
+A message id (wamid...) in the answer means Meta ACCEPTED it. Sent / delivered / read / failed arrive later on the
+webhook (statuses), and only those reports are shown as delivered or read.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import smtplib
 import socket
 import ssl
@@ -196,4 +202,103 @@ def parse_dlr(raw) -> list[tuple[str, str, str]]:
                   "failed" if code in DLR_FAILED or any(w in up for w in ("FAIL", "REJECT", "BLOCK", "NDNC", "UNDELIV")) else "pending")
             if rid:
                 out.append((rid, st, desc or code))
+    return out
+
+
+# ---------------------------------------------------------------- WhatsApp: Meta WhatsApp Cloud API
+WHATSAPP_GRAPH = "https://graph.facebook.com"
+json_transport = msg91_transport  # the same JSON POST (URL, body, headers) -> (HTTP status, text)
+
+# Meta error codes (https://developers.facebook.com/docs/whatsapp/cloud-api/support/error-codes) -> what to do
+WHATSAPP_HINTS = {
+    190: "the WhatsApp access token is invalid or expired (Meta's temporary test token lasts about a day: create a new one, "
+         "or a permanent system user token)",
+    10: "the WhatsApp access token lacks permission (it needs whatsapp_business_messaging)",
+    200: "the WhatsApp access token lacks permission (it needs whatsapp_business_messaging)",
+    100: "Meta refused a value: check the phone number ID, the template name and its language code",
+    131030: "your phone number is not in the test number's recipient list (WhatsApp > API Setup > To: add and verify your number)",
+    131026: "WhatsApp could not deliver to this number (is WhatsApp installed on it, and the number written with the country code?)",
+    133010: "the sending number is not registered with the Cloud API (WhatsApp > API Setup)",
+    132001: "the WhatsApp template does not exist in this language, or is not approved yet (WhatsApp Manager > Message templates)",
+    132000: "the template's number of variables does not match: a custom template needs exactly {{1}} name, {{2}} alert, {{3}} time",
+    132005: "the alert text is too long for the template",
+    132007: "the template text breaks WhatsApp's rules (edit the template)",
+    132012: "a template variable has the wrong format (it must be text)",
+    131009: "Meta refused a value in the message (check the template variables)",
+    131047: "more than 24 hours since your last reply to this number: only approved templates can be sent",
+    131051: "WhatsApp does not support this message type",
+    368: "the WhatsApp account is temporarily blocked for policy violations (WhatsApp Manager)",
+    131031: "the WhatsApp business account is locked (WhatsApp Manager)",
+    131042: "there is a payment problem on the WhatsApp business account (add a payment method in WhatsApp Manager)",
+}
+WHATSAPP_RETRY = {4, 80007, 130429, 131048, 131056, 131000, 1, 2}  # rate limits / temporary Meta errors: refused, so a retry cannot duplicate
+
+
+def explain_whatsapp(code, message: str) -> str:
+    hint = WHATSAPP_HINTS.get(code) if isinstance(code, int) else None
+    tail = f"(Meta {code}: {message[:120]})" if message else f"(Meta {code})"
+    return f"{hint} {tail}" if hint else f"WhatsApp refused the message {tail}"
+
+
+def send_whatsapp(transport: Transport, s, phone: str, variables: dict) -> SendResult:
+    """One template message. Meta's message id means ACCEPTED, not delivered: delivery comes later by webhook."""
+    template: dict = {"name": s.whatsapp_template, "language": {"code": s.whatsapp_language}}
+    if s.whatsapp_template != "hello_world":  # Meta's sample template has no variables
+        template["components"] = [{"type": "body", "parameters": [
+            {"type": "text", "text": " ".join(str(variables.get(k) or "-").split())[:300]} for k in ("name", "alert", "time")]}]
+    body = {"messaging_product": "whatsapp", "recipient_type": "individual", "to": re.sub(r"\D", "", phone), "type": "template", "template": template}
+    url = f"{WHATSAPP_GRAPH}/{s.whatsapp_api_version}/{s.whatsapp_phone_number_id}/messages"
+    try:
+        status, text = transport(url, body, {"Authorization": f"Bearer {s.whatsapp_token}"})
+    except Exception as e:  # network
+        return SendResult(False, error=f"Meta (WhatsApp) could not be reached ({type(getattr(e, 'reason', e)).__name__})", retry_safe=_never_reached(e))
+    try:
+        info = json.loads(text)
+    except (TypeError, ValueError):
+        info = {}
+    msgs = info.get("messages") if isinstance(info, dict) else None
+    if 200 <= status < 300 and isinstance(msgs, list) and msgs and isinstance(msgs[0], dict) and msgs[0].get("id"):
+        return SendResult(True, ref=str(msgs[0]["id"])[:120])
+    err = info.get("error") if isinstance(info, dict) and isinstance(info.get("error"), dict) else {}
+    code = err.get("code")
+    data = err.get("error_data") if isinstance(err.get("error_data"), dict) else {}
+    detail = str(data.get("details") or err.get("message") or ("" if err else text) or "")[:200]
+    if status in (429, 500, 502, 503, 504) or code in WHATSAPP_RETRY:
+        return SendResult(False, error=f"WhatsApp is busy or limited ({explain_whatsapp(code, detail) if code else f'HTTP {status}'})", retry_safe=True)
+    return SendResult(False, error=f"HTTP {status}: {explain_whatsapp(code, detail)}" if code is not None else f"HTTP {status}: WhatsApp refused the message ({detail[:120]})")
+
+
+def whatsapp_signature_ok(app_secret: str, raw: bytes, header: str | None) -> bool:
+    import hashlib
+    import hmac
+
+    if not header or not header.startswith("sha256="):
+        return False
+    want = hmac.new(app_secret.encode(), raw, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(want, header[7:])
+
+
+def parse_whatsapp_statuses(raw) -> list[tuple[str, str, str]]:
+    """[(message id, 'sent' | 'delivered' | 'read' | 'failed', description)] from a Cloud API webhook body."""
+    if isinstance(raw, (bytes, str)):
+        try:
+            raw = json.loads(raw)
+        except (TypeError, ValueError):
+            return []
+    out = []
+    for entry in (raw or {}).get("entry") or [] if isinstance(raw, dict) else []:
+        for ch in (entry or {}).get("changes") or [] if isinstance(entry, dict) else []:
+            value = (ch or {}).get("value") if isinstance(ch, dict) else None
+            for st in (value or {}).get("statuses") or [] if isinstance(value, dict) else []:
+                if not isinstance(st, dict) or not st.get("id"):
+                    continue
+                state = str(st.get("status") or "").lower()
+                if state not in ("sent", "delivered", "read", "failed"):
+                    continue
+                desc = state
+                errs = st.get("errors")
+                if state == "failed" and isinstance(errs, list) and errs and isinstance(errs[0], dict):
+                    e = errs[0]
+                    desc = explain_whatsapp(e.get("code"), str((e.get("error_data") or {}).get("details") or e.get("message") or e.get("title") or ""))
+                out.append((str(st["id"])[:120], state, desc[:300]))
     return out

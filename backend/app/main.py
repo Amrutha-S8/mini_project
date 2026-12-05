@@ -205,6 +205,7 @@ def create_app(
     settings: Optional[Settings] = None,
     analyzer_factory: Optional[Callable[[Settings], tuple]] = None,
     notifier_transport: Transport = msg91_transport,
+    whatsapp_transport: Transport | None = None,
     mailer: Mailer = smtp_send,
     clock: Callable[[], float] = time.time,
     background: bool = True,
@@ -245,7 +246,8 @@ def create_app(
         return {"name": saved.get("profile.name") or "", "phone": saved.get("profile.phone") or settings.homeowner_phone or "",
                 "email": saved.get("profile.email") or settings.homeowner_email or ""}
 
-    notifier = Notifier(settings, db, events, transport=notifier_transport, clock=clock, prefs=alert_prefs.get, mailer=mailer, recipient=homeowner)
+    notifier = Notifier(settings, db, events, transport=notifier_transport, clock=clock, prefs=alert_prefs.get, mailer=mailer, recipient=homeowner,
+                        **({"whatsapp_transport": whatsapp_transport} if whatsapp_transport is not None else {}))
     events.add_listener(notifier.on_event)
     # advisory only: reads recorded decisions/events and logs security_alert events; it has no access to the door
     analyzer = SecurityAnalyzer(db, events, settings.policy, clock=clock)
@@ -1608,7 +1610,7 @@ def create_app(
         door.lock(f"manual lock by homeowner{': ' + body.reason if body and body.reason else ''}")
         return door.snapshot()
 
-    # ------------------------------------------------------------ notifications (MSG91 SMS + Email)
+    # ------------------------------------------------------------ notifications (MSG91 SMS + Email + WhatsApp Cloud API)
     @app.post("/api/notifications/msg91-dlr/{token}")
     async def msg91_dlr(token: str, request: Request):
         """MSG91 delivery reports. MSG91 does not sign webhooks, so the URL carries a long random secret (MSG91_WEBHOOK_TOKEN);
@@ -1628,6 +1630,36 @@ def create_app(
             await run_in_threadpool(visitors.otp_callback, ref, status, f"MSG91 delivery report: {desc}" if status == "failed" else None)
         return {"ok": True}
 
+    def _wa_token_ok(token: str) -> bool:
+        return bool(settings.whatsapp_webhook_token) and hmac.compare_digest(token.encode(), settings.whatsapp_webhook_token.encode())
+
+    @app.get("/api/notifications/whatsapp-webhook/{token}")
+    def whatsapp_verify(token: str, request: Request):
+        """Meta's webhook check (App Dashboard > WhatsApp > Configuration): echo hub.challenge when the verify token matches.
+        The verify token is the same secret as in the URL."""
+        q = request.query_params
+        if not _wa_token_ok(token) or q.get("hub.mode") != "subscribe" or not hmac.compare_digest(
+                (q.get("hub.verify_token") or "").encode(), settings.whatsapp_webhook_token.encode()):
+            raise HTTPException(404, "not found")
+        return Response(content=(q.get("hub.challenge") or "")[:200], media_type="text/plain")
+
+    @app.post("/api/notifications/whatsapp-webhook/{token}")
+    async def whatsapp_status(token: str, request: Request):
+        """WhatsApp message statuses (sent / delivered / read / failed). The URL carries a long random secret; with
+        WHATSAPP_APP_SECRET set, Meta's X-Hub-Signature-256 must match too. The body is never logged."""
+        if not _wa_token_ok(token):
+            raise HTTPException(404, "not found")
+        raw = await request.body()
+        if len(raw) > 500_000:
+            raise HTTPException(413, "too large")
+        if settings.whatsapp_app_secret:
+            from .providers import whatsapp_signature_ok
+
+            if not whatsapp_signature_ok(settings.whatsapp_app_secret, raw, request.headers.get("x-hub-signature-256")):
+                raise HTTPException(403, "bad signature")
+        await run_in_threadpool(notifier.handle_whatsapp, raw)
+        return {"ok": True}
+
     # ---- provider set-up (administrator). Secrets are write-only: never returned, logged or put in an event.
     _TOKENISH = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
     _HOSTNAME = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
@@ -1635,7 +1667,7 @@ def create_app(
 
     def _provider_state(ch: str) -> str:
         """not_connected | ready (saved, not tried yet) | ok (last message submitted) | error (last message refused)."""
-        ready = notifier.sms_provider_ready if ch == "sms" else notifier.email_provider_ready
+        ready = {"sms": notifier.sms_provider_ready, "email": notifier.email_provider_ready, "whatsapp": notifier.whatsapp_provider_ready}[ch]
         if not ready:
             return "not_connected"
         r = db.one("SELECT status FROM notifications WHERE channel = ? AND status IN ('submitted','delivered','failed') ORDER BY id DESC LIMIT 1", (ch,))
@@ -1646,7 +1678,9 @@ def create_app(
         return {"sms_service": notifier.sms_provider_ready, "email_service": notifier.email_provider_ready,
                 "phone": bool(who["phone"]), "email": bool(who["email"]), "sms": notifier.sms_configured, "email_ready": notifier.email_configured,
                 "method": notifier.method(), "ready": notifier.ready(),
-                "sms_state": _provider_state("sms"), "email_state": _provider_state("email")}
+                "sms_state": _provider_state("sms"), "email_state": _provider_state("email"),
+                "whatsapp_service": notifier.whatsapp_provider_ready, "whatsapp_ready": notifier.whatsapp_configured,
+                "whatsapp_on": notifier.whatsapp_on(), "whatsapp_state": _provider_state("whatsapp")}
 
     def _notify_view() -> dict:
         s = settings
@@ -1656,6 +1690,10 @@ def create_app(
                       "sender": s.msg91_sender},
             "smtp": {"host": s.smtp_host, "port": s.smtp_port, "user": s.smtp_user, "password_set": bool(s.smtp_password), "from": s.smtp_from,
                      "security": s.smtp_security},
+            "whatsapp": {"token_set": bool(s.whatsapp_token), "phone_number_id": s.whatsapp_phone_number_id, "template": s.whatsapp_template,
+                         "language": s.whatsapp_language, "api_version": s.whatsapp_api_version, "app_secret_set": bool(s.whatsapp_app_secret),
+                         # webhook URL and verify token are secrets: only the administrator's view shows them
+                         "webhook_url": notifier.whatsapp_callback_url(), "verify_token": s.whatsapp_webhook_token if notifier.whatsapp_callback_url() else None},
             "webhook": {"url_ready": bool(notifier.callback_url()), "public_base_url_set": bool(s.public_base_url),
                         # the URL holds the secret token: only the administrator's view shows it, never a log or event
                         "url": notifier.callback_url()},
@@ -1669,14 +1707,19 @@ def create_app(
 
     ENV_NAMES = {"msg91_authkey": "MSG91_AUTHKEY", "msg91_template_id": "MSG91_TEMPLATE_ID", "msg91_otp_template_id": "MSG91_OTP_TEMPLATE_ID",
                  "msg91_sender": "MSG91_SENDER", "msg91_webhook_token": "MSG91_WEBHOOK_TOKEN", "smtp_host": "SMTP_HOST", "smtp_port": "SMTP_PORT",
-                 "smtp_user": "SMTP_USER", "smtp_password": "SMTP_PASSWORD", "smtp_from": "SMTP_FROM", "smtp_security": "SMTP_SECURITY"}
+                 "smtp_user": "SMTP_USER", "smtp_password": "SMTP_PASSWORD", "smtp_from": "SMTP_FROM", "smtp_security": "SMTP_SECURITY",
+                 "whatsapp_token": "WHATSAPP_TOKEN", "whatsapp_phone_number_id": "WHATSAPP_PHONE_NUMBER_ID", "whatsapp_template": "WHATSAPP_TEMPLATE",
+                 "whatsapp_language": "WHATSAPP_LANGUAGE", "whatsapp_api_version": "WHATSAPP_API_VERSION",
+                 "whatsapp_webhook_token": "WHATSAPP_WEBHOOK_TOKEN", "whatsapp_app_secret": "WHATSAPP_APP_SECRET"}
+    WA_DEFAULTS = {"whatsapp_template": "hello_world", "whatsapp_language": "en_US", "whatsapp_api_version": "v26.0"}
 
     @app.put("/api/notifications/config", dependencies=[Depends(require_admin)])
     def set_notify_config(body: dict):
         """Connect Service: MSG91 and SMTP values, saved to backend/.env (git-ignored) and applied at once.
         Omitted or null = keep, "" = clear. Each value must be one line (no .env injection)."""
         nonlocal settings
-        if not isinstance(body, dict) or set(body) - set(ENV_NAMES) - {"generate_webhook_token"} or "msg91_webhook_token" in body:
+        if not isinstance(body, dict) or set(body) - set(ENV_NAMES) - {"generate_webhook_token"} or "msg91_webhook_token" in body \
+                or "whatsapp_webhook_token" in body:
             raise HTTPException(422, "unknown field")
         new: dict = {}
         for k, v in body.items():
@@ -1687,14 +1730,20 @@ def create_app(
                     raise HTTPException(422, "SMTP port must be a number from 1 to 65535")
                 new[k] = v
                 continue
-            if not isinstance(v, str) or len(v) > 200 or any(c in v for c in "\r\n\0"):
+            if not isinstance(v, str) or len(v) > (600 if k == "whatsapp_token" else 200) or any(c in v for c in "\r\n\0"):
                 raise HTTPException(422, f"{k} must be one line of text")
             v = v.strip() if k != "smtp_password" else v
             bad = {"msg91_authkey": lambda x: not _TOKENISH.match(x), "msg91_template_id": lambda x: not re.fullmatch(r"[A-Za-z0-9]{6,40}", x),
                    "msg91_otp_template_id": lambda x: not re.fullmatch(r"[A-Za-z0-9]{6,40}", x),
                    "msg91_sender": lambda x: not re.fullmatch(r"[A-Za-z]{6}", x), "smtp_host": lambda x: not _HOSTNAME.match(x),
                    "smtp_user": lambda x: len(x) > 120 or " " in x, "smtp_from": lambda x: not _EMAIL.match(x),
-                   "smtp_security": lambda x: x not in ("starttls", "ssl", "none"), "smtp_password": lambda x: " #" in x or len(x) > 120}
+                   "smtp_security": lambda x: x not in ("starttls", "ssl", "none"), "smtp_password": lambda x: " #" in x or len(x) > 120,
+                   "whatsapp_token": lambda x: not re.fullmatch(r"[A-Za-z0-9_.|-]{20,600}", x),
+                   "whatsapp_phone_number_id": lambda x: not re.fullmatch(r"\d{6,25}", x),
+                   "whatsapp_template": lambda x: not re.fullmatch(r"[a-z0-9_]{1,512}", x),
+                   "whatsapp_language": lambda x: not re.fullmatch(r"[a-z]{2,3}(_[A-Z]{2})?", x),
+                   "whatsapp_api_version": lambda x: not re.fullmatch(r"v\d{1,2}\.\d", x),
+                   "whatsapp_app_secret": lambda x: not re.fullmatch(r"[A-Fa-f0-9]{16,64}", x)}
             if v and bad[k](v):
                 raise HTTPException(422, {"msg91_authkey": "The MSG91 auth key looks wrong (copy it from MSG91 panel > Authkey)",
                                           "msg91_template_id": "The template ID looks wrong (MSG91 panel > SMS > Templates)",
@@ -1702,12 +1751,22 @@ def create_app(
                                           "msg91_sender": "The sender ID must be 6 letters", "smtp_host": "Enter a mail server name, e.g. smtp.gmail.com",
                                           "smtp_user": "Enter the SMTP user name without spaces", "smtp_from": "Enter a valid sender email address",
                                           "smtp_security": "Security must be starttls, ssl or none",
-                                          "smtp_password": "The password cannot contain ' #' or be longer than 120 characters"}[k])
-            new[k] = v or (None if k != "smtp_security" else "starttls")
+                                          "smtp_password": "The password cannot contain ' #' or be longer than 120 characters",
+                                          "whatsapp_token": "The WhatsApp access token looks wrong (copy it from WhatsApp > API Setup, no spaces)",
+                                          "whatsapp_phone_number_id": "The phone number ID is the long number under 'Phone number ID' in WhatsApp > API Setup (not the phone number)",
+                                          "whatsapp_template": "The template name is lower case letters, digits and _ (e.g. hello_world)",
+                                          "whatsapp_language": "The language code looks like en_US or en",
+                                          "whatsapp_api_version": "The API version looks like v26.0",
+                                          "whatsapp_app_secret": "The app secret is the hex value in App settings > Basic > App secret"}[k])
+            new[k] = v or ("starttls" if k == "smtp_security" else WA_DEFAULTS.get(k))
         if new.get("msg91_authkey") and not settings.msg91_webhook_token or body.get("generate_webhook_token"):
             import secrets as _secrets
 
             new["msg91_webhook_token"] = _secrets.token_urlsafe(24)
+        if new.get("whatsapp_token") and not settings.whatsapp_webhook_token or body.get("generate_webhook_token") and settings.whatsapp_token:
+            import secrets as _secrets
+
+            new["whatsapp_webhook_token"] = _secrets.token_urlsafe(24)
         updated = replace(settings, **new)
         if settings.env_file and new:
             values = {ENV_NAMES[f]: ("" if getattr(updated, f) is None else str(getattr(updated, f))) for f in new}
@@ -1724,7 +1783,8 @@ def create_app(
         app.state.settings = updated
         notifier.s = updated
         visitors.s = updated
-        events.emit("settings", "info", "Notification service settings changed: " + ", ".join(sorted(k for k in new if k != "msg91_webhook_token")),
+        events.emit("settings", "info", "Notification service settings changed: "
+                    + ", ".join(sorted(k for k in new if k not in ("msg91_webhook_token", "whatsapp_webhook_token"))),
                     data={"key": "notifications", "fields": sorted(new)})  # names only, never values
         return _notify_view()
 
@@ -1746,7 +1806,7 @@ def create_app(
         return {"ok": True, "detail": "connected and logged in (nothing was sent)"}
 
     @app.post("/api/notifications/test", dependencies=[Depends(require_admin)])
-    def notification_test(channel: Optional[str] = Query(None, pattern="^(sms|email)$")):
+    def notification_test(channel: Optional[str] = Query(None, pattern="^(sms|email|whatsapp)$")):
         """Send Test Message: one message on each chosen channel (or `channel`). Reports only what the provider confirmed."""
         return {**notifier.send_test(channel), "status": _notify_status()}
 

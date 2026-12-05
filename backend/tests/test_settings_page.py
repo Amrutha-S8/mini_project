@@ -75,7 +75,7 @@ def test_settings_view_shows_saved_values_and_honest_notification_state(client):
     assert v["camera"]["vision"]["ready"] is True and v["camera"]["status"] == {"active_sessions": []}
     # nothing configured: said so, with the missing variable names
     n = v["notifications"]
-    assert n["channels"] == {"sms": False, "email": False} and n["recipient"] is None and n["last_delivery"] is None
+    assert n["channels"] == {"sms": False, "email": False, "whatsapp": False} and n["recipient"] is None and n["last_delivery"] is None
     assert n["status"]["sms_state"] == "not_connected" and n["status"]["ready"] is False
     assert v["admin"]["admin_token_set"] is True and "test-admin-token" not in json.dumps(v)
     assert v["system"]["decision_authority"] == "AccessEngine" and v["system"]["hold_timeout_s"] == 60.0
@@ -86,7 +86,7 @@ def test_settings_view_never_contains_credentials_or_full_phone(settings, clock)
     try:
         text = c.get("/api/settings").text
         n = json.loads(text)["notifications"]
-        assert n["channels"] == {"sms": True, "email": True} and n["status"]["ready"] is True
+        assert n["channels"] == {"sms": True, "email": True, "whatsapp": False} and n["status"]["ready"] is True
         assert n["recipient"] == "•••• 5678"
         for secret in ("msg91SecretKey12345", "smtp-secret-pass", "+919812345678", "9812345678", "test-admin-token"):
             assert secret not in text

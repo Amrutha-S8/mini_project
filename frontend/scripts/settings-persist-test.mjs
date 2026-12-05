@@ -107,6 +107,7 @@ for (let i = 0; i < count; i++) {
   const s = switches.nth(i);
   const label = await s.getAttribute("aria-label");
   if (label === "Security Alerts") continue; // the main switch locks the alert types: flipped last
+  if (label === "Also send by WhatsApp") continue; // part of the Notification details form (saved with Save & Connect, needs a phone): settings-test.mjs
   const was = (await s.getAttribute("aria-checked")) === "true";
   if (await s.isDisabled()) { check(`Switch "${label}" is usable`, false, "disabled"); continue; }
   await s.click({ timeout: 5000 });

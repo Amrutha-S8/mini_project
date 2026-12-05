@@ -56,6 +56,18 @@ describe("serviceText", () => {
     expect(serviceText({ ...base, sms_service: false, method: "email" }).connect).toBeUndefined();
     expect(serviceText({ ...base, email_service: false, method: "both" }).connect).toBe(true);
   });
+  test("WhatsApp next to Email, or on its own with method none", () => {
+    const wa = { ...base, method: "email" as const, whatsapp_on: true, whatsapp_service: true, whatsapp_state: "ready" as const };
+    expect(serviceText(wa).tone).toBe("ok");
+    expect(serviceText({ ...wa, whatsapp_service: false }).connect).toBe(true);
+    expect(serviceText({ ...wa, phone: false }).text).toBe("Add your phone number to receive WhatsApp alerts.");
+    expect(serviceText({ ...wa, whatsapp_state: "error" }).tone).toBe("bad");
+    expect(serviceText({ ...wa, method: "none", sms_service: false, email_service: false }).tone).toBe("ok"); // WhatsApp only
+    expect(serviceText({ ...base, method: "none" }).text).toContain("No channel chosen");
+  });
+  test("delivery line names WhatsApp", () => {
+    expect(deliveryText({ created_at: 1000, channel: "whatsapp", status: "delivered", event_id: 1, detail: null } as never, 1_000_500)).toBe("Delivered (WhatsApp) just now");
+  });
   test("asks for the missing contact detail", () => {
     expect(serviceText({ ...base, phone: false }).text).toContain("phone number");
     expect(serviceText({ ...base, email: false, method: "email" }).text).toContain("email address");

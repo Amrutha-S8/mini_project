@@ -44,12 +44,14 @@ export function emailError(v: string): string | null {
 /** One short line for the notification status, never claiming more than the provider confirmed. */
 export function serviceText(st: NotifyStatus | undefined): { tone: "ok" | "warn" | "bad"; text: string; connect?: boolean } {
   if (!st) return { tone: "warn", text: "Loading…" };
-  const need = st.method === "sms" ? [st.sms_service] : st.method === "email" ? [st.email_service] : [st.sms_service, st.email_service];
+  const sms = st.method === "sms" || st.method === "both", mail = st.method === "email" || st.method === "both", wa = !!st.whatsapp_on;
+  if (!sms && !mail && !wa) return { tone: "warn", text: "No channel chosen: pick SMS, Email or WhatsApp." };
+  const need = [...(sms ? [st.sms_service] : []), ...(mail ? [st.email_service] : []), ...(wa ? [!!st.whatsapp_service] : [])];
   if (need.some((x) => !x)) return { tone: "warn", text: "Notification service needs to be connected.", connect: true };
-  if (st.method !== "email" && !st.phone) return { tone: "warn", text: "Add your phone number to receive SMS alerts." };
-  if (st.method !== "sms" && !st.email) return { tone: "warn", text: "Add your email address to receive email alerts." };
-  const states = st.method === "sms" ? [st.sms_state] : st.method === "email" ? [st.email_state] : [st.sms_state, st.email_state];
-  if (states.includes("error")) return { tone: "bad", text: "Connected, but the last message was refused. See Advanced Settings." };
+  if ((sms || wa) && !st.phone) return { tone: "warn", text: `Add your phone number to receive ${sms ? "SMS" : "WhatsApp"} alerts.` };
+  if (mail && !st.email) return { tone: "warn", text: "Add your email address to receive email alerts." };
+  const states = [...(sms ? [st.sms_state] : []), ...(mail ? [st.email_state] : []), ...(wa ? [st.whatsapp_state ?? "ready"] : [])];
+  if (states.includes("error")) return { tone: "bad", text: "Connected, but the last message was refused. See More settings > Notification service." };
   if (states.every((x) => x === "ok")) return { tone: "ok", text: "Connected. Alerts will be sent." };
   return { tone: "ok", text: "Connected. Send a test message to check it." };
 }
@@ -58,7 +60,7 @@ export function serviceText(st: NotifyStatus | undefined): { tone: "ok" | "warn"
 export function deliveryText(d: DeliveryDto | null, nowMs: number): string {
   if (!d) return "No messages sent yet";
   const when = relative(d.created_at * 1000, nowMs);
-  const ch = d.channel && d.channel !== "none" ? (d.channel === "sms" ? " (SMS)" : " (Email)") : "";
+  const ch = d.channel && d.channel !== "none" ? ` (${d.channel === "sms" ? "SMS" : d.channel === "whatsapp" ? "WhatsApp" : "Email"})` : "";
   if (d.status === "delivered") return `Delivered${ch} ${when}`;
   if (d.status === "submitted" || d.status === "accepted") return `Submitted${ch} ${when}, delivery not confirmed yet`;
   if (d.status === "not_configured") return `Not sent ${when}: service not connected`;

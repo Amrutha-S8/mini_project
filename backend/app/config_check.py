@@ -91,6 +91,13 @@ def check(s: Settings, env: dict | None = None) -> list[Item]:
         add("Email (SMTP)", "SMTP_FROM", "OK" if s.smtp_from else "ERROR", "set" if s.smtp_from else "missing: the sender address")
         if s.smtp_user and not s.smtp_password:
             add("Email (SMTP)", "SMTP_PASSWORD", "WARN", "a user name is set but no password")
+    if not s.whatsapp_token and not s.whatsapp_phone_number_id:
+        add("WhatsApp (Meta Cloud API)", "WHATSAPP_TOKEN", "INFO", "not connected: WhatsApp alerts are off")
+    else:
+        add("WhatsApp (Meta Cloud API)", "WHATSAPP_TOKEN", "OK" if s.whatsapp_token else "ERROR",
+            "set (Meta's temporary test token expires within about a day)" if s.whatsapp_token else "missing (WhatsApp > API Setup)")
+        add("WhatsApp (Meta Cloud API)", "WHATSAPP_PHONE_NUMBER_ID", "OK" if s.whatsapp_phone_number_id else "ERROR",
+            f"set; template {s.whatsapp_template} ({s.whatsapp_language})" if s.whatsapp_phone_number_id else "missing (WhatsApp > API Setup > Phone number ID)")
 
     # public https (SMS delivery reports, snapshots)
     if s.public_base_url:
