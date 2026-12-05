@@ -158,7 +158,7 @@ export function PendingApprovalsDialog({ onClose, onChanged }: { onClose: () => 
   return (
     <Modal title="Pending approvals" icon="circlePause" onClose={onClose} wide>
       <div class="grid gap-8 text-12" data-testid="pending-approvals">
-        <p class="m-0 text-11 text-(color:--text-muted)">Faces AccessEngine could not decide on. Allow unlocks the virtual door through AccessEngine; it re-checks that the member is still active. An unanswered HOLD expires and is denied.</p>
+        <p class="m-0 text-11 text-(color:--text-muted)">Unknown visitors and faces AccessEngine could not decide on. Approve opens the virtual door through AccessEngine (it re-checks that a member is still active); Reject keeps it closed. An unanswered request expires and the door stays closed.</p>
         {!items ? <div>{err ? `Not available: ${err}` : "Loading…"}</div>
           : items.length === 0 ? <div data-testid="pending-empty">No pending approvals.</div>
           : (
@@ -166,11 +166,11 @@ export function PendingApprovalsDialog({ onClose, onChanged }: { onClose: () => 
               {items.map((h) => (
                 <li key={h.id} class="am-photo-panel flex flex-wrap items-center gap-8 rounded-8 p-8" data-hold-id={h.id}>
                   <span class="min-w-0 flex-1">
-                    <span class="block font-semibold">{h.member_name ?? (h.guest_name ? `Possibly ${h.guest_name} (guest)` : "Unknown / uncertain face")} · #{h.id}</span>
+                    <span class="block font-semibold">{h.member_name ? `Possibly ${h.member_name}` : h.guest_name ? `Possibly ${h.guest_name} (guest)` : "Unknown person"} · #{h.id}</span>
                     <span class="block truncate text-11 text-(color:--text-muted)" title={h.reason}>{formatClock(new Date(h.created_at * 1000))} · {h.reason}</span>
                   </span>
-                  <button type="button" class="am-btn am-btn-sm" disabled={busy !== null} onClick={() => act(h, "DENY")}>Deny</button>
-                  <button type="button" class="am-btn am-btn-sm am-btn-primary" disabled={busy !== null} onClick={() => act(h, "ALLOW")}>Allow</button>
+                  <button type="button" class="am-btn am-btn-sm" disabled={busy !== null} onClick={() => act(h, "DENY")}>Reject</button>
+                  <button type="button" class="am-btn am-btn-sm am-btn-primary" disabled={busy !== null} onClick={() => act(h, "ALLOW")}>Approve</button>
                 </li>
               ))}
             </ul>

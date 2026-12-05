@@ -57,8 +57,14 @@ def run(app):
 
 
 def burst(app, clock, n=3):
+    """n separate unknown visits (more than AccessEngine's 30 s merge window apart: each is its own approval request)."""
     d = Driver(app, clock)
-    return [d.unknown() for _ in range(n)]
+    out = []
+    for i in range(n):
+        if i:
+            clock.advance(35)
+        out.append(d.unknown())
+    return out
 
 
 # ------------------------------------------------------------------ knowledge base / RAG

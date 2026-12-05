@@ -67,7 +67,7 @@ def test_camera_hello_with_house_owner_allow_is_recorded_ignored_and_never_unloc
     assert len(a) == 1 and a[0]["severity"] == "critical" and "house owner; allow" in a[0]["message"]
     assert a[0]["data"]["evidence"]["fields"] == ["visitor"] and a[0]["data"]["advisory_only"] is True
     outcomes = [d["outcome"] for d in client.get("/api/access/decisions").json()["items"]]
-    assert "ALLOW" not in outcomes and "DENY" in outcomes  # AccessEngine decided on the face alone
+    assert "ALLOW" not in outcomes and "HOLD" in outcomes  # AccessEngine decided on the face alone: wait for the homeowner
     assert client.get("/api/door").json()["state"] == "LOCKED"
     assert client.get("/api/dashboard/summary").json()["tamper"]["untrusted_context"] == 1
 

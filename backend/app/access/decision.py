@@ -53,7 +53,7 @@ class Decision:
     actor: str
     guest_id: int | None = None
     guest_name: str | None = None
-    evidence: str | None = None  # guests: 'face' | 'otp' | 'homeowner'
+    evidence: str | None = None  # guests: 'face' | 'homeowner' ('otp' only in old records)
     _seal: object = field(default=None, init=False, repr=False, compare=False)
 
     def to_dict(self) -> dict:

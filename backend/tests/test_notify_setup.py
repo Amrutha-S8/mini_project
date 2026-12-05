@@ -219,13 +219,15 @@ def test_entry_denied_alert_follows_the_real_deny_decision(client, sms):
 
 
 def test_unknown_face_at_the_camera_sends_one_sms_and_reports_it_honestly(client, sms):
-    """The whole path: camera socket -> AccessEngine DENY -> one SMS job -> MSG91 -> Submitted, then Delivered only by
-    the delivery report. A second look by the same visitor sends nothing more."""
+    """The whole path: camera socket -> AccessEngine HOLD (approval request, door closed) -> one SMS job -> MSG91 ->
+    Submitted, then Delivered only by the delivery report. A second look by the same visitor sends nothing more."""
     out = stream(client, "stranger")
-    deny = [f["decision"] for o in out for f in o["faces"] if f.get("decision")]
-    assert deny and deny[0]["outcome"] == "DENY" and deny[0]["member_id"] is None
+    hold = [f["decision"] for o in out for f in o["faces"] if f.get("decision")]
+    assert hold and hold[0]["outcome"] == "HOLD" and hold[0]["member_id"] is None and client.get("/api/door").json()["state"] == "LOCKED"
     client.st.notifier.drain()
-    assert [(c[1]["recipients"][0]["mobiles"], c[1]["recipients"][0]["alert"]) for c in sms.calls] == [("919812345678", "Unknown face denied")]
+    assert [(c[1]["recipients"][0]["mobiles"], c[1]["recipients"][0]["alert"]) for c in sms.calls] == [("919812345678", "Unknown visitor: approve?")]
+    mail = client.st.notifier.job(1)
+    assert "waits for your approval" in mail["body"]
     assert sms.calls[0][2] == {"authkey": KEY_FROM_CONNECT}  # the key travels in the header, never in the body
     h = client.get("/api/notifications/history", headers=ADMIN).json()["items"]
     assert len(h) == 1 and h[0]["status"] == "submitted" and h[0]["event_type"] == "access_decision"
@@ -264,54 +266,25 @@ def test_door_and_access_engine_work_without_any_provider(make_settings, clock, 
         assert sms.calls == [] and c.get("/api/notifications/history", headers=ADMIN).json()["latest_error"]["status"] == "not_configured"
 
 
-# ---------------------------------------------------------------- visitor codes through the same MSG91 account
+# ---------------------------------------------------------------- visitor at the door (no one-time codes)
 def start_visitor(c):
     return c.post("/api/visitors", json={"name": "Priya", "phone": "+919800000002", "purpose": "parcel"}, headers=ADMIN).json()
 
 
-def code_of(sms):
-    return [re.search(r"(\d{6})", c[1]["recipients"][0]["alert"]).group(1) for c in sms.calls if c[1]["recipients"][0]["mobiles"] == "919800000002"][-1]
-
-
-def test_visitor_code_by_msg91_and_homeowner_steps_without_the_code(client, sms):
+def test_visitor_request_notifies_the_homeowner_once_and_sends_nothing_to_the_visitor(client, sms):
     r = start_visitor(client)
-    rid, token = r["request"]["id"], r["token"]
-    code = code_of(sms)
-    client.post(f"/api/visitors/{rid}/verify", json={"code": code}, headers={**ADMIN, "X-Visitor-Token": token})
+    rid = r["request"]["id"]
+    assert r["request"]["state"] == "verified" and r["request"]["expires_at"] and "code" not in r["request"]  # waiting for approval
     client.post(f"/api/guests/requests/{rid}/approve", json={"access_mode": "recurring"}, headers=ADMIN)
     client.st.notifier.drain()
     to_owner = [c[1]["recipients"][0]["alert"] for c in sms.calls if c[1]["recipients"][0]["mobiles"] == "919812345678"]
-    assert "New visitor at door" in to_owner and "Visitor needs approval" in to_owner and "Guest approved" in to_owner
-    db = client.st.db
-    assert code not in json.dumps(db.query("SELECT * FROM notifications")) + json.dumps(db.query("SELECT * FROM notification_jobs"))
+    assert to_owner.count("Visitor needs approval") == 1 and "Guest approved" in to_owner and "New visitor at door" not in to_owner
+    assert not [c for c in sms.calls if c[1]["recipients"][0]["mobiles"] == "919800000002"]  # no code, nothing to the visitor
 
 
-def test_visitor_code_not_delivered_is_withdrawn_and_resend_works(client, sms):
-    r = start_visitor(client)
-    rid, token = r["request"]["id"], r["token"]
-    hdr = {**ADMIN, "X-Visitor-Token": token}
-    code = code_of(sms)
-    ref = client.st.db.one("SELECT otp_sid FROM visitor_requests WHERE id = ?", (rid,))["otp_sid"]
-    assert dlr(client, client.st.settings.msg91_webhook_token, ref, "2", "FAILED").status_code == 200
-    v = client.get(f"/api/visitors/{rid}", headers=hdr).json()
-    assert v["state"] == "otp_failed" and "FAILED" in v["code_delivery"]
-    assert client.post(f"/api/visitors/{rid}/verify", json={"code": code}, headers=hdr).status_code == 409
-    client.clock.advance(61)
-    assert client.post(f"/api/visitors/{rid}/resend", headers=hdr).json()["state"] == "otp_sent"
-    assert client.post(f"/api/visitors/{rid}/verify", json={"code": code_of(sms)}, headers=hdr).json()["state"] == "verified"
-
-
-def test_visitor_code_refused_by_msg91_is_reported_honestly(client, sms):
-    # refuse only the visitor's number: the homeowner's "new visitor request" alert is sent by the worker thread at the same time
-    sms.refuse["919800000002"] = (200, {"type": "error", "message": "Invalid mobile number"})
-    r = start_visitor(client)
-    assert r["request"]["state"] == "otp_failed" and "phone number was refused" in r["request"]["code_delivery"]
-    assert client.get("/api/guests", headers=ADMIN).json()["items"] == []
-
-
-def test_code_never_reaches_logs(client, sms, caplog):
-    import logging
-
-    caplog.set_level(logging.DEBUG)
-    start_visitor(client)
-    assert code_of(sms) not in caplog.text
+def test_one_time_code_routes_are_gone(client):
+    assert client.post("/api/visitors/1/verify", json={"code": "123456"}, headers=ADMIN).status_code in (404, 405)
+    assert client.post("/api/visitors/1/resend", headers=ADMIN).status_code in (404, 405)
+    v = client.get("/api/notifications/config", headers=ADMIN).json()
+    assert "otp_template_id" not in v["msg91"]
+    assert client.put("/api/notifications/config", json={"msg91_otp_template_id": "abcdef123"}, headers=ADMIN).status_code == 422

@@ -4,6 +4,7 @@ import { formatClock, navigate, useClock, useDismiss, type Theme } from "../lib/
 import { useAlerts } from "../events/alerts";
 import { backendLabel, retryNow, useBackendInfo, useLiveUpdates } from "../lib/backend";
 import { BADGE_COLOR, eventRow, fmtEventTime, isUnread } from "../events/logic";
+import { VoiceToggle } from "../voice/useVoice";
 
 interface HeaderProps {
   title: string;
@@ -48,6 +49,7 @@ export function Header({ title, theme, onThemeChange, titleIcon }: HeaderProps) 
       </div>
 
       <div class="flex items-center gap-26 pt-20 pr-13">
+        <VoiceToggle />
         <Notifications />
         <ThemeSelector theme={theme} onChange={onThemeChange} />
       </div>

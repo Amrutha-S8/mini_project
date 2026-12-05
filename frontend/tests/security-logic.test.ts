@@ -32,8 +32,13 @@ describe("eventRow: AccessEngine decisions", () => {
   });
   test("HOLD resolutions, expiry and manual override", () => {
     expect(eventRow(decision({ outcome: "ALLOW", kind: "MANUAL", parent_id: 4, member_name: "Rohan S", reason: "x" })).title).toBe("HOLD Approved");
-    expect(eventRow(decision({ outcome: "DENY", kind: "MANUAL", parent_id: 4, reason: "x" })).title).toBe("HOLD Denied");
-    expect(eventRow(decision({ outcome: "DENY", kind: "TIMEOUT", parent_id: 4, reason: "x" })).title).toBe("HOLD Expired");
+    expect(eventRow(decision({ outcome: "DENY", kind: "MANUAL", parent_id: 4, member_name: "Rohan S", reason: "x" })).title).toBe("HOLD Denied");
+    expect(eventRow(decision({ outcome: "DENY", kind: "TIMEOUT", parent_id: 4, member_name: "Rohan S", reason: "x" })).title).toBe("HOLD Expired");
+    // an unknown visitor's approval request: rejected, expired, approved, and while it waits
+    expect(eventRow(decision({ outcome: "DENY", kind: "MANUAL", parent_id: 4, reason: "x" })).title).toBe("Visitor Rejected");
+    expect(eventRow(decision({ outcome: "DENY", kind: "TIMEOUT", parent_id: 4, reason: "x" })).title).toBe("Approval Request Expired");
+    expect(eventRow(decision({ outcome: "ALLOW", kind: "MANUAL", parent_id: 4, reason: "x" })).title).toBe("Visitor Approved");
+    expect(eventRow(decision({ outcome: "HOLD", kind: "AUTO", reason: "unknown person, waiting for administrator approval: x" })).title).toBe("Unknown Person: Waiting for Approval");
     const m = eventRow(decision({ outcome: "ALLOW", kind: "MANUAL", parent_id: null, reason: "manual override by homeowner: plumber" }));
     expect([m.title, m.who, m.details]).toEqual(["Manual Override Unlock", "Homeowner", "Reason: plumber"]);
   });

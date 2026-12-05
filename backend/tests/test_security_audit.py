@@ -44,11 +44,13 @@ def engine(clock):
 
 
 def deny_decision(db, eng, clock):
-    """A real, recorded DENY from AccessEngine (unknown face)."""
+    """A real, recorded DENY from AccessEngine (an unknown visitor's request, rejected by the homeowner)."""
     h = [Observation(clock() + i * 0.1, None, 0.1, -1, True) for i in range(3)]
     clock.advance(0.3)
-    _, d = eng.decide("cam", 7, h)
-    assert d is not None and d.outcome is Outcome.DENY
+    _, hold = eng.decide("cam", 7, h)
+    assert hold is not None and hold.outcome is Outcome.HOLD
+    d = eng.resolve_hold(hold.id, Outcome.DENY, "homeowner")
+    assert d.outcome is Outcome.DENY
     return d
 
 

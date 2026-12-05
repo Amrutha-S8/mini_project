@@ -305,8 +305,8 @@ def _guest_summary(db: Database, rows: list[dict], since: float, until: float) -
 
     first_time_visitors: phone numbers that started a first-visit request (each counted once).
     returning_guests:    registered guests who had an AccessEngine decision in the window after the visit they were approved on
-                         (entries by face or one-time code; the homeowner's admit-on-approval entry is the first visit).
-    attempts / allowed / denied / hold: guest decisions (same counting as the other figures); by_face / by_code: ALLOWs by evidence.
+                         (entries by face; the homeowner's admit-on-approval entry is the first visit).
+    attempts / allowed / denied / hold: guest decisions (same counting as the other figures); by_face: ALLOWs by face.
     """
     req = db.one("SELECT COUNT(DISTINCT phone) AS first_time, COALESCE(SUM(state IN ('approved','admitted')), 0) AS approved, "
                  "COALESCE(SUM(state = 'rejected'), 0) AS rejected, COALESCE(SUM(state = 'verified'), 0) AS awaiting "
@@ -319,8 +319,7 @@ def _guest_summary(db: Database, rows: list[dict], since: float, until: float) -
     return {"first_time_visitors": req["first_time"] or 0, "approved": req["approved"], "rejected": req["rejected"],
             "awaiting_approval": req["awaiting"], "returning_guests": len(returning), "attempts": len(g),
             "allowed": counts["authorized"], "denied": counts["denied"], "hold": counts["hold"],
-            "by_face": sum(1 for r in g if classify(r) == "authorized" and r.get("evidence") == "face"),
-            "by_code": sum(1 for r in g if classify(r) == "authorized" and r.get("evidence") == "otp")}
+            "by_face": sum(1 for r in g if classify(r) == "authorized" and r.get("evidence") == "face")}
 
 
 def camera_uptime(db: Database, since: float, until: float, active_sessions: tuple[str, ...] = ()) -> dict:
@@ -376,7 +375,7 @@ def monitoring_stats(db: Database, since: float, until: float, active_sessions: 
                  "FROM events WHERE type IN ('camera_connected', 'camera_disconnected') AND created_at >= ? AND created_at <= ?", w)
     rec = db.one("SELECT SUM(kind = 'AUTO' AND outcome = 'ALLOW' AND IFNULL(evidence, 'face') = 'face') AS recognized, "
                  "SUM(kind = 'AUTO' AND outcome = 'HOLD' AND reason LIKE 'recognition uncertain%') AS uncertain, "
-                 "SUM(kind = 'AUTO' AND outcome = 'DENY' AND member_id IS NULL AND member_name IS NULL AND guest_id IS NULL AND guest_name IS NULL) AS unknown, "
+                 "SUM(kind = 'AUTO' AND outcome IN ('DENY','HOLD') AND member_id IS NULL AND member_name IS NULL AND guest_id IS NULL AND guest_name IS NULL) AS unknown, "
                  "AVG(CASE WHEN kind = 'AUTO' AND outcome = 'ALLOW' AND IFNULL(evidence, 'face') = 'face' THEN similarity END) AS avg_match, "
                  "MIN(CASE WHEN kind = 'AUTO' AND outcome = 'ALLOW' AND IFNULL(evidence, 'face') = 'face' THEN similarity END) AS min_match "
                  "FROM access_decisions WHERE parent_id IS NULL AND created_at >= ? AND created_at <= ?", w)

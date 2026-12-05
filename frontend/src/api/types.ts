@@ -22,7 +22,7 @@ export interface DecisionDto {
   /** registered guest (member_id is then null) */
   guest_id?: number | null;
   guest_name?: string | null;
-  /** guests: how AccessEngine got the identity: face (camera), otp (one-time code), homeowner (approved a visitor) */
+  /** guests: how AccessEngine got the identity: face (camera), homeowner (approved a visitor); "otp" only in old records */
   evidence?: "face" | "otp" | "homeowner" | null;
 }
 
@@ -556,7 +556,7 @@ export interface DashboardSummaryDto {
   tamper: { total: number; liveness_failed: number; wrong_admin_tokens: number };
   pending_holds: { count: number; oldest_at: number | null };
   members: { total: number; active: number; enrolled: number };
-  guests: { total: number; active: number; with_face: number; attempts: number; allowed: number; by_face: number; by_code: number;
+  guests: { total: number; active: number; with_face: number; attempts: number; allowed: number; by_face: number;
             last_at: number | null; awaiting_approval: number; new_requests: number };
   camera: { connected: boolean; sessions: number; streaming: boolean; last_frame_at: number | null; label: string | null };
   recognition: { ready: boolean; reason: string | null; test_double: boolean; enrolled_faces: number };
@@ -578,7 +578,6 @@ export interface GuestAnalytics {
   denied: number;
   hold: number;
   by_face: number;
-  by_code: number;
 }
 
 export type GuestPermissionState = "active" | "scheduled" | "expired" | "used" | "revoked" | "deactivated" | "outside_hours";
@@ -609,7 +608,8 @@ export interface GuestDto {
   visits?: { id: number; created_at: number; outcome: Outcome; kind: string; reason: string; evidence: string | null; similarity: number | null }[];
 }
 
-export type VisitorState = "otp_sent" | "otp_failed" | "verified" | "approved" | "rejected" | "expired" | "cancelled" | "admitted" | "denied";
+/** "verified" = waiting for the homeowner (no one-time codes) */
+export type VisitorState = "verified" | "approved" | "rejected" | "expired" | "cancelled" | "admitted" | "denied";
 
 export interface VisitorRequestDto {
   id: number;
@@ -626,14 +626,9 @@ export interface VisitorRequestDto {
   decided_by: string | null;
   decision_note: string | null;
   entry_decision_id: number | null;
-  otp_sends: number;
-  last_otp_at: number | null;
   phone_masked: string;
-  code: { expires_at: number; attempts_left: number; resend_after: number; sends_left: number } | null;
-  /** the visitor-code SMS status: submitted / delivered, or "failed: <reason>" */
-  code_delivery?: string | null;
-  resend_after?: number;
-  sends_left?: number;
+  /** while waiting: when the request expires (unix seconds) */
+  expires_at: number | null;
   guest: GuestDto | null;
   face_registration: { available: boolean; consent?: GuestDto["face_consent"]; reason: string | null };
   entry: { id: number; outcome: Outcome; reason: string; created_at: number } | null;
@@ -680,7 +675,7 @@ export interface NotifyRecord { created_at: number; channel: string; status: str
 export interface NotifyConfigDto {
   status: NotifyStatus;
   missing: { sms: string[]; email: string[]; whatsapp?: string[] };
-  msg91: { authkey_set: boolean; template_id: string | null; otp_template_id: string | null; sender: string | null };
+  msg91: { authkey_set: boolean; template_id: string | null; sender: string | null };
   smtp: { host: string | null; port: number; user: string | null; password_set: boolean; from: string | null; security: "starttls" | "ssl" | "none" };
   whatsapp?: { token_set: boolean; phone_number_id: string | null; template: string; language: string; api_version: string;
     app_secret_set: boolean; webhook_url: string | null; verify_token: string | null };

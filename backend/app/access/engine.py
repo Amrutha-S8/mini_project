@@ -85,7 +85,7 @@ class Proposal:
 
 
 class GuestAccessError(Exception):
-    """A guest entry (one-time code or homeowner approval) that AccessEngine refuses to record."""
+    """A guest entry (homeowner approval) that AccessEngine refuses to record."""
 
 
 # ---------------------------------------------------------------- pure policy
@@ -183,9 +183,11 @@ def _evaluate(assessment: Assessment, member: dict | None, when: datetime, guest
     if st is FaceStatus.ANALYZING:
         return None
     if st is FaceStatus.UNKNOWN:
-        return Proposal(Outcome.DENY, "unknown person: " + assessment.reason, None, assessment.similarity)
+        # never opens by itself: the door stays locked and the homeowner approves or rejects (HOLD; expires after the
+        # HOLD timeout as a TIMEOUT DENY). Face recognition alone never lets an unknown visitor in.
+        return Proposal(Outcome.HOLD, "unknown person, waiting for administrator approval: " + assessment.reason, None, assessment.similarity)
     if st is FaceStatus.UNCERTAIN:
-        # never an automatic ALLOW: the homeowner decides, or a registered guest uses the one-time-code fallback
+        # never an automatic ALLOW: the homeowner decides
         return Proposal(Outcome.HOLD, "recognition uncertain: " + assessment.reason, assessment.member_id, assessment.similarity,
                         assessment.guest_id)
     # RECOGNIZED
@@ -256,6 +258,8 @@ class AccessEngine:
             return assessment, None
         key = (camera_id, track_id)
         with self._lock:
+            if proposal.outcome is Outcome.HOLD and self._hold_not_needed(camera_id, track_id, proposal, now):
+                return assessment, None
             last = self._last.get(key)
             if last is not None:
                 last_outcome, last_ts = last
@@ -269,46 +273,38 @@ class AccessEngine:
             self._last[key] = (decision.outcome, now)
         return assessment, decision
 
+    # an unknown face at the same camera this soon after another one is taken as the same visitor (looked away and back,
+    # which gives the face a new track id); later it is a new visit with its own request
+    UNKNOWN_MERGE_S = 30.0
+
+    def _hold_not_needed(self, camera_id: str, track_id: int, p: Proposal, now: float) -> bool:
+        """One approval request at a time: no second HOLD while this face (or, for an unknown visitor, any unknown face at
+        this camera) already waits, and none for a face whose request the homeowner just answered or that expired."""
+        cutoff = now - self.policy.hold_timeout_s
+        # still pending, even just past the timeout (housekeeping records the expiry within a second): no second request
+        if self.db.one("SELECT 1 FROM access_decisions WHERE hold_state = 'pending' AND camera_id = ? AND track_id = ?", (camera_id, track_id)):
+            return True
+        if p.member_id is None and p.guest_id is None and self.db.one(
+                "SELECT 1 FROM access_decisions WHERE hold_state = 'pending' AND camera_id = ? AND member_id IS NULL AND member_name IS NULL "
+                "AND guest_id IS NULL AND guest_name IS NULL AND created_at > ?", (camera_id, max(cutoff, now - self.UNKNOWN_MERGE_S))):
+            return True
+        last = self.db.one("SELECT kind, parent_id FROM access_decisions WHERE camera_id = ? AND track_id = ? ORDER BY id DESC LIMIT 1",
+                           (camera_id, track_id))
+        return bool(last and last["parent_id"] is not None and last["kind"] in ("MANUAL", "TIMEOUT"))
+
     def forget_track(self, camera_id: str, track_id: int) -> None:
         with self._lock:
             self._last.pop((camera_id, track_id), None)
 
-    # --- guest entry without a face match (AccessEngine checks the evidence itself; the visitor service only reports it)
-    OTP_ENTRY_MAX_AGE_S = 120.0
+    # --- guest entry after the homeowner approved a visitor request
     APPROVAL_ENTRY_MAX_AGE_S = 600.0
-
-    def otp_entry(self, request_id: int, camera_id: str | None = None) -> Decision:
-        """A registered guest proved their phone number with a one-time code (face uncertain, or no face registered).
-
-        AccessEngine reads the evidence from the database: the request must be an 'access' request, verified within the
-        last 2 minutes, with its one-time code consumed and no entry recorded yet. Then the guest's permission decides:
-        ALLOW (door opens) or DENY with the reason. Either way the decision is recorded and the request is closed.
-        """
-        with self._lock:
-            req = self.db.one("SELECT * FROM visitor_requests WHERE id = ?", (request_id,))
-            now = self.clock()
-            if req is None or req["kind"] != "access" or req["state"] != "verified" or req["entry_decision_id"] is not None:
-                raise GuestAccessError("no verified one-time-code entry is waiting for this request")
-            if req["verified_at"] is None or not 0 <= now - req["verified_at"] <= self.OTP_ENTRY_MAX_AGE_S:
-                raise GuestAccessError("the one-time code was verified too long ago; request a new code")
-            used = self.db.one("SELECT id FROM otp_codes WHERE request_id = ? AND state = 'used' ORDER BY id DESC LIMIT 1", (request_id,))
-            if used is None or req["guest_id"] is None:
-                raise GuestAccessError("no verified one-time code for this request")
-            guest = get_guest(self.db, req["guest_id"])
-            name = guest["name"] if guest else "guest"
-            refused = guest_refusal(guest, now, self.local_time(now))
-            proposal = (Proposal(Outcome.DENY, refused, None, None, req["guest_id"]) if refused else
-                        Proposal(Outcome.ALLOW, f"{name} (guest) verified by one-time code sent to their registered phone", None, None,
-                                 req["guest_id"]))
-            return self._record(proposal, Kind.AUTO, camera_id, None, None, "access-engine", None, guest=guest, evidence="otp",
-                                recheck_guest=True, close_request=(request_id, "verified"))
 
     def admit_approved_visitor(self, request_id: int, actor: str) -> Decision:
         """The homeowner approved a first-time visitor and chose to let them in now: a MANUAL ALLOW, recorded like a
         resolved HOLD. Refused when manual override is off, the approval is old, or the new permission is not valid now."""
         if not self.settings().manual_override_enabled:
-            raise GuestAccessError("manual override is turned off in Access Control Settings; the guest can enter with their face or "
-                                   "a one-time code once their permission is valid")
+            raise GuestAccessError("manual override is turned off in Access Control Settings; the guest can enter with their face "
+                                   "once their permission is valid")
         with self._lock:
             req = self.db.one("SELECT * FROM visitor_requests WHERE id = ?", (request_id,))
             now = self.clock()
@@ -432,7 +428,7 @@ class AccessEngine:
                 c.execute("UPDATE guests SET last_visit_at = ? WHERE id = ?", (now, p.guest_id))
             if close_request is not None:
                 req_id, expected = close_request
-                state = {"verified": "admitted" if p.outcome is Outcome.ALLOW else "denied", "approved": "admitted"}[expected]
+                state = {"approved": "admitted"}[expected]
                 if c.execute("UPDATE visitor_requests SET state = ?, entry_decision_id = ?, updated_at = ? WHERE id = ? AND state = ? "
                              "AND entry_decision_id IS NULL", (state, decision_id, now, req_id, expected)).rowcount != 1:
                     raise GuestAccessError("this visitor request was already used for an entry")  # rolls back: no decision, no unlock
@@ -442,8 +438,8 @@ class AccessEngine:
             guest_id=p.guest_id, guest_name=guest_name, evidence=evidence,
         )
         if self.events is not None:
-            unknown = p.member_id is None and p.guest_id is None
-            sev = {"ALLOW": "info", "HOLD": "warning", "DENY": "critical" if unknown else "warning"}[p.outcome.value]
+            unknown = p.member_id is None and p.guest_id is None and kind is Kind.AUTO
+            sev = {"ALLOW": "info", "HOLD": "critical" if unknown else "warning", "DENY": "critical" if unknown else "warning"}[p.outcome.value]
             self.events.emit(
                 "access_decision", sev, f"{p.outcome.value}: {p.reason}",
                 camera_id=camera_id, member_id=p.member_id, decision_id=decision_id, data=decision.to_dict(),

@@ -52,9 +52,11 @@ def test_new_camera_session_does_not_clear_another_persons_hold(app, clock):
         clock.advance(30)
         camera_session(c, clock, "stranger")  # page reload / reconnect: a new session, a different person
         holds = c.get("/api/access/decisions?pending_holds=true").json()["items"]
-        assert len(holds) == 1  # was 0: the stranger's DENY "resolved" the earlier HOLD (track ids restarted at 1)
+        # was 0: the stranger's decision "resolved" the earlier HOLD (track ids restarted at 1). Now both wait: Asha's
+        # uncertain HOLD and the stranger's own approval request
+        assert sorted(h["member_id"] is not None for h in holds) == [False, True]
         s = c.get("/api/security/summary?range=24h").json()
-        assert (s["total"], s["hold"], s["suspicious"], s["pending_holds"]) == (2, 1, 1, 1)
+        assert (s["total"], s["hold"], s["suspicious"], s["pending_holds"]) == (2, 1, 1, 2)
 
 
 def test_hold_replaced_by_newer_evidence_counts_once(app, clock):

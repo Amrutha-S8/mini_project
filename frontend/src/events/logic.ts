@@ -68,7 +68,6 @@ function decisionRow(e: SecurityEventDto, d: DecisionData) {
   if (d.guest_id || d.guest_name) {
     const who = `${d.guest_name ?? `Guest #${d.guest_id}`} (guest)`;
     if (d.outcome === "ALLOW") {
-      if (d.evidence === "otp") return { title: "Guest Entered (One-Time Code)", who, details: "Code verified · permission valid", badge: "ALLOW" as const };
       if (d.evidence === "homeowner") return { title: "Visitor Approved and Admitted", who, details: "Let in by the homeowner", badge: "ALLOW" as const };
       if (d.kind === "MANUAL") return { title: "HOLD Approved", who, details: "Approved by homeowner", badge: "ALLOW" as const };
       return { title: "Returning Guest Recognized", who, details: `Face recognized${sim} · permission valid`, badge: "ALLOW" as const };
@@ -78,20 +77,22 @@ function decisionRow(e: SecurityEventDto, d: DecisionData) {
       if (d.kind === "MANUAL") return { title: "HOLD Denied", who, details: "Denied by homeowner", badge: "DENY" as const };
       return { title: "Guest Access Denied", who, details: cap(reason.replace(/^.*?\(guest\)[:\s]*/, "")), badge: "DENY" as const };
     }
-    return { title: "Access On Hold", who: `Possibly ${who}`, details: `Recognition uncertain${sim} · one-time code fallback`, badge: "HOLD" as const };
+    return { title: "Access On Hold", who: `Possibly ${who}`, details: `Recognition uncertain${sim} · waiting for approval`, badge: "HOLD" as const };
   }
   if (d.outcome === "ALLOW") {
-    if (d.kind === "MANUAL" && d.parent_id) return { title: "HOLD Approved", who: name ?? "Visitor", details: "Approved by homeowner", badge: "ALLOW" as const };
+    if (d.kind === "MANUAL" && d.parent_id) return { title: name ? "HOLD Approved" : "Visitor Approved", who: name ?? "Visitor", details: "Approved by the administrator · door opened", badge: "ALLOW" as const };
     if (d.kind === "MANUAL") return { title: "Manual Override Unlock", who: "Homeowner", details: reason.replace(/^manual override by [^:]+:\s*/, "Reason: "), badge: "ALLOW" as const };
     return { title: "Access Granted", who: name ?? "Family member", details: `Face recognized${sim}`, badge: "ALLOW" as const };
   }
   if (d.outcome === "DENY") {
-    if (d.kind === "TIMEOUT") return { title: "HOLD Expired", who: name ?? "Unknown Visitor", details: "Not answered in time", badge: "DENY" as const };
-    if (d.kind === "MANUAL") return { title: "HOLD Denied", who: name ?? "Unknown Visitor", details: "Denied by homeowner", badge: "DENY" as const };
+    if (d.kind === "TIMEOUT") return { title: name ? "HOLD Expired" : "Approval Request Expired", who: name ?? "Unknown Visitor", details: "Not answered in time · door stayed closed", badge: "DENY" as const };
+    if (d.kind === "MANUAL") return { title: name ? "HOLD Denied" : "Visitor Rejected", who: name ?? "Unknown Visitor", details: "Rejected by the administrator · door stayed closed", badge: "DENY" as const };
     if (!d.member_id) return { title: "Access Denied", who: "Unknown Visitor", details: `Face not recognized${sim}`, badge: "DENY" as const };
     return { title: "Access Denied", who: name ?? "Member", details: cap(reason.replace(new RegExp(`^${escapeRe(name ?? "")}\\s*`), "")), badge: "DENY" as const };
   }
   const uncertain = reason.startsWith("recognition uncertain");
+  if (!d.member_id && !d.member_name && reason.startsWith("unknown person"))
+    return { title: "Unknown Person: Waiting for Approval", who: "Unknown Visitor", details: `Face not recognized${sim} · door closed`, badge: "HOLD" as const };
   return {
     title: "Access On Hold",
     who: uncertain ? (name ? `Possibly ${name}` : "Unconfirmed face") : name ?? "Visitor",
@@ -161,9 +162,7 @@ export function eventRow(e: SecurityEventDto): EventRowView {
       const step = String(d.step ?? "");
       const who = (d.guest_name as string | undefined) ?? (e.message.match(/(?:visitor|request: |approved: |rejected: )([^(:]+)/i)?.[1]?.trim() || "Visitor");
       const titles: Record<string, [string, StatusBadge, IconName]> = {
-        requested: ["New Visitor Request", "WARN", "userPlus"], code_requested: ["Guest Asked for a Code", "INFO", "keyRound"],
-        code_sent: ["One-Time Code Sent", "INFO", "keyRound"], code_failed: ["One-Time Code Not Sent", "WARN", "keyRound"],
-        code_rejected: ["Wrong One-Time Code", "WARN", "keyRound"], verified: ["Phone Verified", "INFO", "keyRound"],
+        requested: ["New Visitor Request", "WARN", "userPlus"], approval_needed: ["Visitor Waiting for Approval", "WARN", "userPlus"],
         approved: ["Guest Approved", "ALLOW", "userCheck"], rejected: ["Visitor Rejected", "DENY", "userX"],
         consent_given: ["Face Registration Consent", "INFO", "scanFace"], consent_declined: ["Face Registration Declined", "INFO", "scanFace"],
         face_registered: ["Guest Face Registered", "INFO", "scanFace"], face_deleted: ["Guest Face Data Deleted", "INFO", "scanFace"],

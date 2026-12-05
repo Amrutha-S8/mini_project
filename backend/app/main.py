@@ -259,7 +259,7 @@ def create_app(
     intel = IntelService(settings, db, events, notifier, llm=llm, llm_reason=llm_reason, clock=clock)
     events.add_listener(intel.on_event)
     camera = CameraService(vision, gallery, engine, events, db, settings.snapshots_dir, clock=clock)
-    # visitor requests and guests: one-time codes, homeowner approval, consent. It hands evidence to AccessEngine,
+    # visitor requests and guests: homeowner approval, consent (no one-time codes). It hands evidence to AccessEngine,
     # which decides; it has no reference to the door.
     visitors = VisitorService(settings, db, events, notifier, engine, reload_gallery, clock=clock)
     monitor = SecurityMonitor(events, clock=clock)  # tampering and untrusted-context indicators; no access to the door
@@ -929,8 +929,8 @@ def create_app(
 
     @app.post("/api/visitors", status_code=201, dependencies=[Depends(require_admin)])
     def visitor_start(body: dict, request: Request):
-        """A visitor who was not recognised: name, mobile number, optional purpose. Sends a one-time code by SMS.
-        The door stays locked; nothing here can open it."""
+        """A visitor who was not recognised: name, mobile number, optional purpose. The request waits for the homeowner
+        (who is notified); nothing is sent to the visitor. The door stays locked; nothing here can open it."""
         if not isinstance(body, dict) or set(body) - {"name", "phone", "purpose", "camera_id"}:
             raise HTTPException(422, "fields: name, phone, purpose, camera_id")
         req, token = _visitor_call(visitors.start, body.get("name"), body.get("phone"), body.get("purpose"), body.get("camera_id"), _client(request))
@@ -940,14 +940,6 @@ def create_app(
     def visitor_status(rid: int, request: Request):
         _visitor_call(visitors._own, rid, _vtoken(request))
         return _visitor_call(visitors.view, rid)
-
-    @app.post("/api/visitors/{rid}/verify", dependencies=[Depends(require_admin)])
-    def visitor_verify(rid: int, body: dict, request: Request):
-        return _visitor_call(visitors.verify, rid, _vtoken(request), str((body or {}).get("code") or "")[:12])
-
-    @app.post("/api/visitors/{rid}/resend", dependencies=[Depends(require_admin)])
-    def visitor_resend(rid: int, request: Request):
-        return _visitor_call(visitors.resend, rid, _vtoken(request))
 
     @app.post("/api/visitors/{rid}/cancel", dependencies=[Depends(require_admin)])
     def visitor_cancel(rid: int, request: Request):
@@ -981,13 +973,13 @@ def create_app(
 
     @app.get("/api/guests/requests", dependencies=[Depends(require_reader)])
     def list_visitor_requests(state: str = Query("pending", pattern="^(pending|open|all)$"), limit: int = Query(50, ge=1, le=200)):
-        states = {"pending": ("verified",), "open": ("otp_sent", "otp_failed", "verified", "approved"), "all": None}[state]
+        states = {"pending": ("verified",), "open": ("verified", "approved"), "all": None}[state]
         items = [r for r in visitors.requests(states, limit) if state != "pending" or r["kind"] == "register"]
         return {"items": items}
 
     @app.post("/api/guests/requests/{rid}/approve", dependencies=[Depends(require_admin)])
     def approve_visitor(rid: int, body: dict):
-        """Approve a verified first-time visitor: creates the guest with the chosen permission. With admit_now, AccessEngine
+        """Approve a waiting first-time visitor: creates the guest with the chosen permission. With admit_now, AccessEngine
         records a MANUAL ALLOW (needs Manual Override on) and opens the door through the normal path."""
         if not isinstance(body, dict) or set(body) - {"access_mode", "valid_from", "valid_until", "schedule", "admit_now", "note"}:
             raise HTTPException(422, "fields: access_mode, valid_from, valid_until, schedule, admit_now, note")
@@ -1564,7 +1556,7 @@ def create_app(
             gst = db.one("SELECT COUNT(*) AS total, COALESCE(SUM(status = 'active'), 0) AS active, "
                          "COALESCE(SUM(EXISTS (SELECT 1 FROM guest_faces f WHERE f.guest_id = g.id)), 0) AS with_face FROM guests g")
             gvis = db.one("SELECT COUNT(*) AS attempts, COALESCE(SUM(outcome = 'ALLOW'), 0) AS allowed, "
-                          "COALESCE(SUM(outcome = 'ALLOW' AND evidence = 'face'), 0) AS by_face, COALESCE(SUM(outcome = 'ALLOW' AND evidence = 'otp'), 0) AS by_code, "
+                          "COALESCE(SUM(outcome = 'ALLOW' AND evidence = 'face'), 0) AS by_face, "
                           "MAX(created_at) AS last_at FROM access_decisions WHERE guest_id IS NOT NULL AND parent_id IS NULL AND created_at >= ?", (since,))
             greq = db.one("SELECT COALESCE(SUM(state = 'verified' AND kind = 'register'), 0) AS awaiting, "
                           "COALESCE(SUM(kind = 'register' AND created_at >= ?), 0) AS new_requests FROM visitor_requests", (since,))
@@ -1582,9 +1574,9 @@ def create_app(
                        "camera": sum(v for k, v in mon.items() if str(k).startswith("tamper_")), "untrusted_context": mon.get("untrusted_context", 0)},
             "pending_holds": {"count": holds["n"], "oldest_at": holds["oldest"]},
             "members": {"total": mem["total"], "active": mem["active"], "enrolled": mem["enrolled"]},
-            # guests: registered, with face data, entries in the range (automatic by face / by one-time code), waiting for approval
+            # guests: registered, with face data, entries in the range (automatic by face), waiting for approval
             "guests": {"total": gst["total"], "active": gst["active"], "with_face": gst["with_face"], "attempts": gvis["attempts"],
-                       "allowed": gvis["allowed"], "by_face": gvis["by_face"], "by_code": gvis["by_code"], "last_at": gvis["last_at"],
+                       "allowed": gvis["allowed"], "by_face": gvis["by_face"], "last_at": gvis["last_at"],
                        "awaiting_approval": greq["awaiting"], "new_requests": greq["new_requests"]},
             "camera": {"connected": bool(sessions), "sessions": len(sessions),
                        "streaming": bool(last_frame and now - last_frame < LIVE_FRAME_S), "last_frame_at": last_frame,
@@ -1625,9 +1617,7 @@ def create_app(
             from urllib.parse import parse_qs
 
             payload = (parse_qs(payload).get("data") or [""])[0]  # type: ignore[arg-type]
-        unmatched = await run_in_threadpool(notifier.handle_dlr, payload)
-        for ref, status, desc in unmatched:  # maybe a visitor's code SMS
-            await run_in_threadpool(visitors.otp_callback, ref, status, f"MSG91 delivery report: {desc}" if status == "failed" else None)
+        await run_in_threadpool(notifier.handle_dlr, payload)
         return {"ok": True}
 
     def _wa_token_ok(token: str) -> bool:
@@ -1686,8 +1676,7 @@ def create_app(
         s = settings
         return {
             "status": _notify_status(), "missing": notifier.missing(),
-            "msg91": {"authkey_set": bool(s.msg91_authkey), "template_id": s.msg91_template_id, "otp_template_id": s.msg91_otp_template_id,
-                      "sender": s.msg91_sender},
+            "msg91": {"authkey_set": bool(s.msg91_authkey), "template_id": s.msg91_template_id, "sender": s.msg91_sender},
             "smtp": {"host": s.smtp_host, "port": s.smtp_port, "user": s.smtp_user, "password_set": bool(s.smtp_password), "from": s.smtp_from,
                      "security": s.smtp_security},
             "whatsapp": {"token_set": bool(s.whatsapp_token), "phone_number_id": s.whatsapp_phone_number_id, "template": s.whatsapp_template,
@@ -1705,7 +1694,7 @@ def create_app(
     def get_notify_config():
         return _notify_view()
 
-    ENV_NAMES = {"msg91_authkey": "MSG91_AUTHKEY", "msg91_template_id": "MSG91_TEMPLATE_ID", "msg91_otp_template_id": "MSG91_OTP_TEMPLATE_ID",
+    ENV_NAMES = {"msg91_authkey": "MSG91_AUTHKEY", "msg91_template_id": "MSG91_TEMPLATE_ID",
                  "msg91_sender": "MSG91_SENDER", "msg91_webhook_token": "MSG91_WEBHOOK_TOKEN", "smtp_host": "SMTP_HOST", "smtp_port": "SMTP_PORT",
                  "smtp_user": "SMTP_USER", "smtp_password": "SMTP_PASSWORD", "smtp_from": "SMTP_FROM", "smtp_security": "SMTP_SECURITY",
                  "whatsapp_token": "WHATSAPP_TOKEN", "whatsapp_phone_number_id": "WHATSAPP_PHONE_NUMBER_ID", "whatsapp_template": "WHATSAPP_TEMPLATE",
@@ -1734,7 +1723,6 @@ def create_app(
                 raise HTTPException(422, f"{k} must be one line of text")
             v = v.strip() if k != "smtp_password" else v
             bad = {"msg91_authkey": lambda x: not _TOKENISH.match(x), "msg91_template_id": lambda x: not re.fullmatch(r"[A-Za-z0-9]{6,40}", x),
-                   "msg91_otp_template_id": lambda x: not re.fullmatch(r"[A-Za-z0-9]{6,40}", x),
                    "msg91_sender": lambda x: not re.fullmatch(r"[A-Za-z]{6}", x), "smtp_host": lambda x: not _HOSTNAME.match(x),
                    "smtp_user": lambda x: len(x) > 120 or " " in x, "smtp_from": lambda x: not _EMAIL.match(x),
                    "smtp_security": lambda x: x not in ("starttls", "ssl", "none"), "smtp_password": lambda x: " #" in x or len(x) > 120,
@@ -1747,7 +1735,6 @@ def create_app(
             if v and bad[k](v):
                 raise HTTPException(422, {"msg91_authkey": "The MSG91 auth key looks wrong (copy it from MSG91 panel > Authkey)",
                                           "msg91_template_id": "The template ID looks wrong (MSG91 panel > SMS > Templates)",
-                                          "msg91_otp_template_id": "The template ID looks wrong (MSG91 panel > SMS > Templates)",
                                           "msg91_sender": "The sender ID must be 6 letters", "smtp_host": "Enter a mail server name, e.g. smtp.gmail.com",
                                           "smtp_user": "Enter the SMTP user name without spaces", "smtp_from": "Enter a valid sender email address",
                                           "smtp_security": "Security must be starttls, ssl or none",

@@ -79,7 +79,7 @@ try {
   check("Pending approvals lists the backend's pending HOLDs", (await page.locator("[data-hold-id]").count()) === pending.length && pending.length > 0, `${pending.length}`);
   await page.screenshot({ path: `${out}/p3-pending.png` });
   const h = pending[0];
-  await page.locator(`[data-hold-id="${h.id}"]`).getByRole("button", { name: "Deny" }).click();
+  await page.locator(`[data-hold-id="${h.id}"]`).getByRole("button", { name: "Reject" }).click();
   await sleep(1500);
   const after = (await api("/api/access/decisions?pending_holds=true")).items;
   check("Deny resolves the HOLD through AccessEngine (recorded, no longer pending)", !after.some((x) => x.id === h.id)

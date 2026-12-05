@@ -135,12 +135,13 @@ def test_family_member_recognized_and_allowed(client):
         assert t in types
 
 
-def test_unknown_person_denied_alerted_and_not_enrolled(client):
+def test_unknown_person_waits_alerted_and_not_enrolled(client):
     enroll(client)
     before = client.get("/api/members", headers=ADMIN).json()["items"][0]["face_count"]
     _, res = stream(client, [frame("stranger")] * 4)
     f = res[2]["faces"][0]
-    assert f["status"] == "unknown" and f["member"] is None and f["decision"]["outcome"] == "DENY"
+    assert f["status"] == "unknown" and f["member"] is None and f["decision"]["outcome"] == "HOLD"
+    assert client.get("/api/door").json()["state"] == "LOCKED"
     ev = client.get("/api/events?type=unknown_person").json()["items"]
     assert len(ev) == 1 and ev[0]["has_snapshot"]
     snap = client.get(f"/api/events/{ev[0]['id']}/snapshot")

@@ -68,7 +68,7 @@ class OutboxMsg91:
     def __call__(self, url, body, headers):
         self.n += 1
         r = (body.get("recipients") or [{}])[0]
-        text = r.get("otp") and f"Your visitor code is {r['otp']}" or " ".join(str(r.get(k, "")) for k in ("name", "alert", "time"))
+        text = " ".join(str(r.get(k, "")) for k in ("name", "alert", "time"))
         with open(self.path, "a") as f:
             f.write(json.dumps({"to": "+" + str(r.get("mobiles", "")), "body": text, "at": time.time()}) + "\n")
         return 200, json.dumps({"type": "success", "message": f"req{self.n:08d}"})
@@ -78,7 +78,7 @@ def main() -> None:
     data = Path(sys.argv[1])
     data.mkdir(parents=True, exist_ok=True)
     settings = Settings(data_dir=data, db_path=data / "ui-guest.db", frontend_dist=ROOT.parent / "frontend" / "dist",
-                        msg91_authkey="421337testAuthKey0000001", msg91_template_id="65a1b2c3d4e5f60718293a4b", msg91_otp_template_id="65a1b2c3d4e5f60718293a4c",
+                        msg91_authkey="421337testAuthKey0000001", msg91_template_id="65a1b2c3d4e5f60718293a4b",
                         homeowner_phone="+919800000001", policy=AccessPolicy(hold_timeout_s=600), unlock_seconds=5.0)
     app = create_app(settings, analyzer_factory=lambda s: (ScriptedPerson(data), None), notifier_transport=OutboxMsg91(data))
     print(f"TEST DOUBLE guest server, data in {data}", flush=True)

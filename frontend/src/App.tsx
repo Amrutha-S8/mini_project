@@ -1,6 +1,9 @@
 import { AdminTokenDialog } from "./access/ui";
 import { Sidebar } from "./components/Sidebar";
 import { Header } from "./components/Header";
+import { DoorPanel } from "./door/DoorPanel";
+import { useDoorStatus } from "./door/useDoorStatus";
+import { useVoiceAnnouncer } from "./voice/useVoice";
 import { AccessOverviewCard, ConnectionBanner, QuickActionsCard, RecentActivityCard, SecurityStatusCard, TotalEventsCard } from "./components/Cards";
 import { retryNow, useBackendInfo } from "./lib/backend";
 import { useEffect } from "preact/hooks";
@@ -19,6 +22,7 @@ export function App() {
   const isDashboard = route === "dashboard";
   const scanning = useStageScanning();
   const title = routes.find((r) => r.id === route)!.label;
+  useVoiceAnnouncer(); // on every page: announcements follow the backend's recorded decisions
 
   return (
     <div class="app-shell">
@@ -74,6 +78,7 @@ export function App() {
 /** Every other route has its own page above, so this is the Dashboard. All values come from the backend. */
 function DashboardCards() {
   const { data, errors, range, setRange, reload } = useDashboard();
+  const doorStatus = useDoorStatus();
   const backend = useBackendInfo();
   const online = backend.state === "checking" ? null : backend.state === "online";
   const stage = stageStatus(online, data.today, errors.summary);
@@ -90,11 +95,13 @@ function DashboardCards() {
         <TotalEventsCard s={data.today} err={errors.summary} />
         <RecentActivityCard items={data.recent} err={errors.recent} onRetry={retry} />
       </div>
-      {/* centre: only the 3D animation (the scanning beam follows the camera); a warning appears only while the backend is unreachable */}
-      <div class="center-spacer dash-center flex min-h-0 flex-col items-center px-14 pb-12">
+      {/* centre: the 3D animation (the scanning beam follows the camera), the virtual door under it, and a warning only
+          while the backend is unreachable */}
+      <div class="center-spacer dash-center flex min-h-0 flex-col items-center justify-between px-14 pb-12">
         <div class="flex max-w-full flex-col items-center gap-6 pt-2">
           <ConnectionBanner state={backend.state} lastOkAt={backend.lastOkAt} nextCheckAt={backend.nextCheckAt} database={errors.summary === "database" ? false : backend.database} onRetry={retry} />
         </div>
+        <div class="dash-door"><DoorPanel status={doorStatus} /></div>
       </div>
       <div class="right-col flex min-h-0 flex-col pb-12">
         <AccessOverviewCard s={data.overview} err={errors.overview} range={range} onRange={setRange} />

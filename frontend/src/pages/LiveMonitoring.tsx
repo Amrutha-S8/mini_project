@@ -1,6 +1,6 @@
 import { AuthedImg } from "../components/AuthedImg";
 import type { ComponentChildren } from "preact";
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { Icon, type IconName } from "../components/Icon";
 import { SecureShield } from "../components/Graphics";
 import { Portal } from "../components/Portal";
@@ -12,6 +12,9 @@ import { useBackendFeed } from "../live/useBackendFeed";
 import { useCamera } from "../live/useCamera";
 import { useRecognition } from "../live/useRecognition";
 import { VisitorDialog } from "../guests/VisitorDialog";
+import { DoorPanel } from "../door/DoorPanel";
+import { faceDoorChip, UNKNOWN_LABEL } from "../door/logic";
+import { useDoorStatus, type DoorStatus } from "../door/useDoorStatus";
 
 const ALERT_WINDOW_S = 10 * 60;
 
@@ -41,6 +44,7 @@ export function LiveMonitoring() {
   // paused while a visitor registers: their own frames would only add repeated "unknown person" decisions
   const rec = useRecognition(videoRef, live && !visitor, { label: cam.state.label, width: cam.state.width, height: cam.state.height });
   const feed = useBackendFeed();
+  const doorStatus = useDoorStatus();
   const now = useClock();
 
   // Ask for the camera when the page opens (the browser shows its permission prompt).
@@ -52,15 +56,12 @@ export function LiveMonitoring() {
   const unknownEvents = feed.events.filter((e) => e.type === "unknown_person");
   const latestUnknown = unknownEvents[0] ?? null;
   const recentThreats = unknownEvents.filter((e) => now.getTime() / 1000 - e.created_at < ALERT_WINDOW_S).length;
-  const pendingHold = useMemo(() => {
-    const holds = feed.events.filter((e) => e.type === "access_decision" && e.data?.outcome === "HOLD");
-    return holds.length > 0 && now.getTime() / 1000 - holds[0].created_at < 60 ? holds[0] : null;
-  }, [feed.events, Math.floor(now.getTime() / 5000)]);
+  const pendingHold = doorStatus.pending.length > 0; // from the backend: AccessEngine HOLDs still waiting for the homeowner
 
   return (
     <>
       <div class="live-left flex min-h-0 flex-col gap-12">
-        <CameraCard cam={cam} rec={rec} videoRef={videoRef} stageRef={stageRef} now={now.getTime()} onVisitor={() => setVisitor(true)} />
+        <CameraCard cam={cam} rec={rec} videoRef={videoRef} stageRef={stageRef} now={now.getTime()} onVisitor={() => setVisitor(true)} door={doorStatus} />
         <ActivityCard events={feed.events} reachable={feed.reachable} />
       </div>
       <div class="live-right flex min-h-0 flex-col gap-12">
@@ -71,7 +72,7 @@ export function LiveMonitoring() {
           notMonitoringReason={!live ? "Camera is off" : rec.vision?.ready === false ? "Face recognition unavailable" : "Recognition backend not connected"}
           threats={recentThreats}
           hold={pendingHold}
-          door={feed.door?.state ?? null}
+          door={doorStatus.door?.state ?? null}
         />
         <AlertCard event={latestUnknown} reachable={feed.reachable} />
       </div>
@@ -82,7 +83,8 @@ export function LiveMonitoring() {
 
 /* ------------------------------------------------------------------ camera */
 
-function CameraCard({ cam, rec, videoRef, stageRef, now, onVisitor }: {
+function CameraCard({ cam, rec, videoRef, stageRef, now, onVisitor, door }: {
+  door: DoorStatus;
   cam: ReturnType<typeof useCamera>;
   rec: ReturnType<typeof useRecognition>;
   videoRef: { current: HTMLVideoElement | null };
@@ -150,7 +152,7 @@ function CameraCard({ cam, rec, videoRef, stageRef, now, onVisitor }: {
           <div class="pointer-events-none absolute inset-0" aria-live="polite">
             {faces.map((f) => {
               const rect = mapBoxToView(f.box, det.frame!, view);
-              return <FaceBox key={f.track_id} face={f} rect={rect} labelInside={rect.top / unit < topReserve + 32} />;
+              return <FaceBox key={f.track_id} face={f} rect={rect} labelInside={rect.top / unit < topReserve + 32} door={door} />;
             })}
           </div>
         )}
@@ -160,19 +162,20 @@ function CameraCard({ cam, rec, videoRef, stageRef, now, onVisitor }: {
         {flash && <div class="absolute inset-0 bg-white/60" />}
 
         {live && (
-          <div class="absolute bottom-8 left-8 rounded-6 bg-[rgba(0,4,16,0.72)] px-8 py-3 text-11 font-medium tabular-nums">
+          <div class="live-stamp absolute left-8 rounded-6 bg-[rgba(0,4,16,0.72)] px-8 py-3 text-11 font-medium tabular-nums">
             {fmtStamp(now)}
           </div>
         )}
         {live && (
-          // the door screen's way in for visitors who were not recognised (first visit, or a guest using a one-time code)
+          // the door screen's way in for visitors who were not recognised (first visit: name and phone, then the homeowner approves)
           <button type="button" data-testid="visitor-open" onClick={onVisitor}
-            class={`visitor-chip absolute right-8 bottom-8 flex h-26 cursor-pointer items-center gap-6 rounded-6 px-10 text-11 font-semibold ${
+            class={`visitor-chip live-stamp absolute right-8 flex h-26 cursor-pointer items-center gap-6 rounded-6 px-10 text-11 font-semibold ${
               faces.some((f) => f.status === "unknown" || f.status === "uncertain") ? "visitor-chip-alert" : ""}`}>
             <Icon name="userPlus" size="0.9rem" strokeWidth={2.2} />
             {faces.some((f) => f.status === "unknown" || f.status === "uncertain") ? "Not recognised? Visitor check-in" : "Visitor check-in"}
           </button>
         )}
+        <div class="door-overlay"><DoorPanel status={door} compact /></div>
       </div>
 
       <div class="mt-10 grid grid-cols-5 gap-10">
@@ -200,9 +203,10 @@ function LiveChip({ status }: { status: string }) {
   );
 }
 
-function FaceBox({ face, rect, labelInside }: { face: FaceDto; rect: { left: number; top: number; width: number; height: number }; labelInside: boolean }) {
+function FaceBox({ face, rect, labelInside, door }: { face: FaceDto; rect: { left: number; top: number; width: number; height: number }; labelInside: boolean; door: DoorStatus }) {
   const s = faceStyle(face);
-  const outcome = face.last_decision?.outcome;
+  // the door, as the backend reports it: never ALLOW / DENY / HOLD, and never "open" before the backend unlocked it
+  const chip = faceDoorChip(face, door.door, door.pendingIds);
   return (
     <div
       class={`face-box face-${s.tone} absolute`}
@@ -210,13 +214,13 @@ function FaceBox({ face, rect, labelInside }: { face: FaceDto; rect: { left: num
       data-status={face.status}
     >
       <div class={`face-label absolute ${labelInside ? "top-4" : "-top-28"} left-1/2 flex -translate-x-1/2 items-center gap-5 rounded-6 px-8 py-3 text-11 font-semibold whitespace-nowrap`}>
-        {s.label}
+        {face.status === "unknown" ? UNKNOWN_LABEL : s.label}
         {face.status === "recognized" && <Icon name="check" size="0.75rem" strokeWidth={3} />}
         {face.status === "unknown" && <Icon name="triangleAlert" size="0.75rem" strokeWidth={2.6} />}
       </div>
-      {(outcome || face.similarity !== null) && (
+      {(chip || face.similarity !== null) && (
         <div class="absolute -bottom-20 left-1/2 flex -translate-x-1/2 gap-4 text-9 font-semibold whitespace-nowrap">
-          {outcome && <span class={`decision-chip decision-${outcome.toLowerCase()} rounded-4 px-5 py-1`}>{outcome}</span>}
+          {chip && <span class={`door-chip door-chip-${chip.tone} rounded-4 px-5 py-1`} data-testid="face-door">{chip.text}</span>}
           {face.similarity !== null && (
             <span class="rounded-4 bg-[rgba(0,4,16,0.7)] px-5 py-1 text-(color:--text-muted)" title="Cosine similarity from the ArcFace model">
               sim {face.similarity.toFixed(2)}
@@ -380,21 +384,21 @@ function SecurityStatusCard({ reachable, monitoring, notMonitoringReason, threat
   monitoring: boolean;
   notMonitoringReason: string;
   threats: number;
-  hold: EventDto | null;
+  hold: boolean;
   door: string | null;
 }) {
   const offline = reachable === false;
   const alert = threats > 0;
   // "Secure" is only claimed while the camera is live AND real face recognition is running.
   const blind = offline || !monitoring;
-  const state = alert ? "Alert" : offline ? "Unknown" : hold ? "On Hold" : blind ? "Not Monitoring" : "Secure";
+  const state = alert ? "Alert" : offline ? "Unknown" : hold ? "Waiting" : blind ? "Not Monitoring" : "Secure";
   const color = alert ? "text-bad" : blind || hold ? "text-hold" : "text-ok text-glow-green";
   const detail = offline
     ? "Backend unreachable"
     : alert
       ? `${threats} unknown person alert${threats > 1 ? "s" : ""} (10 min)`
       : hold
-        ? "Access decision on HOLD"
+        ? "Waiting for administrator approval"
         : blind
           ? notMonitoringReason
           : "No suspicious activity";

@@ -30,8 +30,9 @@ WITH roots AS (
 )
 SELECT COUNT(*) AS total,
        COALESCE(SUM(fin = 'ALLOW'), 0) AS authorized,
-       COALESCE(SUM(fin = 'HOLD'), 0) AS hold,
-       COALESCE(SUM(fin = 'DENY' AND outcome = 'DENY' AND member_id IS NULL AND IFNULL(member_name, '') = ''
+       COALESCE(SUM(fin = 'HOLD' AND NOT (member_id IS NULL AND IFNULL(member_name, '') = '' AND guest_id IS NULL AND IFNULL(guest_name, '') = '')), 0) AS hold,
+       -- unknown visitors not let in: waiting for approval, rejected or expired
+       COALESCE(SUM(fin != 'ALLOW' AND member_id IS NULL AND IFNULL(member_name, '') = ''
                     AND guest_id IS NULL AND IFNULL(guest_name, '') = ''), 0) AS suspicious,
        COALESCE(SUM(kind = 'MANUAL' AND guest_id IS NULL AND IFNULL(guest_name, '') = ''), 0) AS manual
 FROM counted

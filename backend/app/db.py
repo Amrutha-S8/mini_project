@@ -185,12 +185,12 @@ CREATE TABLE IF NOT EXISTS notification_jobs (
 CREATE UNIQUE INDEX IF NOT EXISTS ux_jobs_dedupe ON notification_jobs(dedupe) WHERE dedupe IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ix_jobs_state ON notification_jobs(state, next_at);
 CREATE INDEX IF NOT EXISTS ix_jobs_sid ON notification_jobs(sid);
--- v5: guests. A visitor becomes a guest only after a verified one-time code AND the homeowner's approval.
+-- v5: guests. A visitor becomes a guest only after the homeowner's approval.
 -- Face data is stored only with the guest's consent. AccessEngine reads `guests` to check the permission.
 CREATE TABLE IF NOT EXISTS guests (
   id INTEGER PRIMARY KEY,
   name TEXT NOT NULL,
-  phone TEXT NOT NULL UNIQUE,         -- E.164, verified by a one-time code
+  phone TEXT NOT NULL UNIQUE,         -- E.164, given by the visitor
   purpose TEXT,
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','deactivated','revoked')),
   access_mode TEXT NOT NULL CHECK (access_mode IN ('once','recurring')),
@@ -245,6 +245,7 @@ CREATE TABLE IF NOT EXISTS visitor_requests (
 CREATE INDEX IF NOT EXISTS ix_visitor_state ON visitor_requests(state, created_at);
 CREATE INDEX IF NOT EXISTS ix_visitor_phone ON visitor_requests(phone, created_at);
 CREATE INDEX IF NOT EXISTS ix_visitor_kind ON visitor_requests(kind, created_at);
+-- otp_codes and the otp_* columns: left from the removed one-time-code step (kept so existing databases open unchanged; unused)
 CREATE TABLE IF NOT EXISTS otp_codes (
   id INTEGER PRIMARY KEY,
   request_id INTEGER NOT NULL REFERENCES visitor_requests(id) ON DELETE CASCADE,
@@ -296,7 +297,7 @@ class Database:
         for col, decl in (("photo", "TEXT"), ("photo_updated_at", "REAL"), ("enroll_error", "TEXT")):
             if col not in have:
                 self._conn.execute(f"ALTER TABLE members ADD COLUMN {col} {decl}")
-        # v5: guest decisions. evidence: 'face' (camera), 'otp' (one-time code), 'homeowner' (approved a visitor request)
+        # v5: guest decisions. evidence: 'face' (camera), 'homeowner' (approved a visitor request); 'otp' only in records from before codes were removed
         have = {r["name"] for r in self._conn.execute("PRAGMA table_info(access_decisions)").fetchall()}
         for col, decl in (("guest_id", "INTEGER REFERENCES guests(id) ON DELETE SET NULL"), ("guest_name", "TEXT"), ("evidence", "TEXT")):
             if col not in have:
@@ -306,7 +307,7 @@ class Database:
         have = {r["name"] for r in self._conn.execute("PRAGMA table_info(notification_jobs)").fetchall()}
         if "short" not in have:
             self._conn.execute("ALTER TABLE notification_jobs ADD COLUMN short TEXT")
-        # one-time code SMS: MSG91 request id and its delivery state (queued / sent / delivered / failed: <reason>)
+        # left from the removed one-time-code SMS (unused; kept so older databases keep their columns)
         have = {r["name"] for r in self._conn.execute("PRAGMA table_info(visitor_requests)").fetchall()}
         for col in ("otp_sid", "otp_delivery"):
             if col not in have:

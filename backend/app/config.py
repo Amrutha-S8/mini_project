@@ -104,7 +104,6 @@ class Settings:
     # SMS: MSG91 Flow API (https://control.msg91.com/api/v5/flow). The auth key stays in backend/.env only.
     msg91_authkey: str | None = None
     msg91_template_id: str | None = None  # alert template; variables ##name##, ##alert##, ##time##
-    msg91_otp_template_id: str | None = None  # optional visitor-code template with ##otp## (else the alert template is used)
     msg91_sender: str | None = None  # optional; only when the template uses a sender id from the API
     msg91_webhook_token: str | None = None  # secret part of the delivery-report URL (generated on save)
     # Email: SMTP. The password stays in backend/.env only.
@@ -144,12 +143,7 @@ class Settings:
     # https address MSG91 can reach (e.g. a tunnel): enables SMS delivery reports (webhook). Also used for signed snapshot links.
     # 15-minute link. Unset (default) = no snapshot leaves the laptop.
     public_base_url: str | None = None
-    # first-time visitors: one-time code (SMS through the same MSG91 account) and request limits
-    otp_ttl_s: float = 300.0  # a code expires after 5 minutes
-    otp_max_attempts: int = 5  # wrong tries per code, then the code is locked
-    otp_resend_cooldown_s: float = 60.0
-    otp_max_sends: int = 3  # codes per visitor request
-    otp_phone_hourly_limit: int = 5  # codes per phone number per hour
+    # first-time visitors: request limits and the homeowner's approval window
     visitor_host_hourly_limit: int = 10  # new visitor requests per device per hour
     visitor_approval_timeout_s: float = 1800.0  # a verified request waits this long for the homeowner, then expires
     guest_face_window_s: float = 1800.0  # after approval or entry, the visitor's screen may register the face for this long
@@ -209,7 +203,6 @@ def load_settings() -> Settings:
         snapshot_retention_days=_i("SHS_SNAPSHOT_RETENTION_DAYS", 30),
         msg91_authkey=(os.environ.get("MSG91_AUTHKEY") or "").strip() or None,
         msg91_template_id=(os.environ.get("MSG91_TEMPLATE_ID") or "").strip() or None,
-        msg91_otp_template_id=(os.environ.get("MSG91_OTP_TEMPLATE_ID") or "").strip() or None,
         msg91_sender=(os.environ.get("MSG91_SENDER") or "").strip() or None,
         msg91_webhook_token=(os.environ.get("MSG91_WEBHOOK_TOKEN") or "").strip() or None,
         smtp_host=(os.environ.get("SMTP_HOST") or "").strip() or None,
@@ -238,11 +231,6 @@ def load_settings() -> Settings:
         ai_daily_report_hour=_i("SHS_AI_DAILY_REPORT_HOUR", 21),
         knowledge_dir=_path("SHS_KNOWLEDGE_DIR", BACKEND_ROOT / "knowledge"),
         public_base_url=_https_or_none(os.environ.get("SHS_PUBLIC_BASE_URL")),
-        otp_ttl_s=_bounded("SHS_OTP_TTL_S", 300.0, 60.0, 900.0),
-        otp_max_attempts=int(_bounded("SHS_OTP_MAX_ATTEMPTS", 5, 1, 10)),
-        otp_resend_cooldown_s=_bounded("SHS_OTP_RESEND_COOLDOWN_S", 60.0, 15.0, 600.0),
-        otp_max_sends=int(_bounded("SHS_OTP_MAX_SENDS", 3, 1, 5)),
-        otp_phone_hourly_limit=int(_bounded("SHS_OTP_PHONE_HOURLY_LIMIT", 5, 1, 20)),
         visitor_host_hourly_limit=int(_bounded("SHS_VISITOR_HOST_HOURLY_LIMIT", 10, 1, 100)),
         visitor_approval_timeout_s=_bounded("SHS_VISITOR_APPROVAL_TIMEOUT_S", 1800.0, 60.0, 86400.0),
     )

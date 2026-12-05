@@ -1,13 +1,13 @@
 """Visitor requests and guest management.
 
-First visit:   unknown face (AccessEngine DENY, door locked) -> visitor enters name, mobile, purpose -> one-time code by SMS
-               -> code verified -> homeowner approves (sets the permission) or rejects -> visitor consents (or declines) to
-               face registration -> five-angle face scan -> registered guest.
-Later visits:  the camera recognises the guest -> AccessEngine checks the permission -> ALLOW / DENY. No code, no approval.
-Fallback:      face uncertain or not registered -> the guest asks for a one-time code -> AccessEngine.otp_entry decides.
+First visit:   visitor enters name, mobile and purpose at the door -> the request waits for the homeowner (notified) ->
+               approve (sets the permission; optionally "let them in now") or reject; no answer in time = expired ->
+               visitor consents (or declines) to face registration -> face scan -> registered guest.
+Later visits:  the camera recognises the guest -> AccessEngine checks the permission -> ALLOW / DENY. No approval.
+(An unknown face at the camera is handled by AccessEngine itself: a HOLD the homeowner approves or rejects.)
 
-This service never unlocks anything and never creates decisions. It records the steps, sends the codes and hands the
-evidence (a verified code, an approval) to AccessEngine, which re-reads it from the database before deciding.
+No one-time codes: nothing is sent to the visitor. This service never unlocks anything and never creates decisions.
+It records the steps and hands the homeowner's approval to AccessEngine, which re-reads it from the database.
 """
 
 from __future__ import annotations
@@ -24,7 +24,6 @@ from typing import Callable
 from ..access.engine import AccessEngine, GuestAccessError
 from ..db import Database
 from . import permission
-from .otp import OtpStore, load_key
 from .store import (delete_guest_faces, get_guest, get_request, guest_by_phone, guest_visits, list_guests, mask_phone,
                     normalize_phone, public_request, update_guest)
 from .store import create_guest as _create_guest
@@ -32,7 +31,8 @@ from .store import create_guest as _create_guest
 log = logging.getLogger("shs.guests")
 
 HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
-OPEN_STATES = ("otp_sent", "otp_failed", "verified")
+OPEN_STATES = ("verified",)  # "verified" = waiting for the homeowner (the name predates the removed code step)
+LEGACY_CODE_STATES = ("otp_sent", "otp_failed")  # requests left from the removed one-time-code step: expired at start-up
 MAX_VALID_DAYS = 366
 
 
@@ -77,7 +77,6 @@ class VisitorService:
                  clock: Callable[[], float] = time.time, local_time: Callable[[float], datetime] = datetime.fromtimestamp):
         self.s, self.db, self.events, self.notifier, self.engine = settings, db, events, notifier, engine
         self.reload_gallery, self.clock, self.local_time = reload_gallery, clock, local_time
-        self.otp = OtpStore(db, load_key(settings.data_dir), settings.otp_ttl_s, settings.otp_max_attempts)
 
     # ------------------------------------------------------------ visitor's screen
     def start(self, name, phone, purpose, camera_id, host: str) -> tuple[dict, str]:
@@ -99,68 +98,22 @@ class VisitorService:
             self._event("visitor", "warning", f"Visitor request refused: {guest['name']} (guest) is deactivated", step="refused_deactivated",
                         guest=guest)
             raise VisitorError(403, "guest access for this number is turned off; please contact the homeowner")
-        kind = "access" if guest else "register"
-        name = guest["name"] if guest else _text(name, "name", 60, True)
-        self._phone_limit(number, now)
+        if guest:
+            raise VisitorError(409, "this number already belongs to a registered guest: look at the camera to enter, or ask the homeowner")
+        name = _text(name, "name", 60, True)
         token = secrets.token_urlsafe(24)
         with self.db.tx() as c:
             # one open request per phone number: an earlier unfinished one stops here
             c.execute(f"UPDATE visitor_requests SET state = 'cancelled', updated_at = ? WHERE phone = ? AND state IN ({','.join('?' * len(OPEN_STATES))})",
                       (now, number, *OPEN_STATES))
-            cur = c.execute("INSERT INTO visitor_requests (created_at, updated_at, kind, name, phone, purpose, state, camera_id, guest_id, client_hash, host) "
-                            "VALUES (?,?,?,?,?,?,'otp_sent',?,?,?,?)",
-                            (now, now, kind, name, number, purpose, camera_id, guest["id"] if guest else None, _hash(token), host))
+            cur = c.execute("INSERT INTO visitor_requests (created_at, updated_at, kind, name, phone, purpose, state, camera_id, verified_at, "
+                            "client_hash, host) VALUES (?,?,'register',?,?,?,'verified',?,?,?,?)",
+                            (now, now, name, number, purpose, camera_id, now, _hash(token), host))
             rid = int(cur.lastrowid)
-        if kind == "register":
-            self._event("visitor", "warning", f"New visitor request: {name}" + (f" ({purpose})" if purpose else ""), step="requested", rid=rid,
-                        camera_id=camera_id)
-        else:
-            self._event("visitor", "info", f"Registered guest {name} asked for a one-time code", step="code_requested", rid=rid, guest=guest,
-                        camera_id=camera_id)
-        try:
-            self._send_code(get_request(self.db, rid))  # type: ignore[arg-type]
-        except VisitorError as e:
-            if e.status != 503:
-                raise
-            # not delivered: the request is kept as otp_failed (nothing verified) so this screen can show why and resend later
+        # the event is the approval request: the notifier sends it to the homeowner (phone masked)
+        self._event("visitor", "warning", f"Visitor {name} ({mask_phone(number)}) is at the door and asks to enter"
+                    + (f" ({purpose})" if purpose else ""), step="approval_needed", rid=rid, camera_id=camera_id)
         return self.view(rid), token
-
-    def resend(self, rid: int, token: str) -> dict:
-        req = self._own(rid, token)
-        if req["state"] not in ("otp_sent", "otp_failed"):
-            raise VisitorError(409, "a new code is not needed for this request")
-        now = self.clock()
-        if req["last_otp_at"] and now - req["last_otp_at"] < self.s.otp_resend_cooldown_s:
-            wait = int(self.s.otp_resend_cooldown_s - (now - req["last_otp_at"])) + 1
-            raise VisitorError(429, f"wait {wait} s before asking for a new code", retry_after=wait)
-        if req["otp_sends"] >= self.s.otp_max_sends:
-            raise VisitorError(429, "no more codes for this request; start again later")
-        self._phone_limit(req["phone"], now)
-        self._send_code(req)
-        return self.view(rid)
-
-    def verify(self, rid: int, token: str, code: str) -> dict:
-        req = self._own(rid, token)
-        if req["state"] != "otp_sent":
-            raise VisitorError(409, "this request is not waiting for a code")
-        now = self.clock()
-        ok, msg, left = self.otp.verify(rid, code, now)
-        if not ok:
-            self._event("visitor", "warning", f"One-time code not accepted for {req['name'] or 'visitor'}: {msg}", step="code_rejected", rid=rid)
-            raise VisitorError(400, msg, attempts_left=left)
-        with self.db.tx() as c:
-            c.execute("UPDATE visitor_requests SET state = 'verified', verified_at = ?, updated_at = ? WHERE id = ? AND state = 'otp_sent'", (now, now, rid))
-        if req["kind"] == "register":
-            # the event is the approval request: the notifier sends it to the homeowner (no code, phone masked)
-            self._event("visitor", "warning", f"Visitor {req['name']} ({mask_phone(req['phone'])}) verified their phone and asks to enter"
-                        + (f" ({req['purpose']})" if req["purpose"] else ""), step="approval_needed", rid=rid)
-            return self.view(rid)
-        self._event("visitor", "info", f"Guest {req['name']} verified a one-time code", step="verified", rid=rid)
-        try:
-            self.engine.otp_entry(rid, req["camera_id"])  # AccessEngine decides and records; the door opens only on its ALLOW
-        except GuestAccessError as e:
-            raise VisitorError(409, str(e))
-        return self.view(rid)
 
     def cancel(self, rid: int, token: str) -> dict:
         req = self._own(rid, token)
@@ -168,7 +121,6 @@ class VisitorService:
             now = self.clock()
             with self.db.tx() as c:
                 c.execute("UPDATE visitor_requests SET state = 'cancelled', updated_at = ? WHERE id = ?", (now, rid))
-            self.otp.withdraw(rid)
             self._event("visitor", "info", f"Visitor request #{rid} cancelled at the door", step="cancelled", rid=rid)
         return self.view(rid)
 
@@ -180,7 +132,7 @@ class VisitorService:
         if give:
             self._event("guest", "info", f"{guest['name']} (guest) agreed to face registration", step="consent_given", guest=guest, rid=rid)
         else:
-            self._event("guest", "info", f"{guest['name']} (guest) declined face registration: entry stays by one-time code", step="consent_declined",
+            self._event("guest", "info", f"{guest['name']} (guest) declined face registration: the homeowner approves each entry", step="consent_declined",
                         guest=guest, rid=rid)
         return self.view(rid)
 
@@ -203,16 +155,9 @@ class VisitorService:
         if req is None:
             raise VisitorError(404, "visitor request not found")
         out = public_request(req)
-        otp = self.otp.active(rid) if req["state"] == "otp_sent" else None
         now = self.clock()
-        out["code"] = None if otp is None else {"expires_at": otp["expires_at"], "attempts_left": otp["max_attempts"] - otp["attempts"],
-                                                 "resend_after": (req["last_otp_at"] or 0) + self.s.otp_resend_cooldown_s,
-                                                 "sends_left": max(0, self.s.otp_max_sends - req["otp_sends"])}
-        # delivery of the code SMS as MSG91 reports it: queued / sent / delivered, or "failed: <reason>"
-        out["code_delivery"] = req.get("otp_delivery")
-        if req["state"] == "otp_failed":
-            out["resend_after"] = (req["last_otp_at"] or 0) + self.s.otp_resend_cooldown_s
-            out["sends_left"] = max(0, self.s.otp_max_sends - req["otp_sends"])
+        # a waiting request expires after the approval timeout (enforced by tick() and by approve())
+        out["expires_at"] = (req["verified_at"] or req["created_at"]) + self.s.visitor_approval_timeout_s if req["state"] == "verified" else None
         guest = get_guest(self.db, req["guest_id"]) if req["guest_id"] else None
         out["guest"] = self._guest_summary(guest, now) if guest else None
         out["face_registration"] = self._face_offer(req, guest, now)
@@ -237,7 +182,7 @@ class VisitorService:
         if req is None:
             raise VisitorError(404, "visitor request not found")
         if req["kind"] != "register" or req["state"] != "verified":
-            raise VisitorError(409, f"only a verified first-time request can be approved (this one is {req['state']})")
+            raise VisitorError(409, f"only a waiting first-time request can be approved (this one is {req['state']})")
         now = self.clock()
         if now - (req["verified_at"] or 0) > self.s.visitor_approval_timeout_s:
             self._expire_request(req, "not approved in time")
@@ -269,14 +214,13 @@ class VisitorService:
         req = get_request(self.db, rid)
         if req is None:
             raise VisitorError(404, "visitor request not found")
-        if req["state"] not in ("verified", "otp_sent", "otp_failed"):
+        if req["state"] != "verified":
             raise VisitorError(409, f"this request is already {req['state']}")
         note = _text(note, "note", 200, False)
         now = self.clock()
         with self.db.tx() as c:
             c.execute("UPDATE visitor_requests SET state = 'rejected', decided_at = ?, decided_by = ?, decision_note = ?, updated_at = ? WHERE id = ?",
                       (now, actor, note, now, rid))
-        self.otp.withdraw(rid)
         self._event("guest", "warning", f"Visitor rejected: {req['name'] or 'visitor'}" + (f" ({note})" if note else ""), step="rejected", rid=rid,
                     actor=actor)
         return self.view(rid)
@@ -358,57 +302,11 @@ class VisitorService:
         self._event("guest", "info", f"Face data deleted for {g['name']} (guest): {n} embedding(s)", step="face_deleted", guest=g, actor=actor)
         return self.guest_view(gid)
 
-    # ------------------------------------------------------------ code SMS delivery (MSG91's delivery report, not just "submitted")
-    OTP_POLL_S = 5.0
-    OTP_TRACK_S = 300.0
-
-    def otp_delivery(self, rid: int, status: str, error: str | None) -> None:
-        """A MSG91 delivery report for a visitor's code SMS. On failure the code is withdrawn:
-        it never reached the phone, so it must not stay usable, and the visitor sees why and may ask for a new code."""
-        req = get_request(self.db, rid)
-        if req is None or req["state"] != "otp_sent":
-            return
-        if status in ("failed", "undelivered", "canceled"):
-            why = error or f"MSG91 reported the SMS as {status}"
-            with self.db.tx() as c:
-                c.execute("UPDATE visitor_requests SET state = 'otp_failed', otp_delivery = ?, updated_at = ? WHERE id = ? AND state = 'otp_sent'",
-                          (f"failed: {why}", self.clock(), rid))
-            self.otp.withdraw(rid)
-            self._event("visitor", "warning", f"One-time code for {req['name'] or 'visitor'} was not delivered to {mask_phone(req['phone'])}: {why}",
-                        step="code_failed", rid=rid)
-        elif status and status != req["otp_delivery"]:
-            with self.db.tx() as c:
-                c.execute("UPDATE visitor_requests SET otp_delivery = ? WHERE id = ?", (status, rid))
-
-    def otp_callback(self, sid: str, status: str, error: str | None) -> bool:
-        r = self.db.one("SELECT id FROM visitor_requests WHERE otp_sid = ?", (sid,))
-        if r is None:
-            return False
-        self.otp_delivery(r["id"], status, error)
-        return True
-
-    def _poll_otp(self, now: float) -> None:
-        if self.notifier is None:
-            return
-        polled = getattr(self, "_polled", {})
-        self._polled = polled
-        for r in self.db.query("SELECT id, otp_sid FROM visitor_requests WHERE state = 'otp_sent' AND otp_sid IS NOT NULL "
-                               "AND otp_delivery IN ('queued','accepted','sending','sent','submitted') AND last_otp_at >= ?", (now - self.OTP_TRACK_S,)):
-            if now - polled.get(r["id"], 0) < self.OTP_POLL_S:
-                continue
-            polled[r["id"]] = now
-            got = getattr(self.notifier, "message_status", lambda sid: None)(r["otp_sid"])  # MSG91 reports by webhook instead
-            if got:
-                self.otp_delivery(r["id"], *got)
-
     # ------------------------------------------------------------ housekeeping (every second from main)
     def tick(self) -> None:
         now = self.clock()
-        self.otp.expire_old(now)
-        self._poll_otp(now)
-        for r in self.db.query("SELECT * FROM visitor_requests WHERE state IN ('otp_sent','otp_failed') AND updated_at < ?",
-                               (now - self.s.otp_ttl_s - 600,)):
-            self._expire_request(r, "the one-time code was not entered")
+        for r in self.db.query(f"SELECT * FROM visitor_requests WHERE state IN ({','.join('?' * len(LEGACY_CODE_STATES))})", LEGACY_CODE_STATES):
+            self._expire_request(r, "the one-time-code step was removed from this system")
         for r in self.db.query("SELECT * FROM visitor_requests WHERE state = 'verified' AND kind = 'register' AND verified_at < ?",
                                (now - self.s.visitor_approval_timeout_s,)):
             self._expire_request(r, "the homeowner did not answer in time")
@@ -419,32 +317,6 @@ class VisitorService:
             self._event("guest", "info", f"Guest permission expired: {g['name']}", step="expired", guest=g)
 
     # ------------------------------------------------------------ helpers
-    def _send_code(self, req: dict) -> None:
-        now = self.clock()
-        code = self.otp.issue(req["id"], now)
-        minutes = max(1, round(self.s.otp_ttl_s / 60))
-        result = self.notifier.send_otp(req["phone"], code, minutes, req["id"]) if self.notifier is not None else {"ok": False, "detail": "no SMS service"}
-        del code
-        with self.db.tx() as c:
-            c.execute("UPDATE visitor_requests SET otp_sends = otp_sends + 1, last_otp_at = ?, state = ?, updated_at = ?, otp_sid = ?, "
-                      "otp_delivery = ? WHERE id = ?",
-                      (now, "otp_sent" if result["ok"] else "otp_failed", now, result.get("sid"),
-                       (result.get("status") or "queued") if result["ok"] else f"failed: {result['detail']}", req["id"]))
-        if result["ok"]:
-            self._event("visitor", "info", f"One-time code sent to {mask_phone(req['phone'])} for {req['name'] or 'visitor'}", step="code_sent",
-                        rid=req["id"])
-            return
-        self.otp.withdraw(req["id"])
-        self._event("visitor", "warning", f"One-time code could not be sent to {mask_phone(req['phone'])}: {result['detail']}", step="code_failed",
-                    rid=req["id"])
-        raise VisitorError(503, f"the one-time code could not be sent: {result['detail']}", request=self.view(req["id"]))
-
-    def _phone_limit(self, number: str, now: float) -> None:
-        n = self.db.one("SELECT COUNT(*) AS n FROM otp_codes o JOIN visitor_requests r ON r.id = o.request_id "
-                        "WHERE r.phone = ? AND o.created_at >= ?", (number, now - 3600))["n"]
-        if n >= self.s.otp_phone_hourly_limit:
-            raise VisitorError(429, "too many codes for this number in the last hour; try again later")
-
     def _own(self, rid: int, token: str) -> dict:
         req = get_request(self.db, rid)
         if req is None or not token or not hmac.compare_digest(_hash(token), req["client_hash"]):
@@ -510,7 +382,6 @@ class VisitorService:
         with self.db.tx() as c:
             n = c.execute("UPDATE visitor_requests SET state = 'expired', updated_at = ? WHERE id = ? AND state = ?", (now, r["id"], r["state"])).rowcount
         if n:
-            self.otp.withdraw(r["id"])
             self._event("visitor", "info", f"Visitor request #{r['id']} ({r['name'] or 'visitor'}) expired: {why}", step="expired", rid=r["id"])
 
     def _close_open_requests(self, g: dict, now: float, why: str) -> None:

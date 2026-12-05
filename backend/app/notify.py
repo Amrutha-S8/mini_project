@@ -215,7 +215,16 @@ class Notifier:
             out, kind = d.get("outcome"), d.get("kind")
             who = d.get("member_name") or (f"{d['guest_name']} (guest)" if d.get("guest_name") else None)
             unknown = not d.get("member_id") and not d.get("member_name") and not d.get("guest_id") and not d.get("guest_name")
-            if out == "DENY" and kind == "AUTO" and unknown:
+            if out == "HOLD" and kind == "AUTO" and unknown:
+                if not prefs.notify_unknown_person:
+                    return None
+                # the approval request itself: one per camera within the repeat limit (the same visitor gets new track ids)
+                wait = round(self.s.policy.hold_timeout_s)
+                return (f"unknown:{event.get('camera_id')}",
+                        f"{hi}Smart Home Security: an UNKNOWN PERSON is at {event.get('camera_id') or 'the door'} ({at}). The door is closed and "
+                        f"waits for your approval: approve or reject it in the app within {wait} s, otherwise it expires and stays closed.",
+                        "Unknown visitor: approve?")
+            if out == "DENY" and kind == "AUTO" and unknown:  # older records (unknown faces were denied before approvals existed)
                 if not prefs.notify_unknown_person:
                     return None
                 # one alert per camera within the repeat limit: the same visitor looking away and back gets a new
@@ -241,7 +250,7 @@ class Notifier:
             # a guest coming in follows "Visitors and guests" (on by default); members follow "Every entry granted" (off by default)
             wanted = prefs.notify_guests if d.get("guest_id") else getattr(prefs, "notify_access_granted", False)
             if out == "ALLOW" and who and wanted and (kind == "AUTO" or d.get("guest_id") and not d.get("parent_id")):
-                how = {"otp": "one-time code", "homeowner": "your approval"}.get(d.get("evidence") or "", "face")
+                how = {"homeowner": "your approval"}.get(d.get("evidence") or "", "face")
                 return (f"allow:{d.get('member_id')}:{d.get('guest_id')}:{how}", f"{hi}Smart Home Security: access GRANTED to {who} by {how} ({at}). "
                         "The door relocks automatically.", f"Entry: {who}")
             return None
@@ -263,7 +272,7 @@ class Notifier:
         if etype in ("visitor", "guest") and prefs.notify_guests:
             step = d.get("step")
             short = {"requested": "New visitor at door", "approval_needed": "Visitor needs approval", "approved": "Guest approved",
-                     "rejected": "Visitor rejected", "code_failed": "Visitor code not delivered", "revoked": "Guest access revoked"}
+                     "rejected": "Visitor rejected", "revoked": "Guest access revoked"}
             if step in short:
                 return (f"{etype}:{step}:{d.get('request_id') or d.get('guest_id')}",
                         f"{hi}Smart Home Security: {event['message']} ({at})." + (" Approve or reject in Access Management." if step == "approval_needed" else ""),
@@ -415,25 +424,9 @@ class Notifier:
             out.append({**r, "job_id": jid, "state": job_status(self.job(jid))})
         return {"results": out, "method": self.method()}
 
-    def send_otp(self, to: str, code: str, minutes: int, request_id: int) -> dict:
-        """A visitor's one-time code by SMS, now, on the calling thread. Nothing is queued or stored with the code:
-        it exists only in this request to MSG91. Only the outcome is recorded, with the number masked."""
-        masked = to[:3] + "•" * max(0, len(to) - 6) + to[-3:]
-        if not self.sms_provider_ready:
-            self._record(None, "sms", "not_configured", f"visitor code for request #{request_id} to {masked} not sent: SMS service not connected")
-            return {"ok": False, "detail": "the SMS service is not connected on this system"}
-        tid = self.s.msg91_otp_template_id or self.s.msg91_template_id
-        variables = {"otp": code} if self.s.msg91_otp_template_id else {"name": "Visitor", "alert": f"Visitor code {code}", "time": f"valid {minutes} min"}
-        res = send_sms(self.transport, self.s, to, tid, variables)
-        if not res.ok:
-            self._record(None, "sms", "failed", f"visitor code for request #{request_id} to {masked}: {self._redact(res.error or '')}")
-            return {"ok": False, "detail": res.error or "the SMS was refused"}
-        self._record(None, "sms", "submitted", f"visitor code for request #{request_id} to {masked} submitted to MSG91")
-        return {"ok": True, "detail": "submitted to MSG91", "sid": res.ref, "status": "submitted"}
-
     # --- delivery reports (MSG91 webhook; the route checks the secret token)
     def handle_dlr(self, payload) -> list[tuple[str, str, str]]:
-        """Apply a MSG91 delivery report. Returns the reports that matched no alert job (maybe a visitor code)."""
+        """Apply a MSG91 delivery report. Returns the reports that matched no alert job."""
         unmatched = []
         for ref, status, desc in parse_dlr(payload):
             j = self.db.one("SELECT * FROM notification_jobs WHERE sid = ? AND channel = 'sms' ORDER BY id DESC LIMIT 1", (ref,))

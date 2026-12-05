@@ -86,14 +86,15 @@ def unknown_face(r: dict) -> bool:
 
 
 def classify(r: dict) -> str:
-    """authorized | denied | suspicious | hold, by the attempt's final outcome."""
+    """authorized | denied | suspicious | hold, by the attempt's final outcome. An unknown visitor is "suspicious" until the
+    homeowner lets them in (then "authorized"); a registered person's undecided HOLD is "hold"."""
     final = r["final"] or r["outcome"]
     if final == "ALLOW":
         return "authorized"
+    if unknown_face(r):  # an unknown visitor who was not let in: waiting for approval, rejected, or expired
+        return "suspicious"
     if final == "HOLD":
         return "hold"
-    if r["outcome"] == "DENY" and unknown_face(r):
-        return "suspicious"
     return "denied"
 
 
@@ -257,7 +258,7 @@ class SecurityAnalyzer:
         }
 
     def _repeated_denied(self, roots: list[dict]) -> list[dict]:
-        unknown = [r for r in roots if r["outcome"] == "DENY" and unknown_face(r) and r["kind"] == "AUTO"]
+        unknown = [r for r in roots if r["outcome"] in ("DENY", "HOLD") and unknown_face(r) and r["kind"] == "AUTO"]
         out = []
         for group in _clusters(unknown, self.p.burst_window_s):
             times = [r["created_at"] for r in group]
@@ -270,9 +271,9 @@ class SecurityAnalyzer:
             night = any(self._is_night(t) for t in times)
             out.append(self._finding(
                 "repeated_denied", "high", "Repeated failed access attempts",
-                f"{n} access attempts by unrecognised faces were denied between {self._hm(times[0])} and {self._hm(times[-1])} ({span}). "
+                f"{n} access attempts by unrecognised faces were not let in between {self._hm(times[0])} and {self._hm(times[-1])} ({span}). "
                 f"The closest match to any registered member was {best}, below the {self.ap.uncertain_threshold:.2f} "
-                f"threshold, so AccessEngine denied each attempt." + (" Some attempts were at night." if night else ""),
+                f"threshold, so AccessEngine kept the door closed each time and asked for your approval." + (" Some attempts were at night." if night else ""),
                 "Check the snapshots and the live camera. Do not open the door unless you know who it is. "
                 "If it was a family member, register them on Access Management.",
                 [f"{n} failed attempts in {span}", f"No registered member matched (best similarity {best})", f"Camera: {', '.join(cams)}"],
@@ -282,18 +283,18 @@ class SecurityAnalyzer:
     def _night_unknown(self, roots: list[dict]) -> list[dict]:
         out = []
         for r in roots:
-            if r["outcome"] == "DENY" and unknown_face(r) and r["kind"] == "AUTO" and self._is_night(r["created_at"]):
+            if r["outcome"] in ("DENY", "HOLD") and unknown_face(r) and r["kind"] == "AUTO" and self._is_night(r["created_at"]):
                 out.append(self._finding(
                     "night_unknown", "medium", "Unknown visitor at night",
                     f"An unrecognised face was at {r['camera_id'] or 'the camera'} at {self._hm(r['created_at'])}, between "
-                    f"{self.p.night_start_hour:02d}:00 and {self.p.night_end_hour:02d}:00. AccessEngine denied access.",
+                    f"{self.p.night_start_hour:02d}:00 and {self.p.night_end_hour:02d}:00. AccessEngine kept the door closed.",
                     "Look at the snapshot. If you don't recognise the person, keep the door locked.",
-                    [f"Unrecognised face at {self._hm(r['created_at'])}", "Outside normal hours", "Access denied"],
+                    [f"Unrecognised face at {self._hm(r['created_at'])}", "Outside normal hours", "Door kept closed"],
                     [r]))
         return out
 
     def _repeated_hold(self, roots: list[dict]) -> list[dict]:
-        holds = [r for r in roots if r["outcome"] == "HOLD"]
+        holds = [r for r in roots if r["outcome"] == "HOLD" and not unknown_face(r)]  # unknown visitors: burst rule above
         out = []
         for group in _clusters(holds, self.p.hold_window_s):
             times = [r["created_at"] for r in group]

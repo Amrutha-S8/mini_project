@@ -327,7 +327,7 @@ export const api = {
   lockDoor: () => admin<DoorDto>("POST", "/api/door/lock", { reason: "from Settings" }),
   notifyConfig: () => admin<NotifyConfigDto>("GET", "/api/notifications/config"),
   /** Connect Service (administrator). Omitted = keep, "" = clear. Secrets are write-only: never returned. */
-  setNotifyConfig: (c: Partial<Record<"msg91_authkey" | "msg91_template_id" | "msg91_otp_template_id" | "msg91_sender" | "smtp_host" | "smtp_user"
+  setNotifyConfig: (c: Partial<Record<"msg91_authkey" | "msg91_template_id" | "msg91_sender" | "smtp_host" | "smtp_user"
     | "smtp_password" | "smtp_from" | "smtp_security" | "whatsapp_token" | "whatsapp_phone_number_id" | "whatsapp_template" | "whatsapp_language"
     | "whatsapp_api_version" | "whatsapp_app_secret", string>> & { smtp_port?: number; generate_webhook_token?: boolean }) =>
     admin<NotifyConfigDto>("PUT", "/api/notifications/config", c),
@@ -348,13 +348,11 @@ export const api = {
   reports: (signal?: AbortSignal) => get<{ items: AiReport[] }>("/api/intel/reports?limit=10", signal).then((r) => r.items),
   makeReport: (period: AiReport["period"]) => admin<AiReport>("POST", "/api/intel/reports", { period }),
 
-  /* ---- Visitors at the door. The token comes back once from visitorStart and is sent as X-Visitor-Token;
-     the one-time code itself only ever goes to the visitor's phone. ---- */
+  /* ---- Visitors at the door. The token comes back once from visitorStart and is sent as X-Visitor-Token.
+     The request waits for the homeowner's approval; nothing is sent to the visitor. ---- */
   visitorStart: (b: { name: string; phone: string; purpose: string; camera_id?: string }) =>
     admin<{ request: VisitorRequestDto; token: string }>("POST", "/api/visitors", b),
   visitorStatus: (id: number, token: string) => admin<VisitorRequestDto>("GET", `/api/visitors/${id}`, undefined, { "X-Visitor-Token": token }),
-  visitorVerify: (id: number, token: string, code: string) => admin<VisitorRequestDto>("POST", `/api/visitors/${id}/verify`, { code }, { "X-Visitor-Token": token }),
-  visitorResend: (id: number, token: string) => admin<VisitorRequestDto>("POST", `/api/visitors/${id}/resend`, undefined, { "X-Visitor-Token": token }),
   visitorCancel: (id: number, token: string) => admin<VisitorRequestDto>("POST", `/api/visitors/${id}/cancel`, undefined, { "X-Visitor-Token": token }),
   visitorConsent: (id: number, token: string, consent: boolean) => admin<VisitorRequestDto>("POST", `/api/visitors/${id}/consent`, { consent }, { "X-Visitor-Token": token }),
   visitorFaceScan: (id: number, token: string, front: Blob, scan: FaceScanAngles) => {

@@ -110,7 +110,7 @@ def guest_visits(db: Database, guest_id: int, limit: int = 50) -> list[dict]:
 def public_request(r: dict) -> dict:
     """What the visitor's screen and the homeowner see. Never the token hash; the phone only masked."""
     return {k: r.get(k) for k in ("id", "created_at", "updated_at", "kind", "name", "purpose", "state", "camera_id", "guest_id",
-                                  "verified_at", "decided_at", "decided_by", "decision_note", "entry_decision_id", "otp_sends", "last_otp_at")} | {
+                                  "verified_at", "decided_at", "decided_by", "decision_note", "entry_decision_id")} | {
         "phone_masked": mask_phone(r.get("phone"))}
 
 

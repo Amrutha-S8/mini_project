@@ -209,13 +209,13 @@ function MonitoringStrip({ data }: { data: AnalyticsDto }) {
   const pct = r.recognized_share === null ? "–" : `${Math.round(r.recognized_share * 100)}%`;
   return (
     <div class="an-monitor glass-card rise-in flex flex-wrap items-center gap-x-18 gap-y-4 px-14 py-8 text-11" data-testid="an-monitor" style={{ "--d": "290ms" }}>
-      <span title={`Unknown faces denied by AccessEngine. Attempts less than ${u.visit_gap_s / 60} minutes apart count as one visit, so retries are not counted twice.`}>
+      <span title={`Unknown faces at the door (each waited for the administrator's approval). Attempts less than ${u.visit_gap_s / 60} minutes apart count as one visit, so retries are not counted twice.`}>
         <b>Unknown visitors</b> <span data-testid="an-unknown-visits">{u.visits}</span> visits · {u.attempts} attempts
       </span>
       {g && (
-        <span title="First-time visitors: phone numbers that asked to register. Returning guests: registered guests who came back and were checked by AccessEngine (face or one-time code). Guest attempts: every decision for a guest.">
+        <span title="First-time visitors: phone numbers that asked to register. Returning guests: registered guests who came back and were checked by AccessEngine. Guest attempts: every decision for a guest.">
           <b>Guests</b> <span data-testid="an-first-time">{g.first_time_visitors}</span> first-time · <span data-testid="an-returning">{g.returning_guests}</span> returning ·{" "}
-          <span data-testid="an-guest-attempts">{g.attempts}</span> attempts ({g.by_face} by face, {g.by_code} by code)
+          <span data-testid="an-guest-attempts">{g.attempts}</span> attempts ({g.by_face} by face)
         </span>
       )}
       <span title="Camera tampering (frozen, covered, interrupted), untrusted camera text, liveness failures, wrong-token bursts">

@@ -378,7 +378,6 @@ What you need (the values are typed into the app once and saved only in `backend
 |---|---|
 | MSG91 auth key | Your MSG91 account, in its Authkey / API keys section |
 | MSG91 alert template ID | A Flow / SMS template in MSG91, **DLT-approved** for India, whose text uses the variables `##name##`, `##alert##` and `##time##`, e.g. `Hi ##name##, Smart Home Security: ##alert## at ##time##`. Each variable carries at most 30 characters (a DLT limit), so the SMS is short; the email carries the full text |
-| Visitor code template ID (optional) | A second DLT-approved template with `##otp##`, for the one-time codes sent to visitors. Without it the alert template is used with "Visitor code 123456" in `##alert##` |
 | Sender ID (optional) | Your approved 6-letter DLT sender (header), if the template does not already fix it |
 | SMTP server, port, user, password, sender email | From your mail provider. Gmail: `smtp.gmail.com`, port 587 (STARTTLS), your Gmail address, an **App password** (Google account → Security → 2-Step Verification → App passwords; your normal password does not work), sender = the same address |
 

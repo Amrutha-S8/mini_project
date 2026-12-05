@@ -877,7 +877,6 @@ function ConnectService({ ctx, save }: { ctx: Ctx; save: Save }) {
         <div class="st2-cfg grid gap-8">
           {input("msg91_authkey", `MSG91 auth key${cfg.msg91.authkey_set ? " (saved)" : ""}`, cfg.msg91.authkey_set ? "Saved · type to replace" : "From the MSG91 panel (Authkey)", "password")}
           {input("msg91_template_id", "MSG91 alert template ID", cfg.msg91.template_id ?? "Template with ##name## ##alert## ##time##")}
-          {input("msg91_otp_template_id", "Visitor code template ID (optional)", cfg.msg91.otp_template_id ?? "Template with ##otp##")}
           {input("msg91_sender", "Sender ID (optional)", cfg.msg91.sender ?? "6 letters, e.g. SHSALR")}
           {input("smtp_host", "Email (SMTP) server", cfg.smtp.host ?? "smtp.gmail.com")}
           {input("smtp_port", "SMTP port", String(cfg.smtp.port), "number")}

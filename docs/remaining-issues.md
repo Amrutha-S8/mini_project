@@ -64,3 +64,12 @@ packages, safer model download, database indexes, stale files and docs removed o
 | Signed public snapshot links (`/api/media/snapshot`) | Removed: nothing creates them since WhatsApp was removed |
 | Programs on the laptop are trusted (loopback) | By design; `SHS_LOOPBACK_TRUSTED=0` requires the token everywhere |
 | Engine reads the member / guest row on every frame of a matched face | Small SQLite reads (< 1 ms); left as is |
+
+## Entrance workflow (virtual door, approvals, voice)
+
+| Item | Status |
+|---|---|
+| One-time codes (OTP) for visitors | Removed: no code is generated, sent, typed or verified. Old `otp_codes` rows and `visitor_requests.otp_*` columns stay in existing databases (unused) |
+| Unknown face at the camera | AccessEngine records a HOLD (door closed) = the approval request; the homeowner approves (MANUAL ALLOW, door opens) or rejects; no answer within the HOLD timeout (Settings, default 1 min) = TIMEOUT DENY |
+| Voice announcements | Browser speech (Web Speech API); tested with a recorded fake in headless Chromium. Real voices need Chrome on Windows |
+

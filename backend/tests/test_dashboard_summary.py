@@ -51,13 +51,13 @@ def test_counts_follow_real_access_decisions(client):
     client.patch(f"/api/members/{me['id']}", json={"active": True}, headers=ADMIN)
     stream(client, [frame("amrutha_close")] * 3)          # ALLOW
     client.clock.advance(30)
-    stream(client, [frame("stranger")] * 4)                # DENY, unknown face
+    stream(client, [frame("stranger")] * 4)                # HOLD: unknown face waits for approval
     client.clock.advance(30)
     stream(client, [frame("amrutha_uncertain")] * 3)       # HOLD, pending
     s = summary(client)
     assert s["access"]["authorized"] == 1 and s["access"]["suspicious"] == 1 and s["access"]["hold"] == 1
     assert s["access"]["total"] == 3
-    assert s["pending_holds"]["count"] == 1 and s["pending_holds"]["oldest_at"] is not None
+    assert s["pending_holds"]["count"] == 2 and s["pending_holds"]["oldest_at"] is not None  # the visitor's request + the HOLD
     assert s["members"] == {"total": 2, "active": 2, "enrolled": 2}
     assert s["alerts"] >= 2  # the unknown face and the HOLD are warnings/critical
     # the same numbers as the existing endpoints

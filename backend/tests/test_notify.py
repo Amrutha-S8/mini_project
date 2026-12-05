@@ -73,8 +73,9 @@ def make(settings, clock, sms=None, mail=None, who=WHO, method="sms", db=None, *
 
 
 def deny_unknown(ev, track=1, camera="front-door"):
-    return ev.emit("access_decision", "critical", "DENY: unknown person", camera_id=camera,
-                   data={"outcome": "DENY", "kind": "AUTO", "member_id": None, "member_name": None, "guest_id": None, "track_id": track})
+    """An unknown visitor at the camera: AccessEngine's approval request (HOLD; the door stays closed)."""
+    return ev.emit("access_decision", "critical", "HOLD: unknown person, waiting for administrator approval", camera_id=camera,
+                   data={"outcome": "HOLD", "kind": "AUTO", "member_id": None, "member_name": None, "guest_id": None, "track_id": track})
 
 
 def jobs(db):
@@ -92,7 +93,7 @@ def test_sms_uses_the_msg91_flow_api_with_the_key_in_a_header(settings, clock):
     assert headers == {"authkey": KEY} and KEY not in json.dumps(body)
     r = body["recipients"][0]
     assert body["template_id"] == "6650f1a2d6fc05" and r["mobiles"] == "919812345678" and r["name"] == "Amrutha"
-    assert r["alert"] == "Unknown face denied" and all(len(v) <= 30 for v in r.values())  # DLT variable limit
+    assert r["alert"] == "Unknown visitor: approve?" and all(len(v) <= 30 for v in r.values())  # DLT variable limit
     j = jobs(db)[0]
     assert j["state"] == "awaiting" and j["sid"].startswith("3666416b") and j["channel"] == "sms"
 
@@ -121,8 +122,8 @@ def test_email_method_sends_the_full_text_by_email(settings, clock):
     deny_unknown(ev)
     n.drain()
     msg = m.sent[0]
-    assert msg["To"] == "amrutha@example.com" and msg["From"] == "alerts@example.com" and "Unknown face denied" in msg["Subject"]
-    assert "Hi Amrutha, Smart Home Security: an UNKNOWN FACE was denied entry" in msg.get_content()
+    assert msg["To"] == "amrutha@example.com" and msg["From"] == "alerts@example.com" and "Unknown visitor: approve?" in msg["Subject"]
+    assert "Hi Amrutha, Smart Home Security: an UNKNOWN PERSON is at front-door" in msg.get_content()
     h = n.history()[0]
     assert h["status"] == "submitted" and "not reported back" in h["label"]  # SMTP acceptance is never "delivered"
 
@@ -252,7 +253,7 @@ def test_same_visitor_with_a_new_track_is_not_alerted_twice(settings, clock):
         clock.advance(10)
     deny_unknown(ev, track=4, camera="back-door")  # another camera is another alert
     n.drain()
-    assert [c[1]["recipients"][0]["alert"] for c in t.calls] == ["Unknown face denied", "Unknown face denied"]
+    assert [c[1]["recipients"][0]["alert"] for c in t.calls] == ["Unknown visitor: approve?", "Unknown visitor: approve?"]
     assert len(db.query("SELECT * FROM events WHERE type = 'access_decision'")) == 4  # all recorded in the app
     clock.advance(121)
     deny_unknown(ev, track=5)

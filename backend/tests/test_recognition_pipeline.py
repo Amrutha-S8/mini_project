@@ -126,7 +126,7 @@ def test_unknown_person_is_denied_alerted_and_never_named(app, clock):
         assert all(f["member"] is None and f["guest"] is None for f in faces)
         assert faces[-1]["status"] == "unknown"
         d = decisions(c)
-        assert [(x["outcome"], x["member_id"]) for x in d] == [("DENY", None)] and door(c) == "LOCKED"
+        assert [(x["outcome"], x["member_id"]) for x in d] == [("HOLD", None)] and door(c) == "LOCKED"  # waits for approval
         ev = c.get("/api/events?type=unknown_person", headers=ADMIN).json()["items"]
         assert len(ev) == 1  # one event for the person, not one per frame
 
@@ -154,7 +154,7 @@ def test_multiple_faces_get_separate_tracks_and_decisions(app, clock):
         res = stream(c, clock, [spec({"emb": "amrutha_close", "box": [100, 80, 120, 120]}, {"emb": "stranger", "box": [600, 80, 120, 120]})] * 4)
         tracks = {f["track_id"] for r in res for f in r["faces"]}
         assert len(tracks) == 2
-        assert sorted((x["outcome"], x["member_id"] or 0) for x in decisions(c)) == [("ALLOW", a), ("DENY", 0)]
+        assert sorted((x["outcome"], x["member_id"] or 0) for x in decisions(c)) == [("ALLOW", a), ("HOLD", 0)]
 
 
 # ------------------------------------------------------------ 7-9. blurry, dark, partly outside: never a decision
@@ -282,7 +282,7 @@ def test_a_different_person_in_the_same_box_restarts_the_evidence(app, clock):
         res = stream(c, clock, [spec({"emb": "amrutha_close"})] * 2 + [spec({"emb": "stranger"})] * 4)
         ids = [r["faces"][0]["track_id"] for r in res]
         assert ids[0] == ids[1] and ids[2] != ids[1]  # Asha's two frames never count for the stranger
-        assert [(x["outcome"], x["member_id"]) for x in decisions(c)] == [("DENY", None)] and door(c) == "LOCKED"
+        assert [(x["outcome"], x["member_id"]) for x in decisions(c)] == [("HOLD", None)] and door(c) == "LOCKED"
 
 
 # ------------------------------------------------------------ 15. incorrect embedding dimensions

@@ -2,8 +2,8 @@
  * Guests (Access Management): visitor requests waiting for approval, and registered guests.
  *
  * Approving creates the guest with the permission set here (one-time or recurring, start and end, days and hours).
- * Every later entry is decided by AccessEngine against that permission: a recognised face, or a one-time code when the
- * face is uncertain or not registered. Deactivate, revoke and expiry take effect at once. Nothing here unlocks the
+ * Every later entry is decided by AccessEngine against that permission: a recognised face (an uncertain or unregistered
+ * face waits for the homeowner's approval instead). Deactivate, revoke and expiry take effect at once. Nothing here unlocks the
  * door except "let them in now", which asks AccessEngine to record a MANUAL ALLOW (Manual Override must be on).
  */
 import { useEffect, useState } from "preact/hooks";
@@ -221,13 +221,13 @@ function ApproveForm({ req, onCancel, onDone }: { req: VisitorRequestDto; onCanc
   };
   return (
     <div class="grid gap-10" data-testid="approve-form">
-      <p class="m-0"><b>{req.name}</b> ({req.phone_masked}){req.purpose ? `, ${req.purpose}` : ""}: phone verified with a one-time code.</p>
+      <p class="m-0"><b>{req.name}</b> ({req.phone_masked}){req.purpose ? `, ${req.purpose}` : ""}: waiting at the door for your approval.</p>
       <PermissionEditor value={perm} onChange={setPerm} />
       <label class="flex items-center gap-8"><input type="checkbox" checked={admit} onChange={(e) => setAdmit((e.target as HTMLInputElement).checked)} data-testid="approve-admit" />
         Let them in now (AccessEngine records it as a manual ALLOW)</label>
       <div class="text-11" data-testid="approve-summary">{invalid ? <span class="text-bad">{invalid}</span> : summary(perm)}</div>
       <p class="m-0 text-11 text-(color:--text-muted)">After approval the visitor is asked, on the door screen, whether they agree to register their face. With it, later visits open the door
-        automatically while this permission is valid. Without it, they enter with a one-time code.</p>
+        automatically while this permission is valid. Without it, you approve each visit.</p>
       {err && <p class="am-error m-0 rounded-8 px-10 py-6" role="alert">{err}</p>}
       <div class="flex justify-end gap-10">
         <button type="button" class="am-btn" disabled={busy} onClick={onCancel}>Back</button>
@@ -300,7 +300,7 @@ function GuestDetail({ id, onBack, onChanged }: { id: number; onBack: () => void
           <button type="button" class="am-btn" disabled={busy} data-testid="guest-reactivate" onClick={() => act(() => api.guestAction(g.id, "reactivate"), `${g.name} re-enabled (${g.describe}).`)}>Re-enable</button>
         )}
         {g.face_registered && (
-          <button type="button" class="am-btn" disabled={busy} data-testid="guest-delete-face" onClick={() => ask(`Delete ${g.name}'s face data? They will no longer be recognised and must use a one-time code. Past records are kept.`,
+          <button type="button" class="am-btn" disabled={busy} data-testid="guest-delete-face" onClick={() => ask(`Delete ${g.name}'s face data? They will no longer be recognised; each visit then needs your approval. Past records are kept.`,
               "Delete face data", () => act(() => api.deleteGuestFaces(g.id), `${g.name}'s face data was deleted.`, "warn"))}>Delete face data</button>
         )}
         <button type="button" class="am-btn ml-auto" disabled={busy} onClick={onBack}>Back</button>
@@ -322,7 +322,7 @@ function GuestDetail({ id, onBack, onChanged }: { id: number; onBack: () => void
               <li key={v.id} class="flex items-center gap-8 text-11" data-decision-id={v.id}>
                 <span class={`am-outcome am-outcome-${v.outcome.toLowerCase()} rounded-4 px-5 font-bold`}>{v.outcome}</span>
                 <span class="tabular-nums text-(color:--text-muted)">{formatClock(new Date(v.created_at * 1000))}</span>
-                <span class="text-(color:--text-muted)">{v.evidence === "face" ? "face" : v.evidence === "otp" ? "one-time code" : v.evidence === "homeowner" ? "homeowner" : v.kind.toLowerCase()}</span>
+                <span class="text-(color:--text-muted)">{v.evidence === "face" ? "face" : v.evidence === "otp" ? "code (old record)" : v.evidence === "homeowner" ? "homeowner" : v.kind.toLowerCase()}</span>
                 <span class="truncate" title={v.reason}>{v.reason}</span>
               </li>
             ))}

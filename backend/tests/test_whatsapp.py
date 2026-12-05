@@ -119,7 +119,7 @@ def test_a_custom_template_gets_name_alert_and_time(wa, meta):
     t = body["template"]
     assert t["name"] == "security_alert" and t["language"] == {"code": "en"}
     params = [p["text"] for p in t["components"][0]["parameters"]]
-    assert params[0] == "Amrutha" and params[1] == "Unknown face denied" and re.match(r"\d\d \w{3} \d\d:\d\d", params[2])
+    assert params[0] == "Amrutha" and params[1] == "Unknown visitor: approve?" and re.match(r"\d\d \w{3} \d\d:\d\d", params[2])
 
 
 def test_unknown_face_goes_by_email_and_whatsapp_once(wa, meta):

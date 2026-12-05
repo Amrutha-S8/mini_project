@@ -88,7 +88,7 @@ export function eventToActivity(e: EventDto): ActivityItem | null {
       return item("Recognition uncertain", "hold");
     case "access_decision": {
       const outcome = d.outcome as string;
-      const guest = d.guest_name ? `${d.guest_name as string} (guest${d.evidence === "otp" ? ", one-time code" : d.evidence === "face" ? ", face" : ""})` : "";
+      const guest = d.guest_name ? `${d.guest_name as string} (guest${d.evidence === "face" ? ", face" : ""})` : "";
       const who = (d.member_name as string) || guest || (outcome === "DENY" && !d.member_id ? "unknown person" : "");
       const label = outcome === "ALLOW" ? "Access Granted" : outcome === "DENY" ? "Access Denied" : "Access On Hold";
       return item(`${label}${who ? ` · ${who}` : ""} (AccessEngine)`, outcome === "ALLOW" ? "ok" : outcome === "DENY" ? "bad" : "hold");

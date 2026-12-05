@@ -30,7 +30,7 @@ EVENT_TYPES = {
     "enrollment",
     "system",
     "security_alert",  # advisory finding from app.security.analysis (never an access decision)
-    "visitor",  # visitor request steps: new request, one-time code sent / verified / failed, cancelled, expired
+    "visitor",  # visitor request steps: waiting for approval, cancelled, expired
     "guest",  # guest approved / rejected, face registered / deleted, recognized, revoked, deactivated, expired
 }
 SEVERITIES = {"info", "warning", "critical"}

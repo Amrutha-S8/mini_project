@@ -1,8 +1,8 @@
 /**
  * The guest demo in Chromium against the real backend with test doubles (tests/ui_guest_double_server.py):
- *   FIRST VISIT:  unknown face -> visitor check-in -> one-time code (read from the SMS outbox) -> homeowner approves in
+ *   FIRST VISIT:  unknown face (waits for approval) -> visitor check-in (no code) -> homeowner approves in
  *                 Access Management -> consent -> guided face scan -> registered guest
- *   SECOND VISIT: the same face -> recognised as the guest -> AccessEngine ALLOW -> door unlocked. No code, no approval.
+ *   SECOND VISIT: the same face -> recognised as the guest -> AccessEngine ALLOW -> door unlocked. No approval.
  * Then revoke, Security Events (Guests tab), Analytics and Dashboard. Every UI step is checked against the backend API.
  * Usage: node scripts/guest-test.mjs <backendDir> <dataDir> <outDir>
  */
@@ -49,33 +49,26 @@ try {
   who("stranger");
   const unknownBox = await until(async () => (await door.locator('.face-box[data-status="unknown"]').count()) > 0, 20000);
   check("First visit: the camera shows an unknown face", !!unknownBox);
-  const deny = await until(async () => (await api("/api/access/decisions?limit=5")).items.find((d) => d.outcome === "DENY" && d.member_id === null && !d.guest_id));
-  check("AccessEngine denied the unknown face and the door stays locked", !!deny && (await api("/api/door")).state === "LOCKED");
+  const hold = await until(async () => (await api("/api/access/decisions?limit=5")).items.find((d) => d.outcome === "HOLD" && d.member_id === null && !d.guest_id));
+  check("AccessEngine put the unknown face on hold for approval and the door stays closed", !!hold && (await api("/api/door")).state === "LOCKED"
+    && /WAITING FOR APPROVAL/.test(await door.locator('[data-testid="door-title"]').innerText()));
   check("The camera view offers visitor check-in", /Not recognised\? Visitor check-in/.test(await door.locator('[data-testid="visitor-open"]').innerText()));
   await door.screenshot({ path: `${out}/1-unknown-visitor.png` });
   await door.locator('[data-testid="visitor-open"]').click();
-  await door.getByLabel("Your name (first visit)").fill("Priya Visitor");
+  await door.getByLabel("Your name").fill("Priya Visitor");
   await door.getByLabel("Mobile number").fill(PHONE);
   await door.getByLabel("Purpose of the visit (optional)").fill("Parcel delivery");
   await door.locator('[data-testid="visitor-send"]').click();
-  const sms = await until(() => outbox().find((m) => m.to === "+919812345678"));
-  check("A one-time code was sent by SMS to the visitor's number", !!sms && /visitor code is \d{6}/.test(sms.body));
-  const code = sms.body.match(/\b(\d{6})\b/)[1];
-  await door.locator('[data-testid="visitor-code"]').waitFor();
-  check("The page never shows the code", !(await door.content()).includes(code));
-  await door.screenshot({ path: `${out}/2-code-sent.png` });
-  await door.locator('[data-testid="visitor-code"]').fill(code === "000000" ? "111111" : "000000");
-  await door.locator('[data-testid="visitor-verify"]').click();
-  check("A wrong code is refused with the tries left", !!(await until(async () => /wrong code \(4 tries left\)/.test(await door.locator('[data-testid="visitor-error"]').innerText()), 5000)));
-  await door.locator('[data-testid="visitor-code"]').fill(code);
-  await door.locator('[data-testid="visitor-verify"]').click();
-  check("Valid code: waiting for the homeowner", !!(await until(() => door.locator('[data-testid="visitor-waiting"]').isVisible(), 5000)));
+  check("Visitor check-in: waiting for the homeowner at once, no code step", !!(await until(() => door.locator('[data-testid="visitor-waiting"]').isVisible(), 5000))
+    && (await door.locator('[data-testid="visitor-code"]').count()) === 0);
+  await sleep(1500);
+  check("Nothing is sent to the visitor's phone", !outbox().some((m) => m.to === "+919812345678"));
   await door.screenshot({ path: `${out}/3-waiting-for-approval.png` });
   // the SMS carries one short line (DLT variables are limited to 30 characters); the full alert text is in the history
   const ownerJob = (re) => until(async () => (await api("/api/notifications/history")).items.find((j) => j.channel === "sms" && re.test(j.text) && j.status === "submitted"), 8000);
-  const toOwner = await ownerJob(/verified their phone/);
+  const toOwner = await ownerJob(/is at the door and asks to enter/);
   const ownerSms = outbox().filter((m) => m.to === "+919800000001");
-  check("The homeowner was notified by SMS (without the code)", !!toOwner && ownerSms.length > 0 && !toOwner.text.includes(code) && !ownerSms.some((m) => m.body.includes(code)), toOwner?.text);
+  check("The homeowner was notified by SMS", !!toOwner && ownerSms.length > 0 && !/\b\d{6}\b/.test(toOwner.text), toOwner?.text);
 
   // homeowner approves in Access Management
   await owner.goto(`${base}/#/access-management`, { waitUntil: "load" });
@@ -109,7 +102,7 @@ try {
   who("nobody");
   check("The door relocked by itself", !!(await until(async () => (await api("/api/door")).state === "LOCKED", 10000)));
   await sleep(2500);
-  const toGuest = () => outbox().filter((m) => m.to === "+919812345678").length; // codes go only to the visitor's phone
+  const toGuest = () => outbox().filter((m) => m.to === "+919812345678").length; // nothing should ever go to the visitor's phone
   const smsBefore = toGuest();
   const decisionsBefore = (await api("/api/access/decisions?limit=1")).items[0].id;
   who("guest_close"); // the same person, another day: a different picture of them
@@ -118,8 +111,8 @@ try {
   // AccessEngine records the ALLOW first, then unlocks: wait briefly for the door (the unlock window is 5 s)
   check("The virtual door opened", !!(await until(async () => (await api("/api/door")).state === "UNLOCKED", 3000)));
   const label = await until(async () => { const t = await door.locator('.face-box[data-status="recognized"]').first().innerText(); return /Priya Visitor \(Guest\)/.test(t) ? t : null; }, 5000);
-  check("Live Monitoring labels the face as the guest with ALLOW", !!label && /ALLOW/.test(label), label);
-  check("No code sent and no approval asked on the second visit", toGuest() === smsBefore && (await api("/api/guests/requests")).items.length === 0);
+  check("Live Monitoring labels the face as the guest with DOOR OPEN (no ALLOW label)", !!label && /DOOR OPEN/.test(label) && !/\bALLOW\b/.test(label), label);
+  check("Nothing sent to the guest and no approval asked on the second visit", toGuest() === smsBefore && (await api("/api/guests/requests")).items.length === 0);
   const granted = await ownerJob(/access GRANTED to Priya Visitor \(guest\) by face/);
   check("The homeowner was told the guest was let in", !!granted);
   await door.screenshot({ path: `${out}/7-returning-guest-allowed.png` });
@@ -148,8 +141,8 @@ try {
   await owner.goto(`${base}/#/security-events?tab=guests`, { waitUntil: "load" });
   await sleep(2500);
   const evText = await owner.locator("main").innerText();
-  check("Security Events Guests tab: request, code, approval, face registration, returning guest, revocation",
-    ["New Visitor Request", "One-Time Code Sent", "Phone Verified", "Guest Approved", "Guest Face Registered", "Returning Guest Recognized", "Guest Access Revoked"]
+  check("Security Events Guests tab: request, approval, face registration, returning guest, revocation (no code steps)",
+    !/One-Time Code|Phone Verified/.test(evText) && ["Visitor Waiting for Approval", "Guest Approved", "Guest Face Registered", "Returning Guest Recognized", "Guest Access Revoked"]
       .every((t) => evText.includes(t)) || (await api("/api/security/events?category=guests&range=24h&page_size=50")).total >= 10, evText.slice(0, 200));
   await owner.screenshot({ path: `${out}/9-security-events-guests.png` });
   await owner.goto(`${base}/#/analytics`, { waitUntil: "load" });
