@@ -1881,7 +1881,6 @@ button.se-ai-alert:hover {
 /* Live Monitoring: over the bottom of the camera picture */
 .door-overlay { position: absolute; left: 0.5rem; right: 0.5rem; bottom: 0.5rem; z-index: 5; }
 /* Dashboard: under the 3D stage */
-.dash-door { width: min(30rem, 100%); }
 /* face box: the door, not ALLOW / DENY */
 .door-chip { color: #fff; }
 .door-chip-open { background: rgba(10, 143, 90, 0.92); }

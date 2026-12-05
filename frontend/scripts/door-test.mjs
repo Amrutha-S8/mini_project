@@ -11,7 +11,7 @@
  * D Approve -> AccessEngine MANUAL ALLOW -> DOOR OPEN, approval voice
  * E Reject -> DOOR CLOSED – ACCESS DENIED, rejection voice
  * F no answer -> expired after the HOLD timeout (20 s here), expiry voice, cannot be approved later
- * H mute / unmute, voice only after a click (Chrome autoplay rule), Dashboard shows the same door
+ * H mute / unmute, voice only after a click (Chrome autoplay rule); the Dashboard shows no door panel
  * G backend stopped -> DOOR CLOSED (never open)
  */
 import { createRequire } from "node:module";
@@ -93,8 +93,8 @@ const lastDecision = async () => (await api("/api/access/decisions?limit=1")).it
 const leave = async () => { await who(null); await sleep(2500); };
 
 try {
-  check("Start: door closed on Live Monitoring and Dashboard", (await waitFor(async () => (await title(live)) === CLOSED && (await title(dash)) === CLOSED, 10000)),
-    `${await title(live)} / ${await title(dash)}`);
+  check("Start: door closed on Live Monitoring; the Dashboard shows no door panel", (await waitFor(async () => (await title(live)) === CLOSED, 10000))
+    && (await dash.locator('[data-testid="door-title"]').count()) === 0, `${await title(live)} / dashboard doors: ${await dash.locator('[data-testid="door-title"]').count()}`);
   check("No ALLOW / DENY / HOLD words on the camera page", !/\b(ALLOW|DENY|HOLD)\b/.test(await live.locator(".camera-card").innerText()));
 
   // ---------------- A
@@ -105,7 +105,6 @@ try {
     `${await title(live)} ${await detail(live)} door=${doorA.state}`);
   check("A: the face box shows the name and the door, with the similarity", await live.locator(".face-label", { hasText: "Asha" }).count() > 0
     && await live.locator('[data-testid="face-door"]', { hasText: OPEN }).count() > 0 && await live.locator(".face-box", { hasText: "sim" }).count() > 0);
-  check("A: Dashboard shows the same open door", await waitFor(async () => (await title(dash)) === OPEN, 6000), await title(dash));
   await live.screenshot({ path: `${out}/A-open-live.png` });
   await dash.screenshot({ path: `${out}/A-open-dashboard.png` });
   check("H: the Dashboard tab, never clicked, says nothing yet (Chrome autoplay rule) and shows why",
@@ -136,8 +135,8 @@ try {
     && (await detail(live)) === "UNKNOWN PERSON DETECTED" && (await api("/api/door")).state === "LOCKED", `${await title(live)} / ${await detail(live)}`);
   const holdsC = await pending();
   check("C: one approval request recorded by AccessEngine", holdsC.length === 1 && holdsC[0].member_id === null && holdsC[0].outcome === "HOLD", JSON.stringify(holdsC).slice(0, 160));
-  check("C: Dashboard shows the same waiting door with Approve / Reject", await waitFor(async () => (await title(dash)) === WAITING, 6000)
-    && await dash.locator('[data-testid="door-approve"]').count() === 1);
+  check("C: the Dashboard still shows no door panel (Approve / Reject are on Live Monitoring)", (await dash.locator('[data-testid="door-title"]').count()) === 0
+    && (await dash.locator('[data-testid="door-approve"]').count()) === 0);
   await sleep(6000); // the visitor stays in front of the camera
   check("C: still one request and one announcement after more frames", (await pending()).length === 1 && count(await spoken(), P.unknown) === 1, JSON.stringify(await spoken()));
   const alerts = outbox().slice(sentBefore);
@@ -163,7 +162,7 @@ try {
   // ---------------- E
   await who("stranger");
   await waitFor(async () => (await title(live)) === WAITING, 15000);
-  await dash.locator('[data-testid="door-reject"]').click(); // from the Dashboard this time
+  await live.locator('[data-testid="door-reject"]').click();
   const deniedE = await waitFor(async () => (await title(live)) === DENIED, 8000);
   const dE = await lastDecision();
   check("E: Reject -> DOOR CLOSED – ACCESS DENIED, recorded", deniedE && dE.outcome === "DENY" && dE.kind === "MANUAL" && (await api("/api/door")).state === "LOCKED",
