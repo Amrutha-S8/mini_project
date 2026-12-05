@@ -38,6 +38,7 @@ import type {
   ApproveResult,
   NotifyConfigDto,
   WhatsAppDto,
+  TextBeeCheckDto,
   ApprovalDto,
   NotifyTestDto,
   NotifyHistoryItem,
@@ -328,12 +329,14 @@ export const api = {
   streamTicket: (cameraId = "front-door") => admin<{ ticket: string; expires_at: number; url: string; live: boolean }>("POST", `/api/camera/stream-ticket?camera_id=${encodeURIComponent(cameraId)}`),
   lockDoor: () => admin<DoorDto>("POST", "/api/door/lock", { reason: "from Settings" }),
   notifyConfig: () => admin<NotifyConfigDto>("GET", "/api/notifications/config"),
-  /** SMS backup (MSG91) set-up (administrator). Omitted = keep, "" = clear. The auth key is write-only: never returned. */
-  setNotifyConfig: (c: Partial<Record<"msg91_authkey" | "msg91_template_id" | "msg91_sender", string>> & { generate_webhook_token?: boolean }) =>
+  /** SMS backup (TextBee) set-up (administrator). Omitted = keep, "" = clear. The API key and device id are write-only. */
+  setNotifyConfig: (c: Partial<Record<"textbee_api_key" | "textbee_device_id", string>> & { textbee_enabled?: boolean }) =>
     admin<NotifyConfigDto>("PUT", "/api/notifications/config", c),
   /** Send test: one message on each channel that is on, or only `channel`. */
   notifyTest: (channel?: "whatsapp" | "sms") => admin<NotifyTestDto>("POST", `/api/notifications/test${channel ? `?channel=${channel}` : ""}`),
   notifyHistory: () => admin<{ items: NotifyHistoryItem[]; latest_error: NotifyRecord | null }>("GET", "/api/notifications/history?limit=30"),
+  /** Ask TextBee whether the API key works and the Android phone is registered (nothing is sent). */
+  textbeeCheck: () => admin<TextBeeCheckDto & { checked_at: number }>("POST", "/api/notifications/textbee/check"),
   /** WhatsApp through your own account (linked device): status with the QR code while it waits to be scanned */
   whatsapp: () => admin<WhatsAppDto>("GET", "/api/notifications/whatsapp"),
   whatsappAction: (action: "connect" | "disconnect" | "reconnect") => admin<WhatsAppDto>("POST", `/api/notifications/whatsapp/${action}`),

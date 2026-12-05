@@ -1,12 +1,12 @@
 /**
  * Settings (Page 6) browser test (headless Chromium, fake camera, 1366x768 laptop window).
  *
- *   node scripts/settings-test.mjs <baseUrl> <outDir> [data|msg91|notoken|offline]
+ *   node scripts/settings-test.mjs <baseUrl> <outDir> [data|sms|notoken|offline]
  *
- * data:    backend with SHS_ADMIN_TOKEN (= env SHS_TEST_TOKEN) and no MSG91 values. Every shown value is compared
+ * data:    backend with SHS_ADMIN_TOKEN (= env SHS_TEST_TOKEN) and no TextBee values. Every shown value is compared
  *          with GET /api/settings; each change is made in the UI and checked in the backend, after a reload too.
- * msg91:   .vt/notify_ui_server.py in "fake" mode (env SHS_TEST_DIR = its directory): the service is connected from
- *          Advanced Settings, test messages go to the local MSG91 / mail fakes (outbox.jsonl), a delivery report is
+ * sms:     .vt/notify_ui_server.py in "fake" mode (env SHS_TEST_DIR = its directory): TextBee is connected from
+ *          More settings, test messages go to the local TextBee fake (outbox.jsonl), its delivery status is
  *          posted to the webhook, and a refused send shows as Failed. The auth key and password never reach the page.
  * notoken: backend without SHS_ADMIN_TOKEN: on this laptop every change still works.
  * offline: frontend only: no page says "System Online", every card says the backend is offline.
@@ -127,19 +127,19 @@ if (mode === "offline") {
   check("A change saves without any token", (await apiGet("/api/settings")).access.auto_relock_enabled === false && (await page.locator("#am-token").count()) === 0);
   await sw("Automatic Relock").click();
   await saveChanges();
-} else if (mode === "msg91") {
+} else if (mode === "sms") {
   // SMS backup only (WhatsApp is off in this server: SHS_WHATSAPP=0; WhatsApp is tested by scripts/whatsapp-test.mjs)
   const dir = process.env.SHS_TEST_DIR;
   const outbox = () => (existsSync(`${dir}/outbox.jsonl`) ? readFileSync(`${dir}/outbox.jsonl`, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
   // safety: only ever type credentials into the fake test server (its settings file is SHS_TEST_DIR/test.env and it has
   // a public base URL); never into a real backend that happens to listen on the port
   const probe = await (await page.request.get(base + "/api/notifications/config", { headers: hdr })).json().catch(() => ({}));
-  if (!dir || !existsSync(dir) || !probe?.webhook?.public_base_url_set) {
-    console.log(JSON.stringify({ results: [{ test: "[msg91] connected to the fake test server", result: "FAIL", detail: "refusing to save test credentials" }] }));
+  if (!dir || !existsSync(dir) || !probe?.public?.url) {
+    console.log(JSON.stringify({ results: [{ test: "[sms] connected to the fake test server", result: "FAIL", detail: "refusing to save test credentials" }] }));
     await browser.close();
     process.exit(1);
   }
-  const AUTHKEY = `fakeauthkey${Math.random().toString(36).slice(2, 14)}`;
+  const AUTHKEY = `tbk_fake_${Math.random().toString(36).slice(2, 14)}${Math.random().toString(36).slice(2, 10)}`;
   await tid("st-notify-configure").click();
   await settle(1300);
   check("Configure opens More settings at the notification details", (await tid("st-advanced-toggle").getAttribute("aria-expanded")) === "true" && (await page.locator("#st-notify-details").isVisible()));
@@ -156,19 +156,21 @@ if (mode === "offline") {
   await tid("st-n-connect").click();
   await settle(1500);
   check("Connect opens the service form", (await tid("st-connect").isVisible()));
-  await tid("st-c-msg91_authkey").fill(AUTHKEY);
-  await tid("st-c-msg91_template_id").fill("64f0c0ffee1234567890abcd");
+  await tid("st-c-textbee_api_key").fill(AUTHKEY);
+  await tid("st-c-textbee_device_id").fill("64f0c0ffee1234567890abcd");
   await snap("m1-connect-form");
   await tid("st-c-save").click();
   await settle(1500);
   const env = readFileSync(`${dir}/test.env`, "utf8");
-  check("SMS values saved to the .env file (with a webhook token)", env.includes(`MSG91_AUTHKEY=${AUTHKEY}`)
-    && /MSG91_TEMPLATE_ID=64f0c0ffee1234567890abcd/.test(env) && /MSG91_WEBHOOK_TOKEN=\S{20,}/.test(env) && !/SMTP_|WHATSAPP_TOKEN/.test(env));
-  check("Auth key not in the page after saving", !(await page.content()).includes(AUTHKEY) && (await tid("st-c-msg91_authkey").inputValue()) === "");
-  check("Service form shows SMS saved", /SMS: Set up, not tested yet/.test(await ttext("st-c-state")), await ttext("st-c-state"));
-  const hook = await ttext("st-c-webhook");
-  const url = (hook.match(/https:\/\/\S+/) ?? [""])[0];
-  check("Delivery webhook URL shown for the MSG91 panel", /\/api\/notifications\/msg91-dlr\/\S{20,}/.test(url), hook);
+  check("TextBee values saved to the .env file", env.includes(`TEXTBEE_API_KEY=${AUTHKEY}`) && /TEXTBEE_DEVICE_ID=64f0c0ffee1234567890abcd/.test(env)
+    && !/MSG91_|SMTP_|WHATSAPP_TOKEN/.test(env));
+  check("API key and device ID not in the page after saving", !(await page.content()).includes(AUTHKEY) && !(await page.content()).includes("64f0c0ffee1234567890abcd")
+    && (await tid("st-c-textbee_api_key").inputValue()) === "");
+  check("Service form shows SMS set up", /SMS: Set up, not tested yet/.test(await ttext("st-c-state")), await ttext("st-c-state"));
+  check("No MSG91 fields or delivery webhook any more", (await tid("st-c-msg91_authkey").count()) === 0 && !/MSG91|webhook/i.test(await ttext("st-sms")));
+  await tid("st-c-check-textbee").click();
+  await settle(1500);
+  check("Check TextBee shows the Android phone", /Device: OK: Connected/.test(await ttext("st-c-textbee-check")) && outbox().length === 0, await ttext("st-c-textbee-check"));
   check("Details card: connected", /Connected\. Send a test message/.test(await ttext("st-n-status")) && (await tid("st-n-connect").count()) === 0, await ttext("st-n-status"));
   check("Notifications card: SMS backup connected", /SMS backup · connected/.test(await ttext("st-n-summary")), await ttext("st-n-summary"));
   await clearToasts();
@@ -176,30 +178,32 @@ if (mode === "offline") {
   await settle(2500);
   const box = outbox();
   const sms = box.find((x) => x.kind === "sms");
-  check("Send Test Message sends one SMS through MSG91 Flow", box.length === 1 && sms?.url === "https://control.msg91.com/api/v5/flow"
-    && sms.body.template_id === "64f0c0ffee1234567890abcd" && sms.body.recipients?.[0]?.mobiles === "919812345678" && sms.authkey_sent, JSON.stringify(box).slice(0, 300));
+  check("Send Test Message sends one SMS through TextBee's send-sms", box.length === 1 && sms?.url === "https://api.textbee.dev/api/v1/gateway/send-sms"
+    && sms.body.deviceId === "64f0c0ffee1234567890abcd" && sms.body.recipients?.[0] === "+919812345678" && sms.key_sent && /test message/.test(sms.body.message),
+    JSON.stringify(box).slice(0, 300));
   const t = await toastText();
-  check("Shown as Submitted, not Delivered", /Test SMS submitted to MSG91/.test(t) && !/delivered\./i.test(t), t);
+  check("Shown as accepted, not Delivered", /Test SMS accepted by TextBee/.test(t) && !/delivered\./i.test(t), t);
   await settle(1500);
   let hist = await tid("st-c-history").locator("li").evaluateAll((xs) => xs.map((x) => x.dataset.status));
   check("History: SMS Submitted", hist.includes("submitted"), hist.join(","));
-  const smsJob = (await apiGet("/api/notifications/history")).items.find((x) => x.channel === "sms");
-  const { execFileSync } = await import("node:child_process");
-  const requestId = execFileSync("python3", ["-c", "import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute('SELECT sid FROM notification_jobs WHERE id=?', (int(sys.argv[2]),)).fetchone()[0])",
-    `${dir}/shs.db`, String(smsJob.id)]).toString().trim();
-  const path = url.replace(/^https:\/\/[^/]+/, "");
-  const r1 = await page.request.post(base + path, { form: { data: JSON.stringify([{ requestId, report: [{ status: "1", desc: "DELIVERED", number: "919812345678" }] }]) } });
-  const r2 = await page.request.post(`${base}/api/notifications/msg91-dlr/wrong-token-123456789`, { form: { data: "[]" } });
-  await settle(6000);
-  hist = await tid("st-c-history").locator("li").evaluateAll((xs) => xs.map((x) => x.dataset.status));
-  check("MSG91 delivery report marks the SMS Delivered; a wrong webhook token is refused", r1.ok() && r2.status() === 404 && hist.includes("delivered"), `${r1.status()} ${r2.status()} ${hist}`);
+  writeFileSync(`${dir}/deliver_all`, "1"); // TextBee now reports every SMS delivered
+  hist = [];
+  for (let i = 0; i < 25 && !hist.includes("delivered"); i++) {
+    await settle(2000);
+    await page.reload({ waitUntil: "load" });
+    await settle(1500);
+    await openAdvanced();
+    hist = await tid("st-c-history").locator("li").evaluateAll((xs) => xs.map((x) => x.dataset.status)).catch(() => []);
+  }
+  check("TextBee's delivery status marks the SMS Delivered (polled, never assumed)", hist.includes("delivered"), hist.join(","));
   check("Main card shows the latest delivery", /Delivered \(SMS\)/.test(await ttext("st-last-delivery")), await ttext("st-last-delivery"));
+  rmSync(`${dir}/deliver_all`);
   await snap("m2-delivered");
   writeFileSync(`${dir}/fail_sms`, "1");
   await clearToasts();
   await tid("st-n-test").click();
   await settle(2500);
-  check("A refused SMS shows Failed with MSG91's reason", /Test SMS failed: .*(auth key|Authentication)/i.test(await toastText()), await toastText());
+  check("A refused SMS shows Failed with TextBee's reason", /Test SMS failed: .*rejected the API key/i.test(await toastText()), await toastText());
   await settle(5500);
   hist = await tid("st-c-history").locator("li").evaluateAll((xs) => xs.map((x) => x.dataset.status));
   check("History shows Failed", hist[0] === "failed", hist.join(","));
@@ -214,7 +218,7 @@ if (mode === "offline") {
   await tid("st-n-save").click();
   await settle(1500);
   const html = await page.content();
-  check("No MSG91 auth key or admin token in the page", ![AUTHKEY, TOKEN].some((x) => x && html.includes(x)));
+  check("No TextBee API key or admin token in the page", ![AUTHKEY, TOKEN].some((x) => x && html.includes(x)));
   await page.reload({ waitUntil: "load" });
   await settle(3000);
   await openAdvanced();
@@ -446,13 +450,15 @@ if (mode === "offline") {
   await settle(900);
   check("HOLD timeout saved", (await apiGet("/api/settings")).system.hold_timeout_s === 120);
   check("Advanced: service form says not connected, nothing secret", /SMS: Not connected/.test(await ttext("st-c-state")) && /Not connected/.test(await ttext("st-wa-state"))
-    && (await tid("st-c-msg91_authkey").getAttribute("type")) === "password", await ttext("st-c-state"));
-  check("Advanced: webhook explained without env names", /public https address/.test(await ttext("st-c-webhook")) && !/[A-Z]+_[A-Z]+/.test(await ttext("st-c-webhook")));
-  await tid("st-c-msg91_authkey").fill("short");
+    && (await tid("st-c-textbee_api_key").getAttribute("type")) === "password" && (await tid("st-c-textbee_device_id").getAttribute("type")) === "password",
+    await ttext("st-c-state"));
+  check("Advanced: SMS backup explained without env names; missing key said plainly", /only when WhatsApp cannot send/.test(await ttext("st-c-webhook"))
+    && !/[A-Z]+_[A-Z]+/.test(await ttext("st-c-webhook")) && /Needs the TextBee API key/.test(await ttext("st-c-missing")));
+  await tid("st-c-textbee_api_key").fill("short");
   await tid("st-c-save").click();
   await settle(900);
-  check("An invalid auth key is refused with a plain reason", /Not saved/.test(await toastText()), await toastText());
-  await tid("st-c-msg91_authkey").fill("");
+  check("An invalid API key is refused with a plain reason", /Not saved/.test(await toastText()), await toastText());
+  await tid("st-c-textbee_api_key").fill("");
   lay = await page.evaluate(() => { const g = document.querySelector(".st-grid"); return { over: g.scrollHeight - g.clientHeight, doc: document.documentElement.scrollHeight - innerHeight }; });
   check("Advanced open: one page scrollbar (no nested ones)", lay.over > 0 && lay.doc <= 0 && (await layout()).bad.length === 0, JSON.stringify(lay));
   await tid("st-advanced").scrollIntoViewIfNeeded();

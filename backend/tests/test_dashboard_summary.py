@@ -128,11 +128,11 @@ def test_health_reports_the_database(client):
 def test_summary_contains_no_secrets(settings, clock):
     from dataclasses import replace
 
-    s = replace(settings, homeowner_phone="+919812345678", msg91_authkey="tw-secret-auth-token", llm_api_key="sk-secret-llm-key")
+    s = replace(settings, homeowner_phone="+919812345678", textbee_api_key="tw-secret-auth-token-123456", llm_api_key="sk-secret-llm-key")
     app = create_app(s, analyzer_factory=lambda x: (FakeAnalyzer(), None), clock=clock, background=False)
     with TestClient(app) as c:
         text = json.dumps(c.get("/api/dashboard/summary").json())
-    for secret in ("test-admin-token", "+919812345678", "9812345678", "tw-secret-auth-token", "sk-secret-llm-key"):
+    for secret in ("test-admin-token", "+919812345678", "9812345678", "tw-secret-auth-token-123456", "sk-secret-llm-key"):
         assert secret not in text
 
 

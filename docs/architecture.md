@@ -25,7 +25,7 @@ notifier and the SQLite database. It also serves the built frontend. Everything 
  │                                                          access/door.py VirtualDoor           │
  │                                                          unlock() only for a recorded ALLOW   │
  │                                                                                             │
- │ events.py EventLog ──listeners──► notify.py Notifier (WhatsApp bridge, SMS by MSG91, prefs)  │
+ │ events.py EventLog ──listeners──► notify.py Notifier (WhatsApp bridge, SMS by TextBee, prefs)│
  │                    ──listeners──► security/analysis.py SecurityAnalyzer (rule-based, advisory) │
  │ security/feed.py (Security Events) · security/analytics.py (Analytics) · prefs.py (Settings) │
  │ db.py  SQLite (WAL): members, face_embeddings, access_decisions, events, notifications,       │
@@ -131,7 +131,7 @@ default avatars are never used for recognition. Embeddings are stored as float32
 ## Notifications
 
 `notify.py` listens to events and, according to the Alert Preferences, sends the homeowner a **WhatsApp** message
-(main) and an **SMS through MSG91** (backup). Entry alerts come only from AccessEngine's recorded decisions: an
+(main) and, only when WhatsApp cannot carry an alert, an **SMS through TextBee** (backup: an Android phone sends it from its SIM). Entry alerts come only from AccessEngine's recorded decisions: an
 unknown visitor's approval request (HOLD), entry denied, HOLD for a member, manual override; plus repeated failed
 attempts and other analysis findings, camera covered / disconnected, and system warnings. Every event is recorded either way.
 
@@ -148,8 +148,14 @@ attempts and other analysis findings, camera covered / disconnected, and system 
   and AccessEngine decides (`resolve_hold`). The public address is `SHS_PUBLIC_BASE_URL`, or the Cloudflare quick
   tunnel (`tunnel.py`, `SHS_TUNNEL=quick`). Tunnel requests carry Cloudflare's forwarding headers and are never
   trusted as this laptop.
-- **SMS** (`providers.py`): `POST https://control.msg91.com/api/v5/flow` with the auth key in a header and a
-  DLT-approved template (variables of at most 30 characters, so one short line).
+- **SMS** (`providers.py`): TextBee, `POST https://api.textbee.dev/api/v1/gateway/send-sms` with the `x-api-key`
+  header and `{recipients, message, deviceId?}`; the `smsBatchId` it returns is polled (at most every 30 s per message)
+  with `GET /gateway/messages?smsBatchId=` for `dispatched` / `sent` / `delivered` / `failed`.
+- **Fallback, one message per alert.** WhatsApp connected: only WhatsApp. WhatsApp off, not linked or disconnected:
+  the SMS is queued too. WhatsApp refused it or reported a failure: the SMS is created then. Whichever channel's copy
+  is accepted first cancels the other's queued copy.
+- **Offline.** Sends that certainly never reached the provider are retried after 30 s, 1, 2, 5, 10, then every
+  15 min, for 24 h. An alert sent after its HOLD ended carries what happened and no approval link.
 
 Reliability:
 - **One job per channel, independent.** Each alert becomes a `notification_jobs` row per channel with a dedupe key,
@@ -158,9 +164,8 @@ Reliability:
   connected yet, HTTP 429/502/503/504) is retried after 30 s, 2 min and 5 min. A timeout, a bridge that took the
   request without answering, or a refusal is not resent automatically.
 - **Statuses never claim more than confirmed.** `submitted` = accepted; `sent` = WhatsApp's server has it;
-  `delivered` only from WhatsApp's acks or an MSG91 delivery report (webhook `/api/notifications/msg91-dlr/{token}`,
-  long random secret in the URL); `failed` carries the reason in plain words.
-- **Secrets.** The MSG91 auth key lives only in `backend/.env`; the API never returns it, and it and the homeowner's
+  `delivered` only from WhatsApp's acks or TextBee's message status; `failed` carries the reason in plain words.
+- **Secrets.** The TextBee API key and device ID live only in `backend/.env`; the API never returns them, and they and the homeowner's
   number are removed from stored provider text. Approval tokens are never stored or logged.
 
 ## Security model
@@ -218,7 +223,7 @@ Reviewed for a single-homeowner home system:
 | Browser | Kept in `sessionStorage` (cleared when the tab closes); sent as `Authorization: Bearer`; WebSockets carry it as `?token=` because browsers cannot set headers there; `token=`, `ticket=`, `sig=` are removed from the server log |
 | Validation | Constant-time compare; missing token → 401, no token configured → 503 for every change |
 | Rate limit | 10 wrong tokens per device in 5 minutes → that device is refused for 5 minutes, one warning event |
-| Every change | All POST/PUT/PATCH/DELETE routes need the token (test enumerates them); the MSG91 delivery-report webhook is checked by the long secret in its URL instead |
+| Every change | All POST/PUT/PATCH/DELETE routes need the token (test enumerates them) (there is no public notification webhook) |
 | CSRF / other sites | No cookies, so other web pages cannot use the token; CORS and Host allow-lists; WebSocket Origin check |
 | Reads | From this laptop without the token by default; from anything else, including requests arriving through a tunnel or proxy, only with it. `SHS_LOOPBACK_TRUSTED=0` requires it everywhere |
 

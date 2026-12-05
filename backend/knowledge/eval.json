@@ -10,8 +10,8 @@
   {"question": "The browser blocked the webcam", "expect": "camera-troubleshooting.md"},
   {"question": "cv2 module missing, recognition will not start", "expect": "camera-troubleshooting.md"},
   {"question": "My grandmother's face is too blurry and too small to be recognised", "expect": "camera-troubleshooting.md"},
-  {"question": "MSG91 says submitted but my phone got nothing", "expect": "notification-troubleshooting.md"},
-  {"question": "SMS alerts fail with a DLT template error", "expect": "notification-troubleshooting.md"},
+  {"question": "the SMS says submitted but my phone got nothing", "expect": "notification-troubleshooting.md"},
+  {"question": "SMS alerts fail: TextBee rejected the API key", "expect": "notification-troubleshooting.md"},
   {"question": "How do I open the app from my phone on the home wifi?", "expect": "system-guide.md"},
   {"question": "Are face photos or embeddings sent to the language model?", "expect": "system-guide.md"}
 ]

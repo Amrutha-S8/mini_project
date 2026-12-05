@@ -31,12 +31,6 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-## Inspected, not used
-
-[Easy-SMS-MSG91](https://github.com/mohd-baquir-qureshi/Easy-SMS-MSG91) has no licence file, so none of its code
-may be copied. It also uses MSG91's older `sendhttp.php` API with the auth key in the URL. The MSG91 code here
-(`backend/app/providers.py`) is written from MSG91's public API description (Flow API, `authkey` header).
-
 ## Installed on your computer, not included in this repository
 
 `backend/whatsapp_bridge` is installed with `npm install` (start-windows.bat) and is not copied into the project:
@@ -45,4 +39,5 @@ may be copied. It also uses MSG91's older `sendhttp.php` API with the auth key i
 |---|---|---|
 | [whatsapp-web.js](https://github.com/wwebjs/whatsapp-web.js) | Apache-2.0 | WhatsApp Web as a linked device (unofficial; not affiliated with WhatsApp) |
 | [qrcode](https://github.com/soldair/node-qrcode) | MIT | The QR code image shown in Settings |
+| [TextBee Android app](https://textbee.dev) (installed on your phone, not part of this project) | see TextBee | Sends the backup SMS from the phone's SIM; the backend only calls TextBee's REST API (`backend/app/providers.py`, written from TextBee's public API documentation) |
 | [cloudflared](https://github.com/cloudflare/cloudflared) (separate program, installed with winget) | Apache-2.0 | The optional quick tunnel for approval links |

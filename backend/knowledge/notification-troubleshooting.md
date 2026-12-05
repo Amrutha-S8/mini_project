@@ -1,21 +1,25 @@
-# SMS and email notification troubleshooting
+# WhatsApp and SMS notification troubleshooting
 
 ## How alerts are sent
 
-Alerts go by SMS through MSG91, by email through an SMTP mail server, or both, as chosen in Settings > Notifications. With only one method chosen, an alert that method definitively failed to send is sent once by the other method if it is set up, and the switch is recorded. The same alert is never sent twice on the same method, and a send is retried automatically only when the provider certainly never received it.
+Alerts go by WhatsApp first, from the homeowner's own WhatsApp account linked to the laptop like WhatsApp Web (Settings > WhatsApp and SMS > Connect, then scan the QR code). The SMS backup goes through TextBee: an Android phone with the TextBee app sends the SMS from its own SIM. The SMS is sent only when WhatsApp cannot carry the alert: WhatsApp is switched off, not linked, not connected right now, refused the message, or reported a failure. When both are queued, the first one that gets the message out wins and the other is not sent. Each channel can be switched off in Settings > Notifications.
+
+## Without internet
+
+Recognition, AccessEngine decisions, the virtual door, voice announcements and approving or rejecting a visitor in the app work without internet. Alerts wait in the notification queue (stored in the database, kept across restarts) and are retried after 30 s, 1, 2, 5, 10 and then every 15 minutes for up to 24 hours. A visitor request that expired while its alert waited is sent as information only, without an approval link; an expired request is never approved.
 
 ## Submitted is not delivered
 
-Submitted means MSG91 accepted the request and returned a request id, or the mail server accepted the email. It does not mean the phone or inbox received it. Delivered is shown only when MSG91's delivery report says so; that needs the delivery webhook (a public https address in SHS_PUBLIC_BASE_URL and the webhook URL from Advanced Settings entered in the MSG91 panel). Email is never shown as delivered, because SMTP cannot report it.
+Submitted means WhatsApp Web or TextBee accepted the message. Sent means WhatsApp's server has it (one tick), or the Android phone sent the SMS. Delivered is shown only when WhatsApp reports two ticks or TextBee reports the SMS delivered.
 
-## Notification service needs to be connected
+## Needs to be set up
 
-This message means the MSG91 auth key and template ID, or the SMTP server and sender address, are not saved, or your phone number or email is missing. An administrator connects the service in Settings > Advanced Settings > Connect Service.
+"WhatsApp linked (scan the QR code)" means WhatsApp is not linked: connect it in Settings. "TextBee API key" means the SMS backup has no API key: create one in the TextBee dashboard and save it in Settings > SMS backup. "your phone number" means the receiving phone number is missing in Notification details.
 
-## MSG91 errors
+## TextBee errors
 
-An authentication failure means the MSG91 auth key is wrong; copy it again from the MSG91 panel. In India every SMS needs a DLT-approved template; a wrong or unapproved template ID makes MSG91 refuse the message, and operators drop SMS without a DLT template. The alert template must contain the variables ##name##, ##alert## and ##time##. A refused mobile number usually lacks the country code. An empty balance stops all SMS. If MSG91 IP security is on, add this computer's public IP address.
+"TextBee rejected the API key" means the key is wrong or was deleted; create a new one in the TextBee dashboard. "No TextBee device is available" or "device not available" means the Android phone is not registered, the TextBee app is signed out or disabled, or a wrong TEXTBEE_DEVICE_ID is saved. TextBee refuses SMS until the account's email address is verified. "Too many requests" is TextBee's rate limit; the alert is retried later. If an SMS stays Submitted, the Android phone is probably offline or the TextBee app is not allowed to run in the background.
 
-## Email errors
+## WhatsApp errors
 
-Rejected user name or password means the SMTP login is wrong; Gmail needs an app password. A refused recipient means the homeowner email address is wrong. A mail server that cannot be reached is retried automatically.
+"Node.js is not installed" or "bridge packages are not installed" means the WhatsApp bridge is not installed: install Node.js and run npm install in backend\whatsapp_bridge. "WhatsApp disconnected this device" means WhatsApp ended the link: Disconnect, Connect and scan a new QR code. "not a WhatsApp number" means the receiving number has no WhatsApp or lacks the country code.

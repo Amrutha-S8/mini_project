@@ -1,6 +1,6 @@
 """Guest registration and returning-guest recognition, end to end through the real app.
 
-Face models are the FakeAnalyzer TEST DOUBLE (fixed embeddings); Twilio is a fake transport that records the SMS.
+Face models are the FakeAnalyzer TEST DOUBLE (fixed embeddings); TextBee is a fake transport that records the SMS.
 Everything else is the real code: AccessEngine, the virtual door, the database, events, analytics.
 
 First visit:  unknown face -> HOLD (door closed, waits for the homeowner) -> visitor request -> homeowner approval -> consent ->
@@ -31,19 +31,20 @@ APP = Path(__file__).resolve().parent.parent / "app"
 
 
 class FakeTwilio:
-    """MSG91 Flow API double (name kept for the tests below). Each SMS is recorded as {"To": "+<number>", "Body": the
-    template variables joined}; `refuse` makes MSG91 answer an error."""
+    """TextBee API double (name kept for the tests below). Each SMS is recorded as {"To": "+<number>", "Body": the text};
+    `refuse` makes TextBee answer an error. WhatsApp is not linked in these tests, so alerts go by SMS."""
 
     def __init__(self):
         self.sent: list[dict] = []
         self.refuse = False
 
-    def __call__(self, url, body, headers):
-        r = body["recipients"][0]
-        self.sent.append({"To": "+" + r["mobiles"], "Body": " | ".join(str(v) for k, v in r.items() if k != "mobiles")})
+    def __call__(self, method, url, body, headers):
+        if method != "POST":
+            return 200, json.dumps({"data": []})
+        self.sent.append({"To": body["recipients"][0], "Body": body["message"]})
         if self.refuse:
-            return 400, json.dumps({"type": "error", "message": "Invalid mobile number"})
-        return 200, json.dumps({"type": "success", "message": f"3666{len(self.sent):020d}"})
+            return 400, json.dumps({"message": "Invalid recipient phone number"})
+        return 201, json.dumps({"data": {"success": True, "smsBatchId": f"6743{len(self.sent):020d}"}})
 
 
 @pytest.fixture
@@ -53,7 +54,7 @@ def tw():
 
 @pytest.fixture
 def client(make_settings, clock, tw):
-    s = make_settings(msg91_authkey="385291AbCdEfGh12345678", msg91_template_id="6650f1a2d6fc05", homeowner_phone="+919800000001")
+    s = make_settings(textbee_api_key="tbk_live_9f3c2a1b7d6e5f4a3b2c1d0e", homeowner_phone="+919800000001")
     app = create_app(s, analyzer_factory=lambda s: (FakeAnalyzer(), None), clock=clock, background=False, notifier_transport=tw)
     with TestClient(app) as c:
         c.clock, c.app_state = clock, app.state
@@ -149,7 +150,7 @@ def test_visitor_request_asks_the_homeowner_at_once(client, tw):
     rid = r.json()["request"]["id"]
     client.app_state.notifier.drain()
     to_owner = [m for m in tw.sent if m["To"] == "+919800000001"]
-    assert [m["Body"].split(" | ")[1] for m in to_owner] == ["Visitor needs approval"]  # one alert, not two
+    assert len(to_owner) == 1 and "Approve or reject in Access Management" in to_owner[0]["Body"]  # one alert, not two
     assert "9812345678" not in to_owner[-1]["Body"]
     pending = client.get("/api/guests/requests", headers=ADMIN).json()["items"]
     assert [p["id"] for p in pending] == [rid]
@@ -327,7 +328,7 @@ def test_demo_first_visit_then_returning_guest_enters_by_face(client, tw):
     assert not [m for m in new if m["To"] == PHONE]  # nothing is sent to the guest
     assert [m["Body"] for m in new if m["To"] == "+919800000001"] == [m["Body"] for m in new]  # only the homeowner's alert
     # a guest coming in is reported under "Visitors and guests" (on by default); member entries stay off by default
-    assert [m["Body"] for m in new] == [m["Body"] for m in new if "Entry: Priya Visitor (guest)" in m["Body"]] and len(new) == 1
+    assert [m["Body"] for m in new] == [m["Body"] for m in new if "GRANTED to Priya Visitor (guest)" in m["Body"]] and len(new) == 1
     assert client.app_state.db.one("SELECT COUNT(*) AS n FROM visitor_requests")["n"] == requests_before  # no new request
     assert client.get("/api/guests/requests", headers=ADMIN).json()["items"] == []  # no approval asked
     # recorded before the door opened, and the door log points at that decision

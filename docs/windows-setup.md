@@ -31,7 +31,7 @@ Redistributable (only if A4 reports a DLL error) install anything outside D:.
 | H | Enrol a family member | webcam or a photo |
 | I | Recognition and ALLOW / DENY / HOLD (I1–I3) | a second person or a phone photo |
 | J | Virtual door and automatic relock | |
-| K, L, M | WhatsApp (QR link) and SMS backup set-up, visitor photo, approve / reject links | Node.js, cloudflared, a (second) WhatsApp number, MSG91 account with a DLT-approved template, your phone |
+| K, L, M | WhatsApp (QR link) and SMS backup set-up, visitor photo, approve / reject links | Node.js, cloudflared, a (second) WhatsApp number, a TextBee account and an Android phone with a SIM, your phone |
 | N, O | AI provider (Ollama or cloud) and the Settings test | Ollama or an API key |
 | P | Liveness with a printed photo and a phone screen | printer, phone |
 | Q | HTTPS and a phone on the same Wi-Fi | phone |
@@ -198,7 +198,7 @@ copy .env.example .env
 notepad .env
 ```
 
-Leave the `MSG91_*` lines empty for now (they are filled in from the Settings page in K), save and close. `SHS_ADMIN_TOKEN` can stay empty:
+Leave the `TEXTBEE_*` lines empty for now (they are filled in from the Settings page in K), save and close. `SHS_ADMIN_TOKEN` can stay empty:
 the browser on this laptop (`http://127.0.0.1:8000`) changes members, settings and HOLD decisions without a token.
 Set one only if you will use a phone or another computer (section on phone access): run
 `python -c "import secrets; print(secrets.token_urlsafe(32))"` and paste the value after `SHS_ADMIN_TOKEN=`
@@ -367,16 +367,18 @@ python -m pytest -s tests\test_vision_runtime.py
 | Door never unlocks for you | You get HOLD, not ALLOW: see I1 similarity numbers, Face Recognition switch (I2), liveness (P) must be off |
 | Door unlocks for an unknown face | Stop and send me the Security Events entry: this must never happen |
 
-## K. Connect WhatsApp (main alerts) and the SMS backup (MSG91)
+## K. Connect WhatsApp (main alerts) and the SMS backup (TextBee)
 
-Alerts go out by **WhatsApp from your own WhatsApp account**, linked to the laptop like WhatsApp Web, and as a short
-**SMS through MSG91** as a backup. No Facebook / Meta account and no email. Both are optional: without them every
-alert is still recorded in Security Events.
+Alerts go out by **WhatsApp from your own WhatsApp account**, linked to the laptop like WhatsApp Web. When WhatsApp
+cannot send an alert (switched off, not linked, not connected right now, or it failed), the alert goes as an **SMS
+through TextBee**: an Android phone with the TextBee app sends it from its own SIM. You get one message per alert, not
+two. No Facebook / Meta account, no MSG91 and no email. Both are optional: without them every alert is still recorded
+in Security Events.
 
-**Important:** this WhatsApp link is unofficial (the open-source whatsapp-web.js runs WhatsApp Web in a hidden Chrome).
+**Important:** the WhatsApp link is unofficial (the open-source whatsapp-web.js runs WhatsApp Web in a hidden Chrome).
 WhatsApp does not support it and may log the laptop out or restrict a number that sends automated messages. Use a
-**second WhatsApp number** as the sender if you can. It also helps for another reason: a message you send to your own
-number does not ring your phone. The alerts go **to** the phone number in Settings → Notifications.
+**second WhatsApp number** as the sender if you can: a message you send to your own number does not ring your phone.
+The alerts go **to** the phone number in Settings → Notifications.
 
 ### K1. Install Node.js and cloudflared (once)
 
@@ -385,9 +387,8 @@ In a Command Prompt:
 winget install OpenJS.NodeJS.LTS
 winget install --id Cloudflare.cloudflared
 ```
-Close the window and open a new one (so the new programs are found). `node --version` must print v18 or newer and
-`cloudflared --version` a version number. **start-windows.bat** then installs the WhatsApp bridge packages
-(`npm install` in `backend\whatsapp_bridge`, a few minutes, once). It prints *WhatsApp bridge: installed* on later starts.
+Close the window and open a new one. `node --version` must print v18 or newer. **start-windows.bat** then installs the
+WhatsApp bridge packages (`npm install` in `backend\whatsapp_bridge`, a few minutes, once).
 
 ### K2. backend\.env
 
@@ -396,66 +397,69 @@ SHS_ADMIN_TOKEN=<a long random value>        python -c "import secrets; print(se
 SHS_TUNNEL=quick
 ```
 The admin token is needed: each approval link asks for it. `SHS_TUNNEL=quick` starts a Cloudflare quick tunnel (no
-account) when the backend starts, and the approval links use its `https://<words>.trycloudflare.com` address. That
-address **changes on every start**, so links sent before a restart stop working. For a fixed address you need your
-own domain on Cloudflare and a named tunnel; then set `SHS_PUBLIC_BASE_URL=https://<your address>` instead.
-Restart with start-windows.bat. `python scripts\check_config.py` shows *WhatsApp (linked device)* and *Public https* lines.
+account); its `https://<words>.trycloudflare.com` address **changes on every start**, so links sent before a restart
+stop working. Do not change the `TEXTBEE_*` lines by hand: Settings writes them (K4).
 
 ### K3. Link WhatsApp with the QR code
 
 1. **Settings → Notifications:** your name and phone number (`+91 98123 45678`, the phone that **receives** the
-   alerts), **WhatsApp (main)** on, **SMS backup** on, **Save**.
+   alerts), **WhatsApp (main)** on, **SMS backup (TextBee)** on, **Save**.
 2. **More settings → WhatsApp and SMS → Connect (show QR code).** After 10–30 s a QR code appears.
 3. On the phone that **sends** the alerts: WhatsApp → Settings (iPhone) or ⋮ (Android) → **Linked devices** →
-   **Link a device**, and scan the code. **Expected:** *Connected as •••• NNNN* (the sending number).
-4. **Send WhatsApp test.** **Expected:** *accepted by WhatsApp Web … not confirmed as delivered yet*, and on the
-   receiving phone "this is a test message from Smart Home Security".
-5. Restart the backend. **Expected:** it reconnects by itself (no new QR code), shown as *Connected* again.
+   **Link a device**, and scan the code. **Expected:** *Connected as •••• NNNN*.
+4. **Send WhatsApp test.** **Expected:** *accepted by WhatsApp Web … not confirmed as delivered yet*, and the message
+   on the receiving phone.
 
-The login is stored in `backend\data\whatsapp-session` (never in git). **Disconnect** unlinks the laptop and deletes it.
+### K4. SMS backup with TextBee (your Android phone)
 
-### K4. SMS backup (MSG91)
-
-| Value | Where to get it |
-|---|---|
-| MSG91 auth key | Your MSG91 account, Authkey / API keys |
-| MSG91 alert template ID | An SMS template in MSG91, **DLT-approved** for India, with the variables `##name##`, `##alert##` and `##time##` (each at most 30 characters), e.g. `Smart Home Security Alert: ##alert## at ##time##. Please check WhatsApp for details.` |
-| Sender ID (optional) | Your approved 6-letter DLT sender |
-
-**More settings → WhatsApp and SMS → SMS backup:** fill them in, **Save SMS service**, then **Send SMS test**.
-For an unknown visitor the alert variable is *Unknown visitor detected*.
+1. On a computer, open https://textbee.dev, create an account and **verify your email address** (TextBee refuses SMS
+   until then).
+2. On the Android phone whose SIM will send the SMS: install the **TextBee** app (the APK from TextBee's download
+   page), open it and connect it to your account: tap **Sign in with textbee** and approve the code in your browser (or
+   scan the QR code shown in the dashboard). Grant the SMS permissions. Keep the phone on mobile data or Wi-Fi, and allow
+   the app to run in the background (Android Settings → Apps → TextBee → Battery → Unrestricted). The phone then appears
+   under **Devices** in the TextBee dashboard, with its device ID.
+3. TextBee dashboard → **API keys** → create a key and copy it. Optional: copy the phone's **device ID** from Devices
+   (needed only when several phones are registered).
+4. In the app: **More settings → WhatsApp and SMS → SMS backup (TextBee)**: paste the API key (and the device ID), **Save SMS
+   service**. The fields are empty again afterwards; the values are only in `backend\.env`.
+5. **Check TextBee.** **Expected:** *Device: OK: Connected: <phone model>*. Nothing is sent by this check.
+6. **Send SMS test** (only after you agree to receive one). **Expected:** *accepted by TextBee … not confirmed as
+   delivered yet*, then the SMS on the receiving phone. The message history shows *Sent* / *Delivered* only when TextBee
+   reports it. Normal SMS charges of the Android phone's SIM apply; TextBee's free plan has a monthly message limit.
 
 ## L. Test a real visitor: photo, Approve, Reject, expiry
 
-1. Live Monitoring, someone who is not registered looks at the camera. **Expected on the receiving phone:**
-   one WhatsApp message with the photo and the text *SMART HOME SECURITY ALERT … Visitor: Unknown … Status: Waiting
-   for administrator approval* with **APPROVE ACCESS** and **REJECT ACCESS** links, and one SMS. Only one of each
-   while the visitor waits.
-2. Tap **APPROVE ACCESS**. The page asks for the admin token (once per browser tab), shows the photo and the
-   details, and asks *Open the door for this visitor?* → **Yes, approve**. **Expected:** *Approved: the door was
-   unlocked*, and the laptop shows DOOR OPEN. Nothing happens by only opening the link.
+1. Live Monitoring, someone who is not registered looks at the camera. **Expected on the receiving phone:** one
+   WhatsApp message with the photo and the text *SMART HOME SECURITY ALERT … Visitor: Unknown … Status: Waiting for
+   administrator approval* with **APPROVE ACCESS** and **REJECT ACCESS** links. No SMS while WhatsApp works.
+2. Tap **APPROVE ACCESS**. The page asks for the admin token (once per browser tab), shows the photo and the details,
+   and asks *Open the door for this visitor?* → **Yes, approve**. **Expected:** *Approved: the door was unlocked*.
 3. A new visitor, tap **REJECT ACCESS** → **Yes, reject**. **Expected:** *Rejected: the door stayed closed*.
 4. A new visitor, wait more than 2 minutes, then tap a link. **Expected:** *This link has expired*, door closed.
 5. Tap the link from step 2 again. **Expected:** it shows what happened, without buttons (a link works once).
-6. Settings history: WhatsApp messages go *Submitted → Sent → Delivered* only as WhatsApp reports ticks.
 
 | Settings shows | Meaning / fix |
 |---|---|
-| `Node.js is not installed` | K1, then a new Command Prompt and start-windows.bat |
-| `the WhatsApp bridge packages are not installed` | Run `npm install` in `backend\whatsapp_bridge` and read its error |
-| `WhatsApp Web did not start: …` | Usually Chrome could not start or download: set `SHS_WHATSAPP_CHROME=C:\Program Files\Google\Chrome\Application\chrome.exe` |
-| `login failed` / `WhatsApp disconnected this device` | Disconnect, then Connect and scan a new QR code |
-| `… is not a WhatsApp number` | The receiving number in Notifications has no WhatsApp, or lacks the country code |
-| `cloudflared is not installed` | K1; until then the WhatsApp alert says to approve in the app |
-| `MSG91 rejected the auth key` / `template ID is wrong` | Check the MSG91 values and the DLT approval |
+| `Node.js is not installed` / `bridge packages are not installed` | K1, then `npm install` in `backend\whatsapp_bridge` |
+| `WhatsApp Web did not start: …` | Set `SHS_WHATSAPP_CHROME=C:\Program Files\Google\Chrome\Application\chrome.exe` |
+| `WhatsApp disconnected this device` | Disconnect, then Connect and scan a new QR code |
+| `TextBee rejected the API key` | Create a new key in the TextBee dashboard and save it again |
+| `TextBee device not available` / `No TextBee device is available` | Open the TextBee app on the Android phone: signed in, enabled, online; or clear the device ID |
+| `verify the email address of your TextBee account` | Verify your TextBee email address |
+| `too many requests` / `SMS limit is reached` | TextBee's rate or plan limit; the alert is retried later |
+| SMS stays *Submitted* | The Android phone is offline or the TextBee app is not allowed to run in the background |
 
-## M. Test that the channels are independent
+## M. Test WhatsApp → SMS backup and working without internet
 
-1. **Disconnect** WhatsApp, trigger an unknown visitor. **Expected:** the SMS still arrives; WhatsApp shows *not configured*.
-2. Connect WhatsApp again, type a wrong MSG91 auth key, trigger a visitor. **Expected:** the WhatsApp still arrives;
-   the SMS shows *Failed (MSG91 rejected the auth key)*. Put the right key back.
-3. Turn Wi-Fi off, trigger an alert, turn Wi-Fi on within 30 s. **Expected:** the message arrives about 30 s later,
-   once. Restarting the backend in between does not lose it or send it twice.
+1. **Disconnect** WhatsApp, trigger an unknown visitor. **Expected:** one SMS (with one approval link) instead of the
+   WhatsApp message; the history shows WhatsApp *Not sent: already sent by SMS* or *not configured*. Connect WhatsApp again.
+2. Turn the laptop's Wi-Fi off. Let a registered person and an unknown visitor come to the camera. **Expected:** the
+   registered person gets DOOR OPEN as usual; the visitor gets DOOR CLOSED – WAITING FOR APPROVAL; **Approve** in Live
+   Monitoring works. Settings shows the alert(s) as *Pending … retrying automatically*.
+3. Turn Wi-Fi on again. **Expected:** within about 15 minutes (usually sooner) **one** message about the visitor. If the
+   request was already answered or expired, it only says what happened and has **no** approval link.
+4. Restart the backend while an alert is pending. **Expected:** it is still sent once afterwards.
 
 ## N. Configure the AI provider (optional)
 

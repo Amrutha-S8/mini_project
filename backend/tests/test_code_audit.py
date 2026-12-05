@@ -20,7 +20,8 @@ from conftest import EMB, FakeAnalyzer, frame
 from test_intel import FakeLLM, burst, run
 from test_intel import build as build_intel
 from fake_whatsapp import FakeWhatsApp
-from test_notify import FakeMsg91, make, visitor
+from fake_textbee import FakeTextBee
+from test_notify import make, visitor
 
 ADMIN = {"Authorization": "Bearer test-admin-token"}
 ORIGIN = {"origin": "http://127.0.0.1:8000"}
@@ -210,20 +211,20 @@ def test_manual_report_does_not_block_the_daily_one(settings, clock):
         assert daily == ["auto", "manual"]  # was ["manual"]: the manual report blocked the automatic one
 
 
-# ------------------------------------------------------------------ notifications (WhatsApp + MSG91; were Twilio, then email)
-def test_an_ambiguous_sms_error_is_never_resent_and_whatsapp_still_goes(settings, clock):
+# ------------------------------------------------------------------ notifications (WhatsApp + TextBee; were Twilio, email, MSG91)
+def test_an_ambiguous_sms_error_is_never_resent(settings, clock):
     import socket
     import urllib.error
 
-    t, wa = FakeMsg91(urllib.error.URLError(socket.timeout("timed out"))), FakeWhatsApp()  # SMS timed out: MSG91 may have it
+    t, wa = FakeTextBee(urllib.error.URLError(socket.timeout("timed out"))), FakeWhatsApp(state="off")  # TextBee may have it
     db, ev, n = make(settings, clock, sms=t, wa=wa, whatsapp=True)
     visitor(db, ev, clock, settings=settings)
     n.drain()
     n.drain()
     clock.advance(600)
     n.run_due_retries()
-    assert len(t.calls) == 1 and len(wa.sent) == 1  # never a second SMS; WhatsApp is independent and sent once
-    assert sorted(j["channel"] for j in db.query("SELECT channel FROM notification_jobs ORDER BY id")) == ["sms", "whatsapp"]
+    assert len([c for c in t.calls if c[0] == "POST"]) == 1  # never a second SMS
+    assert db.one("SELECT state FROM notification_jobs WHERE channel = 'sms'")["state"] == "failed"
 
 
 def test_an_internal_error_while_sending_does_not_strand_the_job(settings, clock, monkeypatch):
@@ -243,14 +244,16 @@ def test_repeat_limit_memory_stays_bounded(settings, clock):
     assert len(n._last_sent) < 10
 
 
-def test_non_ascii_webhook_tokens_and_signatures_are_rejected_not_500(settings, clock):
+def test_non_ascii_tokens_are_rejected_not_500(settings, clock):
     from dataclasses import replace
 
-    s = replace(settings, public_base_url="https://door.example.net", msg91_webhook_token="tok" * 10)
-    app = create_app(s, analyzer_factory=lambda s: (FakeAnalyzer(), None), notifier_transport=FakeMsg91(), clock=clock, background=False,
+    s = replace(settings, public_base_url="https://door.example.net")
+    app = create_app(s, analyzer_factory=lambda s: (FakeAnalyzer(), None), notifier_transport=FakeTextBee(), clock=clock, background=False,
                      whatsapp_bridge=FakeWhatsApp())
     with TestClient(app, raise_server_exceptions=False) as c:
+        # the MSG91 delivery-report route was removed with MSG91, and an approval token with odd characters is refused
         assert c.post("/api/notifications/msg91-dlr/%C3%A9", content="data=[]",
-                      headers={"Content-Type": "application/x-www-form-urlencoded"}).status_code == 404
-        # the snapshot-link route was removed with WhatsApp: it must not exist (falls through to the 404 of the API)
+                      headers={"Content-Type": "application/x-www-form-urlencoded"}).status_code in (404, 405)
+        assert c.get("/api/approvals/%C3%A9.1.x.y").status_code == 404
+        # the snapshot-link route was removed earlier: it must not exist (falls through to the 404 of the API)
         assert c.get(f"/api/media/snapshot/1.jpg?exp={int(clock()) + 60}&sig={'é' * 64}").status_code == 404

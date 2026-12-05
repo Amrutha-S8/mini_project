@@ -177,8 +177,8 @@ CREATE TABLE IF NOT EXISTS notification_jobs (
   state TEXT NOT NULL CHECK (state IN ('pending','sending','awaiting','sent','delivered','failed','interrupted')),
   attempt INTEGER NOT NULL DEFAULT 0, -- automatic retries already scheduled
   next_at REAL,                       -- when a pending job is due
-  channel TEXT,                       -- 'whatsapp' (linked device) or 'sms' (MSG91): one job per channel
-  sid TEXT,                           -- provider reference: MSG91 request id (matched by the delivery report)
+  channel TEXT,                       -- 'whatsapp' (linked device) or 'sms' (TextBee, an Android phone)
+  sid TEXT,                           -- provider reference: WhatsApp message id / TextBee smsBatchId (for the delivery status)
   tried TEXT NOT NULL DEFAULT '',     -- channels tried for this job
   last_error TEXT
 );
@@ -313,13 +313,19 @@ class Database:
             if col not in have:
                 self._conn.execute(f"ALTER TABLE access_decisions ADD COLUMN {col} {decl}")
         self._conn.execute("CREATE INDEX IF NOT EXISTS ix_decisions_guest ON access_decisions(guest_id)")
-        # alert jobs: the short SMS line (DLT variables hold at most 30 characters; the full text goes by WhatsApp)
+        # alert jobs: a short title of the alert (older SMS templates used it as a variable)
         have = {r["name"] for r in self._conn.execute("PRAGMA table_info(notification_jobs)").fetchall()}
         if "short" not in have:
             self._conn.execute("ALTER TABLE notification_jobs ADD COLUMN short TEXT")
         # what the provider reported after accepting a message: 'sent' (WhatsApp server) / 'read'; delivery itself is the state
         if "provider_state" not in have:
             self._conn.execute("ALTER TABLE notification_jobs ADD COLUMN provider_state TEXT")
+        # which service took the message ('whatsapp', 'textbee'; older SMS rows: NULL = an earlier SMS service, never asked),
+        # and when its delivery status was last asked for (TextBee is polled, not more than every 30 s per message)
+        if "provider" not in have:
+            self._conn.execute("ALTER TABLE notification_jobs ADD COLUMN provider TEXT")
+        if "checked_at" not in have:
+            self._conn.execute("ALTER TABLE notification_jobs ADD COLUMN checked_at REAL")
         # left from the removed one-time-code SMS (unused; kept so older databases keep their columns)
         have = {r["name"] for r in self._conn.execute("PRAGMA table_info(visitor_requests)").fetchall()}
         for col in ("otp_sid", "otp_delivery"):

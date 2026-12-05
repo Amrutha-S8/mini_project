@@ -1,12 +1,12 @@
 /**
  * Page 6 - Settings: six simple sections and one collapsed Advanced Settings area.
  *
- *   Access Control · Camera · Notifications (WhatsApp, SMS backup by MSG91) · Alert Preferences · Admin & Security · System
+ *   Access Control · Camera · Notifications (WhatsApp, SMS backup by TextBee) · Alert Preferences · Admin & Security · System
  *
  * Every control saves through the backend and shows the value the backend returned (nothing is assumed). Technical
- * values (thresholds, backup, WhatsApp link, MSG91 connection, webhook, AI model, logs) are only inside Advanced Settings.
+ * values (thresholds, backup, WhatsApp link, TextBee connection, AI model, logs) are only inside Advanced Settings.
  * No control here decides access: AccessEngine alone decides ALLOW / DENY / HOLD, and only it unlocks the virtual door.
- * The MSG91 key stays in backend/.env: the page can replace it but never reads it back. The WhatsApp login stays in backend/data.
+ * The TextBee API key and device id stay in backend/.env: the page can replace them but never reads them back. The WhatsApp login stays in backend/data.
  */
 import type { ComponentChildren } from "preact";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
@@ -641,7 +641,7 @@ function NotifyCard({ ctx, save, onConnect, onTested }: {
       <Row title={<span class="text-12">WhatsApp (main)</span>} sub="Photo of the visitor with Approve / Reject links, to the number above" testid="st-n-whatsapp">
         <Toggle label="WhatsApp alerts" checked={vWa} disabled={off} onChange={(v) => setWa(v)} />
       </Row>
-      <Row title={<span class="text-12">SMS backup (MSG91)</span>} sub="A short SMS as well, in case WhatsApp is not connected" testid="st-n-sms">
+      <Row title={<span class="text-12">SMS backup (TextBee)</span>} sub="Only when WhatsApp cannot send the alert (not connected or failed)" testid="st-n-sms">
         <Toggle label="SMS backup" checked={vSms} disabled={off} onChange={(v) => setSms(v)} />
       </Row>
       <div class="mt-8 flex flex-wrap items-center gap-8">
@@ -668,7 +668,7 @@ function NotifyCard({ ctx, save, onConnect, onTested }: {
 /** What a test send result means, never claiming more than the provider confirmed. */
 function testText(x: ChannelTestResult): [string, "ok" | "warn" | "bad"] {
   const ch = CHANNEL_NAME[x.channel ?? "sms"] ?? "SMS";
-  if (x.status === "submitted") return [`Test ${ch} ${x.channel === "whatsapp" ? "accepted by WhatsApp Web" : "submitted to MSG91"}. Check your phone (not confirmed as delivered yet).`, "ok"];
+  if (x.status === "submitted") return [`Test ${ch} ${x.channel === "whatsapp" ? "accepted by WhatsApp Web" : "accepted by TextBee"}. Check your phone (not confirmed as delivered yet).`, "ok"];
   if (x.status === "delivered") return [`Test ${ch} delivered.`, "ok"];
   if (x.status === "not_configured") return [`Test ${ch} not sent: needs ${(x.missing ?? ["setting up"]).join(", ")}.`, "warn"];
   return [`Test ${ch} failed: ${x.errors?.join(" · ") ?? "not sent"}`, "bad"];
@@ -973,29 +973,44 @@ function SmsService({ ctx, cfg, save, onSaved, onTested }: {
     setMsg("Sending…");
     try { setMsg(testText((await api.notifyTest("sms")).results[0])[0]); onTested(); } catch (e) { setMsg(errText(e)); }
   };
-  const st = cfg.status;
+  const [check, setCheck] = useState<string | null>(null);
+  const checkNow = async () => {
+    setCheck("Checking…");
+    try { const r = await api.textbeeCheck(); setCheck(`${r.ok ? "OK" : "Problem"}: ${r.detail}`); } catch (e) { setCheck(errText(e)); }
+  };
+  const st = cfg.status, tb = cfg.textbee;
+  const last = tb.check ? `${tb.check.ok ? "OK" : "Problem"}: ${tb.check.detail}` : null;
   return (
     <div data-testid="st-sms">
-      <h4 class="m-0 mb-4 text-12 font-semibold">SMS backup (MSG91)</h4>
-      <p class="m-0 mb-6 text-11" data-testid="st-c-state">SMS: <b>{STATE_TEXT[st.sms_state]}</b>{!st.sms_on && " · turned off in Notification details"}</p>
+      <div class="mb-4 flex items-center gap-8">
+        <h4 class="m-0 text-12 font-semibold">SMS backup (TextBee · your Android phone)</h4>
+        <span class="ml-auto"><Toggle label="TextBee SMS enabled" checked={tb.enabled} busy={ctx.busy === "textbee_enabled"}
+          onChange={(v) => save("textbee_enabled", `TextBee SMS ${v ? "on" : "off"}`, () => api.setNotifyConfig({ textbee_enabled: v }), onSaved)} /></span>
+      </div>
+      <p class="m-0 mb-6 text-11" data-testid="st-c-state">
+        SMS: <b>{!tb.enabled ? "Turned off" : STATE_TEXT[st.sms_state]}</b>
+        {tb.enabled && !st.sms_on && " · SMS backup switched off in Notification details"}
+        {tb.enabled && !tb.api_key_set && <span class="block text-10 am-warn-text" data-testid="st-c-missing">Needs the TextBee API key (TextBee dashboard → API keys).</span>}
+        {tb.queued > 0 && <span class="block text-10" data-testid="st-c-queued">{tb.queued} alert(s) waiting to be sent (no internet or WhatsApp not connected); they are retried automatically.</span>}
+      </p>
       <div class="st2-cfg grid gap-8">
-        {input("msg91_authkey", `MSG91 auth key${cfg.msg91.authkey_set ? " (saved)" : ""}`, cfg.msg91.authkey_set ? "Saved · type to replace" : "From the MSG91 panel (Authkey)", "password")}
-        {input("msg91_template_id", "MSG91 alert template ID", cfg.msg91.template_id ?? "Template with ##name## ##alert## ##time##")}
-        {input("msg91_sender", "Sender ID (optional)", cfg.msg91.sender ?? "6 letters, e.g. SHSALR")}
+        {input("textbee_api_key", `TextBee API key${tb.api_key_set ? " (saved)" : ""}`, tb.api_key_set ? "Saved · type to replace" : "From the TextBee dashboard (API keys)", "password")}
+        {input("textbee_device_id", `Device ID (optional)${tb.device_id_set ? ` (saved, …${tb.device_id_tail ?? ""})` : ""}`,
+          tb.device_id_set ? "Saved · type to replace" : "TextBee dashboard → Devices; empty = default phone", "password")}
       </div>
       <div class="mt-8 flex flex-wrap items-center gap-8">
         <button type="button" class="am-btn am-btn-sm am-btn-primary" disabled={!dirty || ctx.busy === "connect"} onClick={submit} data-testid="st-c-save">
           {ctx.busy === "connect" ? "Saving…" : "Save SMS service"}</button>
+        <button type="button" class="am-btn am-btn-sm" disabled={!tb.api_key_set} onClick={checkNow} data-testid="st-c-check-textbee"
+          title="Checks the API key and that your Android phone is registered; sends nothing">Check TextBee</button>
         <button type="button" class="am-btn am-btn-sm" disabled={!st.sms} onClick={test} data-testid="st-c-test-sms"
-          title={!st.sms_service ? "Save the MSG91 auth key and template first" : !st.phone ? "Add your phone number in Notification details" : undefined}>Send SMS test</button>
-        {msg && <span class="text-11" data-testid="st-c-sms-test">{msg}</span>}
+          title={!st.sms_service ? "Save the TextBee API key first" : !st.phone ? "Add your phone number in Notification details" : undefined}>Send SMS test</button>
       </div>
-      <p class="m-0 mt-6 text-11" data-testid="st-c-webhook">
-        <b>Delivery reports:</b>{" "}
-        {cfg.webhook.url ? <>add this URL as the MSG91 delivery webhook: <code class="[overflow-wrap:anywhere]">{cfg.webhook.url}</code></>
-          : cfg.webhook.public_base_url_set ? "save the MSG91 auth key to create the webhook URL."
-          : "off. MSG91 can only report delivery to a public https address of this app; until then SMS stay \"Submitted\"."}
-      </p>
+      {(check ?? last) && <p class="m-0 mt-4 text-11" data-testid="st-c-textbee-check">Device: {check ?? last}</p>}
+      {msg && <p class="m-0 mt-4 text-11" data-testid="st-c-sms-test">{msg}</p>}
+      <p class="m-0 mt-6 text-10 text-(color:--text-muted)" data-testid="st-c-webhook">
+        The SMS is sent only when WhatsApp cannot send the alert. It leaves from the SIM of the Android phone with the TextBee app,
+        which needs internet. Delivery is shown only when TextBee reports it.</p>
     </div>
   );
 }

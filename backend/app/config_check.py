@@ -76,7 +76,7 @@ def check(s: Settings, env: dict | None = None) -> list[Item]:
         add("Face models", f, "OK" if not bad else "ERROR",
             f"{purpose}, {size // 1_000_000} MB, SHA-256 verified" if not bad else f"{bad}: run python scripts/download_models.py")
 
-    # Notifications: WhatsApp (own account, linked device) + MSG91 SMS backup (the homeowner's phone is in Settings)
+    # Notifications: WhatsApp (own account, linked device) + TextBee SMS backup (the homeowner's phone is in Settings)
     if not s.whatsapp_enabled:
         add("WhatsApp (linked device)", "SHS_WHATSAPP", "INFO", "turned off (SHS_WHATSAPP=0): alerts go by SMS only")
     else:
@@ -92,19 +92,19 @@ def check(s: Settings, env: dict | None = None) -> list[Item]:
             linked = (s.data_dir / "whatsapp-session").is_dir()
             add("WhatsApp (linked device)", "whatsapp_bridge", "OK" if linked else "INFO",
                 "installed; linked before (reconnects at start)" if linked else "installed; not linked yet: Settings > WhatsApp > Connect, scan the QR code")
-    if not s.msg91_authkey and not s.msg91_template_id:
-        add("SMS (MSG91)", "MSG91_AUTHKEY", "INFO", "not connected: the SMS backup is recorded as 'not configured' and nothing is sent")
+    if not s.textbee_enabled:
+        add("SMS (TextBee)", "TEXTBEE_ENABLED", "INFO", "turned off (TEXTBEE_ENABLED=0): no SMS backup")
+    elif not s.textbee_api_key:
+        add("SMS (TextBee)", "TEXTBEE_API_KEY", "INFO", "not set: the SMS backup is recorded as 'not configured' and nothing is sent")
     else:
-        add("SMS (MSG91)", "MSG91_AUTHKEY", "OK" if s.msg91_authkey and re.fullmatch(r"[A-Za-z0-9_-]{8,80}", s.msg91_authkey) else "ERROR",
-            "set" if s.msg91_authkey else "missing (MSG91 panel > Authkey)")
-        add("SMS (MSG91)", "MSG91_TEMPLATE_ID", "OK" if s.msg91_template_id else "ERROR",
-            "set (template needs ##name##, ##alert##, ##time##)" if s.msg91_template_id else "missing: SMS needs an approved (DLT) template")
+        add("SMS (TextBee)", "TEXTBEE_API_KEY", "OK" if re.fullmatch(r"[A-Za-z0-9_.-]{16,200}", s.textbee_api_key) else "ERROR",
+            "set" if re.fullmatch(r"[A-Za-z0-9_.-]{16,200}", s.textbee_api_key) else "looks wrong (copy it from the TextBee dashboard)")
+        add("SMS (TextBee)", "TEXTBEE_DEVICE_ID", "OK" if s.textbee_device_id else "INFO",
+            "set" if s.textbee_device_id else "not set: TextBee uses the account's default Android phone")
 
-    # public https (WhatsApp approval links, SMS delivery reports)
+    # public https (WhatsApp approval links)
     if s.public_base_url:
-        add("Public https", "SHS_PUBLIC_BASE_URL", "OK" if s.msg91_webhook_token or not s.msg91_authkey else "WARN",
-            "set: approval links work from anywhere; MSG91 delivery reports can reach the app" if s.msg91_webhook_token or not s.msg91_authkey
-            else "set, but no MSG91_WEBHOOK_TOKEN yet: save the SMS settings in the app to create it")
+        add("Public https", "SHS_PUBLIC_BASE_URL", "OK", "set: approval links work from anywhere")
     elif s.tunnel == "quick":
         import shutil
 

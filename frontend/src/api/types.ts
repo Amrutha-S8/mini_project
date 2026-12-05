@@ -92,6 +92,7 @@ export type EventType =
   | "notification_not_configured"
   | "notification_accepted"
   | "notification_unconfirmed"
+  | "notification_fallback"
   | "enrollment"
   | "settings"
   | "system"
@@ -648,7 +649,7 @@ export interface ApproveResult {
   entry_error: string | null;
 }
 
-/* ---------------------------------------------------------------- Notifications: WhatsApp (own account, linked device) + MSG91 SMS backup */
+/* ---------------------------------------------------------------- Notifications: WhatsApp (own account, linked device) + TextBee SMS backup */
 
 /** the SMS backup switch: "sms" on, "none" off (WhatsApp has its own switch, AlertPrefsDto.whatsapp) */
 export type NotifyMethod = "sms" | "none";
@@ -686,14 +687,17 @@ export interface WhatsAppDto {
   enabled: boolean;
 }
 
+export interface TextBeeCheckDto { ok: boolean; detail: string; devices?: number; device?: string; enabled?: boolean | null; last_seen?: string | null }
+
 export interface PublicAddressDto { mode: "off" | "quick" | "fixed"; url: string | null; problem: string | null; running: boolean }
 
 export interface NotifyConfigDto {
   status: NotifyStatus;
   missing: { whatsapp: string[]; sms: string[] };
   whatsapp: WhatsAppDto;
-  msg91: { authkey_set: boolean; template_id: string | null; sender: string | null };
-  webhook: { url_ready: boolean; public_base_url_set: boolean; url: string | null };
+  /** the API key and device id are write-only: only whether they are set */
+  textbee: { enabled: boolean; api_key_set: boolean; device_id_set: boolean; device_id_tail: string | null;
+    check: TextBeeCheckDto | null; checked_at: number | null; queued: number };
   public: PublicAddressDto;
   hold_timeout_s: number;
   persisted_to: string | null;

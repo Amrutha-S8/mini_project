@@ -96,5 +96,5 @@ Separate kinds of evidence:
   * Analytics: Today / 90 days.
   * Every other page suite listed in README.
 * **Real models on sample photos (not a camera):** `docs/recognition.md`.
-* **Not run:** Windows, a real webcam, real WhatsApp linking and delivery, real MSG91 delivery, the Cloudflare tunnel.
-* **WhatsApp and approval links:** `tests/test_whatsapp.py` (bridge process with its test double), `test_notify.py`, `test_notify_setup.py`, `test_tunnel.py`; browser: `frontend/scripts/whatsapp-test.mjs` (31 checks).
+* **Not run:** Windows, a real webcam, real WhatsApp linking and delivery, real TextBee SMS delivery, the Cloudflare tunnel.
+* **WhatsApp and approval links:** `tests/test_whatsapp.py` (bridge process with its test double), `test_notify.py`, `test_notify_setup.py`, `test_tunnel.py`; TextBee, fallback and the offline queue: `test_notify.py`, `test_notify_setup.py` (fake TextBee API, `tests/fake_textbee.py`); browser: `frontend/scripts/whatsapp-test.mjs` (31 checks).

@@ -33,7 +33,7 @@ def parse_dotenv(text: str) -> dict[str, str]:
 
 
 def _load_dotenv(path: Path) -> None:
-    """Load backend/.env. Existing environment variables win, except empty ones (an empty MSG91_* set in Windows
+    """Load backend/.env. Existing environment variables win, except empty ones (an empty TEXTBEE_* set in Windows
     would otherwise hide the value saved in .env)."""
     if not path.is_file():
         return
@@ -101,11 +101,12 @@ class Settings:
     unlock_seconds: float = 5.0
     notify_cooldown_s: float = 120.0
     snapshot_retention_days: int = 30
-    # SMS: MSG91 Flow API (https://control.msg91.com/api/v5/flow). The auth key stays in backend/.env only.
-    msg91_authkey: str | None = None
-    msg91_template_id: str | None = None  # alert template; variables ##name##, ##alert##, ##time##
-    msg91_sender: str | None = None  # optional; only when the template uses a sender id from the API
-    msg91_webhook_token: str | None = None  # secret part of the delivery-report URL (generated on save)
+    # SMS backup: TextBee (https://textbee.dev), an Android phone with the TextBee app sends the SMS from its own SIM.
+    # The API key and device id stay in backend/.env only; they are never returned by the API or logged.
+    textbee_enabled: bool = True  # TEXTBEE_ENABLED=0 turns SMS off whatever the Settings switch says
+    textbee_api_key: str | None = None
+    textbee_device_id: str | None = None  # optional: which registered phone sends (default: TextBee picks the account's device)
+    textbee_base_url: str = "https://api.textbee.dev/api/v1"  # TEXTBEE_BASE_URL only for a self-hosted TextBee server
     # WhatsApp: your own WhatsApp account as a linked device (whatsapp-web.js bridge, backend/whatsapp_bridge). UNOFFICIAL:
     # not supported by WhatsApp, may disconnect, and may get the number restricted. The session stays in data_dir.
     whatsapp_enabled: bool = True  # start the bridge when a linked session exists (Settings > Connect starts it otherwise)
@@ -129,8 +130,7 @@ class Settings:
     ai_auto_investigate: bool = True
     ai_daily_report_hour: int = 21  # local hour after which the day's report is generated (-1 = off)
     knowledge_dir: Path = BACKEND_ROOT / "knowledge"
-    # https address MSG91 can reach (e.g. a tunnel): enables SMS delivery reports (webhook). Also used for signed snapshot links.
-    # 15-minute link. Unset (default) = no snapshot leaves the laptop.
+    # public https address (a named tunnel on your own domain): used for the WhatsApp approval links.
     public_base_url: str | None = None
     # "quick": run a Cloudflare quick tunnel (cloudflared, no account) at start and use its https address for approval
     # links. Its address changes on every start. "off" (default): only SHS_PUBLIC_BASE_URL (e.g. a named tunnel).
@@ -195,10 +195,10 @@ def load_settings() -> Settings:
         unlock_seconds=_f("SHS_UNLOCK_SECONDS", 5.0),
         notify_cooldown_s=_f("SHS_NOTIFY_COOLDOWN_S", 120.0),
         snapshot_retention_days=_i("SHS_SNAPSHOT_RETENTION_DAYS", 30),
-        msg91_authkey=(os.environ.get("MSG91_AUTHKEY") or "").strip() or None,
-        msg91_template_id=(os.environ.get("MSG91_TEMPLATE_ID") or "").strip() or None,
-        msg91_sender=(os.environ.get("MSG91_SENDER") or "").strip() or None,
-        msg91_webhook_token=(os.environ.get("MSG91_WEBHOOK_TOKEN") or "").strip() or None,
+        textbee_enabled=(os.environ.get("TEXTBEE_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")),
+        textbee_api_key=(os.environ.get("TEXTBEE_API_KEY") or "").strip() or None,
+        textbee_device_id=(os.environ.get("TEXTBEE_DEVICE_ID") or "").strip() or None,
+        textbee_base_url=_https_or_none(os.environ.get("TEXTBEE_BASE_URL"), "TEXTBEE_BASE_URL") or Settings.textbee_base_url,
         homeowner_phone=os.environ.get("HOMEOWNER_PHONE") or None,
         env_file=BACKEND_ROOT / ".env",
         llm_base_url=(os.environ.get("SHS_LLM_BASE_URL") or "").strip().rstrip("/") or None,
@@ -242,10 +242,10 @@ def _public_host(v: str | None) -> tuple[str, ...]:
     return (urlparse(u).hostname,) if u and urlparse(u).hostname else ()
 
 
-def _https_or_none(v: str | None) -> str | None:
+def _https_or_none(v: str | None, name: str = "SHS_PUBLIC_BASE_URL") -> str | None:
     v = (v or "").strip().rstrip("/")
     if not v:
         return None
     if not v.startswith("https://"):
-        raise ValueError("SHS_PUBLIC_BASE_URL must start with https://")
+        raise ValueError(f"{name} must start with https://")
     return v

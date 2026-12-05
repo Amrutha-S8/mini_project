@@ -1,17 +1,17 @@
 /**
  * WhatsApp alerts (own account as a linked device), SMS backup and the approval links, end to end in Chrome against the
  * real backend and the real WhatsApp bridge process (Node.js) with TEST DOUBLES: the bridge's fake whatsapp-web.js
- * client (nothing reaches WhatsApp), a face analyzer the test controls, and a local MSG91 fake.
+ * client (nothing reaches WhatsApp), a face analyzer the test controls, and a local TextBee fake.
  * See backend/tests/ui_whatsapp_server.py. Real linking and real delivery can only be checked on a real phone.
  *
  *   node scripts/whatsapp-test.mjs <outDir> [port]
  *
  * A Settings: Connect -> QR code -> scanned -> Connected as the linked number
  * B your phone, SMS backup set-up, WhatsApp test and SMS test (Submitted, never claimed delivered)
- * C unknown visitor -> one WhatsApp with the photo and two links + one SMS; Sent / Delivered only when WhatsApp says so
+ * C unknown visitor -> one WhatsApp with the photo and two links, no SMS (WhatsApp works); Sent / Delivered only when WhatsApp says so
  * D phone through the tunnel: the link asks for the admin token, shows photo and details, Approve -> AccessEngine -> door open
  * E Reject link -> door stays closed      F expired link      G reused link      H forged link      I wrong token
- * L backend restart: still linked, no new QR code      K Disconnect: unlinked; the SMS backup still goes
+ * L backend restart: still linked, no new QR code      K Disconnect: unlinked; the alert goes by the SMS backup instead
  */
 import { createRequire } from "node:module";
 import { spawn } from "node:child_process";
@@ -107,12 +107,16 @@ try {
   await st.locator("#st-n-phone").fill("9812345678");
   await tid(st, "st-n-save").click();
   await waitFor(async () => /saved/i.test(await toasts()), 6000);
-  await tid(st, "st-c-msg91_authkey").fill("421337AbCdEfGhIjKlMnOpQr1");
-  await tid(st, "st-c-msg91_template_id").fill("65a1b2c3d4e5f6");
+  await tid(st, "st-c-textbee_api_key").fill("tbk_test_421337AbCdEfGhIjKlMnOpQr1");
+  await tid(st, "st-c-textbee_device_id").fill("6650f1a2d6fc05ab12cd34ef");
   await tid(st, "st-c-save").click();
   const smsReady = await waitFor(async () => /Set up, not tested yet/.test(await tid(st, "st-c-state").innerText()), 8000);
-  check("B: SMS backup saved (the auth key is never shown again)", !!smsReady && (await tid(st, "st-c-msg91_authkey").inputValue()) === ""
-    && /\(saved\)/.test(await st.locator('label[for="st-c-msg91_authkey"]').innerText()), await tid(st, "st-c-state").innerText());
+  check("B: SMS backup saved (the API key is never shown again)", !!smsReady && (await tid(st, "st-c-textbee_api_key").inputValue()) === ""
+    && /\(saved\)/.test(await st.locator('label[for="st-c-textbee_api_key"]').innerText())
+    && !(await st.content()).includes("tbk_test_421337AbCdEfGhIjKlMnOpQr1"), await tid(st, "st-c-state").innerText());
+  await tid(st, "st-c-check-textbee").click();
+  const tbCheck = await waitFor(async () => /Device: OK: Connected/.test(await tid(st, "st-c-textbee-check").innerText()), 8000);
+  check("B: Check TextBee shows the phone status (nothing sent)", !!tbCheck && smsBox().length === 0, await tid(st, "st-c-textbee-check").innerText().catch(() => ""));
   const n0 = waBox().length;
   await tid(st, "st-wa-test").click();
   const waTest = await waitFor(async () => /accepted by WhatsApp Web/.test(await tid(st, "st-wa-msg").innerText()), 10000);
@@ -121,13 +125,14 @@ try {
     && /not confirmed as delivered/.test(await tid(st, "st-wa-msg").innerText()), JSON.stringify(tmsg));
   const s0 = smsBox().length;
   await tid(st, "st-c-test-sms").click();
-  const smsTest = await waitFor(async () => /submitted to MSG91/.test(await tid(st, "st-c-sms-test").innerText()), 10000);
-  check("B: SMS test submitted to MSG91 (local fake)", !!smsTest && smsBox().length === s0 + 1 && smsBox()[s0].to === "919812345678");
+  const smsTest = await waitFor(async () => /accepted by TextBee/.test(await tid(st, "st-c-sms-test").innerText()), 10000);
+  check("B: SMS test accepted by TextBee (local fake), not claimed delivered", !!smsTest && smsBox().length === s0 + 1 && smsBox()[s0].to === "+919812345678"
+    && /not confirmed as delivered/.test(await tid(st, "st-c-sms-test").innerText()));
   await tid(st, "st-connect").screenshot({ path: `${out}/B-services.png` });
   const n = await api("/api/notifications/config");
   check("B: the status line says connected", n.status.ready && n.status.whatsapp_state === "ok" && n.status.sms_state === "ok", JSON.stringify(n.status));
 
-  // ---------------- C: unknown visitor -> WhatsApp with photo and links + SMS
+  // ---------------- C: unknown visitor -> WhatsApp with photo and links (WhatsApp works: no SMS)
   live = await ctx.newPage();
   watch(live);
   await live.goto(`${base}/#/live-monitoring`, { waitUntil: "load" });
@@ -141,10 +146,9 @@ try {
     ["SMART HOME SECURITY ALERT", "An unknown visitor has been detected.", "Please review the attached photograph.", "Visitor: Unknown", "Date: ", "Time: ",
       "Status: Waiting for administrator approval."].every((x) => cap.includes(x))
     && linksOf(m1).approve?.startsWith(`${PUBLIC}/#/approval/`) && linksOf(m1).reject?.endsWith("?a=reject"), cap);
-  const smsC = await waitFor(() => smsBox().slice(smsBefore).find((x) => x.alert === "Unknown visitor detected"), 8000);
-  check("C: SMS backup sent as well (independent)", !!smsC, JSON.stringify(smsBox().slice(smsBefore)));
   await sleep(5000); // the visitor stays in front of the camera
-  check("C: no duplicate alerts while the visitor waits", waBox().filter((m) => m.media).length === 1 && smsBox().slice(smsBefore).length === 1);
+  check("C: WhatsApp works, so no SMS backup; no duplicate alerts while the visitor waits", waBox().filter((m) => m.media).length === 1
+    && smsBox().slice(smsBefore).length === 0, JSON.stringify(smsBox().slice(smsBefore)));
   const histOf = async (sid) => (await api("/api/notifications/history")).items.find((h) => h.channel === "whatsapp" && h.event_type === "access_decision");
   check("C: WhatsApp alert is Submitted until WhatsApp reports more", (await histOf())?.status === "submitted");
   await wa({ ack: [m1.id, 1] });
@@ -260,11 +264,12 @@ try {
   const sK = smsBox().length;
   const jobsBefore = (await api("/api/notifications/history")).items.length;
   await who("stranger");
-  const smsK = await waitFor(() => smsBox().slice(sK).find((x) => x.alert === "Unknown visitor detected"), 20000);
+  const smsK = await waitFor(() => smsBox().slice(sK).find((x) => /Unknown visitor detected/.test(x.text)), 20000);
   await waitFor(async () => (await api("/api/notifications/history")).items.length >= jobsBefore + 2, 10000);
   const hK = (await api("/api/notifications/history")).items.filter((h) => h.event_type === "access_decision").slice(0, 2);
-  check("K: WhatsApp off -> the SMS backup is still sent; WhatsApp says not connected", !!smsK
-    && hK.some((h) => h.channel === "whatsapp" && h.status === "failed" && /not configured/.test(h.error ?? "")), JSON.stringify(hK.map((h) => [h.channel, h.status, h.error])));
+  check("K: WhatsApp unlinked -> the alert goes by the SMS backup, with the approval link; WhatsApp says why", !!smsK
+    && /\/#\/approval\//.test(smsK.text) && hK.some((h) => h.channel === "whatsapp" && (h.status === "skipped" || /not configured/.test(h.error ?? ""))),
+    JSON.stringify(hK.map((h) => [h.channel, h.status, h.error])));
   await who(null);
   check("No page errors", errors.length === 0, errors.join(" | "));
 } catch (e) {

@@ -5,8 +5,8 @@ The real backend (AccessEngine, door, database, visitor service, events) with tw
   (stranger | guest | guest_close | guest_uncertain), so a browser test can change who stands at the door. Its head
   turns front, left, right, up, down (2.5 s each) like a person following the face-scan guidance; the answer for each
   exact JPEG is remembered so registration re-checks the captured frames consistently. Responses carry test_double.
-* `OutboxMsg91` replaces MSG91: every SMS is appended to <data>/outbox.jsonl (the test reads the code from there,
-  as the visitor would from their phone).
+* `OutboxTextBee` replaces TextBee (SMS): every SMS is appended to <data>/outbox.jsonl. WhatsApp is off, so the
+  homeowner's alerts go by SMS.
 
     python tests/ui_guest_double_server.py <data dir>   (serves http://127.0.0.1:8000)
 """
@@ -58,29 +58,29 @@ class ScriptedPerson:
         return fa
 
 
-class OutboxMsg91:
-    """Answers like MSG91's Flow API ({"type": "success", "message": <request id>}) and keeps the SMS in a file."""
+class OutboxTextBee:
+    """Answers like TextBee's send-sms ({"data": {"success": true, "smsBatchId": ...}}) and keeps the SMS in a file."""
 
     def __init__(self, data: Path):
         self.path = data / "outbox.jsonl"
         self.n = 0
 
-    def __call__(self, url, body, headers):
+    def __call__(self, method, url, body, headers):
+        if method != "POST":
+            return 200, json.dumps({"data": []})
         self.n += 1
-        r = (body.get("recipients") or [{}])[0]
-        text = " ".join(str(r.get(k, "")) for k in ("name", "alert", "time"))
         with open(self.path, "a") as f:
-            f.write(json.dumps({"to": "+" + str(r.get("mobiles", "")), "body": text, "at": time.time()}) + "\n")
-        return 200, json.dumps({"type": "success", "message": f"req{self.n:08d}"})
+            f.write(json.dumps({"to": (body.get("recipients") or [""])[0], "body": body.get("message", ""), "at": time.time()}) + "\n")
+        return 201, json.dumps({"data": {"success": True, "smsBatchId": f"batch{self.n:08d}"}})
 
 
 def main() -> None:
     data = Path(sys.argv[1])
     data.mkdir(parents=True, exist_ok=True)
     settings = Settings(data_dir=data, db_path=data / "ui-guest.db", frontend_dist=ROOT.parent / "frontend" / "dist",
-                        msg91_authkey="421337testAuthKey0000001", msg91_template_id="65a1b2c3d4e5f60718293a4b",
+                        textbee_api_key="tbk_test_421337testAuthKey0000001", whatsapp_enabled=False,
                         homeowner_phone="+919800000001", policy=AccessPolicy(hold_timeout_s=600), unlock_seconds=5.0)
-    app = create_app(settings, analyzer_factory=lambda s: (ScriptedPerson(data), None), notifier_transport=OutboxMsg91(data))
+    app = create_app(settings, analyzer_factory=lambda s: (ScriptedPerson(data), None), notifier_transport=OutboxTextBee(data))
     print(f"TEST DOUBLE guest server, data in {data}", flush=True)
     uvicorn.run(app, host="127.0.0.1", port=8000, log_level="warning")
 

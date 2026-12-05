@@ -50,7 +50,7 @@ from .intel.service import IntelService
 from .events import EventLog
 from .notify import Notifier
 from .approvals import ApprovalError, ApprovalLinks
-from .providers import Transport, msg91_transport
+from .providers import Transport, http_transport
 from .tunnel import QuickTunnel, backend_port
 from .whatsapp import NoWhatsApp, WhatsAppBridge
 from .prefs import (ALERT_LEVELS, COOLDOWN_MAX_S, COOLDOWN_MIN_S, FRAME_RATE_MAX, FRAME_RATE_MIN, AlertPrefs, CameraPrefs,
@@ -207,7 +207,7 @@ class VisionState:
 def create_app(
     settings: Optional[Settings] = None,
     analyzer_factory: Optional[Callable[[Settings], tuple]] = None,
-    notifier_transport: Transport = msg91_transport,
+    notifier_transport: Transport = http_transport,
     whatsapp_bridge=None,
     tunnel=None,
     clock: Callable[[], float] = time.time,
@@ -1627,26 +1627,11 @@ def create_app(
         door.lock(f"manual lock by homeowner{': ' + body.reason if body and body.reason else ''}")
         return door.snapshot()
 
-    # ------------------------------------------------------------ notifications (WhatsApp linked device + MSG91 SMS backup)
-    @app.post("/api/notifications/msg91-dlr/{token}")
-    async def msg91_dlr(token: str, request: Request):
-        """MSG91 delivery reports. MSG91 does not sign webhooks, so the URL carries a long random secret (MSG91_WEBHOOK_TOKEN);
-        any other request is refused. Set this URL in MSG91 panel > Webhook. The body is never logged."""
-        if not settings.msg91_webhook_token or not hmac.compare_digest(token.encode(), settings.msg91_webhook_token.encode()):
-            raise HTTPException(404, "not found")
-        raw = await request.body()
-        if len(raw) > 200_000:
-            raise HTTPException(413, "too large")
-        payload: object = raw.decode(errors="replace")
-        if "application/x-www-form-urlencoded" in (request.headers.get("content-type") or ""):
-            from urllib.parse import parse_qs
-
-            payload = (parse_qs(payload).get("data") or [""])[0]  # type: ignore[arg-type]
-        await run_in_threadpool(notifier.handle_dlr, payload)
-        return {"ok": True}
-
+    # ------------------------------------------------------------ notifications (WhatsApp linked device + TextBee SMS backup)
     # ---- provider set-up (administrator). Secrets are write-only: never returned, logged or put in an event.
-    _TOKENISH = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
+    _TEXTBEE_KEY = re.compile(r"^[A-Za-z0-9_.-]{16,200}$")
+    _TEXTBEE_DEVICE = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
+    textbee_check: dict = {"result": None, "at": None}  # last Settings > Check TextBee (no key or id in it)
 
     def _provider_state(ch: str) -> str:
         """not_connected | ready (set up, not tried yet) | ok (last message submitted) | error (last message refused)."""
@@ -1693,10 +1678,10 @@ def create_app(
         return {
             "status": _notify_status(), "missing": notifier.missing(),
             "whatsapp": _whatsapp_view(),
-            "msg91": {"authkey_set": bool(s.msg91_authkey), "template_id": s.msg91_template_id, "sender": s.msg91_sender},
-            "webhook": {"url_ready": bool(notifier.callback_url()), "public_base_url_set": bool(public_url()),
-                        # the URL holds the secret token: only the administrator's view shows it, never a log or event
-                        "url": notifier.callback_url()},
+            # the key and the device id are write-only: only whether they are set (and the last 4 characters of the device id)
+            "textbee": {"enabled": s.textbee_enabled, "api_key_set": bool(s.textbee_api_key), "device_id_set": bool(s.textbee_device_id),
+                        "device_id_tail": (s.textbee_device_id or "")[-4:] or None, "check": textbee_check["result"], "checked_at": textbee_check["at"],
+                        "queued": notifier.queued()},
             "public": _tunnel_view(),
             "hold_timeout_s": s.policy.hold_timeout_s,
             "persisted_to": ".env" if s.env_file else None,
@@ -1707,37 +1692,38 @@ def create_app(
     def get_notify_config():
         return _notify_view()
 
-    ENV_NAMES = {"msg91_authkey": "MSG91_AUTHKEY", "msg91_template_id": "MSG91_TEMPLATE_ID",
-                 "msg91_sender": "MSG91_SENDER", "msg91_webhook_token": "MSG91_WEBHOOK_TOKEN"}
+    ENV_NAMES = {"textbee_api_key": "TEXTBEE_API_KEY", "textbee_device_id": "TEXTBEE_DEVICE_ID", "textbee_enabled": "TEXTBEE_ENABLED"}
 
     @app.put("/api/notifications/config", dependencies=[Depends(require_admin)])
     def set_notify_config(body: dict):
-        """SMS backup: MSG91 values, saved to backend/.env (git-ignored) and applied at once.
+        """SMS backup: TextBee values, saved to backend/.env (git-ignored) and applied at once.
         Omitted or null = keep, "" = clear. Each value must be one line (no .env injection)."""
         nonlocal settings
-        if not isinstance(body, dict) or set(body) - set(ENV_NAMES) - {"generate_webhook_token"} or "msg91_webhook_token" in body:
+        if not isinstance(body, dict) or set(body) - set(ENV_NAMES):
             raise HTTPException(422, "unknown field")
         new: dict = {}
         for k, v in body.items():
-            if k == "generate_webhook_token" or v is None:
+            if v is None:
+                continue
+            if k == "textbee_enabled":
+                if not isinstance(v, bool):
+                    raise HTTPException(422, "textbee_enabled must be true or false")
+                new[k] = v
                 continue
             if not isinstance(v, str) or len(v) > 200 or any(c in v for c in "\r\n\0"):
                 raise HTTPException(422, f"{k} must be one line of text")
             v = v.strip()
-            bad = {"msg91_authkey": lambda x: not _TOKENISH.match(x), "msg91_template_id": lambda x: not re.fullmatch(r"[A-Za-z0-9]{6,40}", x),
-                   "msg91_sender": lambda x: not re.fullmatch(r"[A-Za-z]{6}", x)}
+            bad = {"textbee_api_key": lambda x: not _TEXTBEE_KEY.match(x), "textbee_device_id": lambda x: not _TEXTBEE_DEVICE.match(x)}
             if v and bad[k](v):
-                raise HTTPException(422, {"msg91_authkey": "The MSG91 auth key looks wrong (copy it from MSG91 panel > Authkey)",
-                                          "msg91_template_id": "The template ID looks wrong (MSG91 panel > SMS > Templates)",
-                                          "msg91_sender": "The sender ID must be 6 letters"}[k])
+                raise HTTPException(422, {"textbee_api_key": "The TextBee API key looks wrong (copy it from the TextBee dashboard > API keys, no spaces)",
+                                          "textbee_device_id": "The device ID looks wrong (copy it from the TextBee dashboard > Devices)"}[k])
             new[k] = v or None
-        if new.get("msg91_authkey") and not settings.msg91_webhook_token or body.get("generate_webhook_token"):
-            import secrets as _secrets
-
-            new["msg91_webhook_token"] = _secrets.token_urlsafe(24)
+        if {"textbee_api_key", "textbee_device_id"} & set(new):
+            textbee_check.update(result=None, at=None)  # an earlier check said nothing about the new values
         updated = replace(settings, **new)
         if settings.env_file and new:
-            values = {ENV_NAMES[f]: ("" if getattr(updated, f) is None else str(getattr(updated, f))) for f in new}
+            values = {ENV_NAMES[f]: ("1" if getattr(updated, f) else "0") if f == "textbee_enabled"
+                      else ("" if getattr(updated, f) is None else str(getattr(updated, f))) for f in new}
             try:
                 update_env_file(settings.env_file, values)
                 from .config import parse_dotenv
@@ -1751,10 +1737,19 @@ def create_app(
         app.state.settings = updated
         notifier.s = updated
         visitors.s = updated
-        events.emit("settings", "info", "Notification service settings changed: "
-                    + ", ".join(sorted(k for k in new if k != "msg91_webhook_token")),
+        events.emit("settings", "info", "Notification service settings changed: " + ", ".join(sorted(new)),
                     data={"key": "notifications", "fields": sorted(new)})  # names only, never values
         return _notify_view()
+
+    @app.post("/api/notifications/textbee/check", dependencies=[Depends(require_admin)])
+    async def textbee_check_now():
+        """Ask TextBee whether the API key works and the Android phone is registered (nothing is sent)."""
+        from .providers import check_devices
+
+        r = await run_in_threadpool(check_devices, notifier.transport, settings)
+        r = {k: (notifier._redact(v) if isinstance(v, str) else v) for k, v in r.items()}
+        textbee_check.update(result=r, at=clock())
+        return {**r, "checked_at": textbee_check["at"]}
 
     # ---- WhatsApp: your own account as a linked device (Settings > WhatsApp). The QR code is shown to the administrator only.
     @app.get("/api/notifications/whatsapp", dependencies=[Depends(require_admin)])

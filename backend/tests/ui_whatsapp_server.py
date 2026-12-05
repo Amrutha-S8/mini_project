@@ -6,7 +6,7 @@ approval links) with:
   * whatsapp-web.js swapped for the bridge's own fake client (BRIDGE_FAKE=1): the real bridge.js process and HTTP API,
     but nothing reaches WhatsApp. Sent messages go to <data>/whatsapp-session/fake-outbox.jsonl.
     POST /__test__/wa forwards to the bridge's test control ({"scan": true}, {"ack": [id, n]}, {"disconnect": ...}),
-  * MSG91 replaced by a local fake that appends to <data>/outbox.jsonl.
+  * TextBee (SMS) replaced by a local fake that appends to <data>/outbox.jsonl.
 The /__test__ routes exist only in this test server. Used by frontend/scripts/whatsapp-test.mjs.
 
     python tests/ui_whatsapp_server.py <data dir> <port> <admin token>
@@ -53,11 +53,14 @@ class ControlledAnalyzer:
         return fa
 
 
-def fake_msg91(url, body, headers):
-    r = body["recipients"][0]
+def fake_textbee(method, url, body, headers):
+    if method != "POST":
+        if url.endswith("/gateway/devices"):
+            return 200, json.dumps({"data": [{"_id": "6650f1a2d6fc05ab12cd34ef", "brand": "TEST", "model": "fake phone", "enabled": True}]})
+        return 200, json.dumps({"data": [{"status": "pending"}]})
     with outbox.open("a") as f:
-        f.write(json.dumps({"kind": "sms", "to": r["mobiles"], "alert": r.get("alert"), "time": r.get("time")}) + "\n")
-    return 200, json.dumps({"type": "success", "message": uuid.uuid4().hex[:24]})
+        f.write(json.dumps({"kind": "sms", "to": body["recipients"][0], "text": body["message"]}) + "\n")
+    return 201, json.dumps({"data": {"success": True, "smsBatchId": uuid.uuid4().hex[:24]}})
 
 
 settings = Settings(data_dir=data, db_path=data / "wa.db", frontend_dist=ROOT.parent / "frontend" / "dist", unlock_seconds=5.0,
@@ -65,9 +68,9 @@ settings = Settings(data_dir=data, db_path=data / "wa.db", frontend_dist=ROOT.pa
                     allowed_hosts=("127.0.0.1", "localhost", "::1", "*.trycloudflare.com"), env_file=data / "test.env")
 if settings.env_file.is_file():  # plays the part of backend/.env: what Settings saved before a restart
     saved = parse_dotenv(settings.env_file.read_text(encoding="utf-8"))
-    settings = replace(settings, **{k.lower(): saved[k] or None for k in ("MSG91_AUTHKEY", "MSG91_TEMPLATE_ID", "MSG91_WEBHOOK_TOKEN") if k in saved})
+    settings = replace(settings, **{k.lower(): saved[k] or None for k in ("TEXTBEE_API_KEY", "TEXTBEE_DEVICE_ID") if k in saved})
 bridge = WhatsAppBridge(data, fake=True)
-app = create_app(settings, analyzer_factory=lambda s: (ControlledAnalyzer(), None), notifier_transport=fake_msg91, whatsapp_bridge=bridge)
+app = create_app(settings, analyzer_factory=lambda s: (ControlledAnalyzer(), None), notifier_transport=fake_textbee, whatsapp_bridge=bridge)
 db = app.state.db
 if not db.list_members():
     asha = db.create_member("Asha", "family", None)

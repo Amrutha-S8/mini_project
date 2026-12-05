@@ -18,4 +18,4 @@ Add the laptop's network address to SHS_ALLOWED_HOSTS and SHS_ALLOWED_ORIGINS, s
 
 ## When the internet is down
 
-Recognition, AccessEngine, the virtual door, the event log, analytics and the rule-based security monitor work offline. SMS (MSG91) and email alerts and a cloud language model need the internet; a local model (Ollama) keeps AI explanations working offline. Without any model, investigations use rule-based summaries.
+Recognition, AccessEngine, the virtual door, the event log, analytics and the rule-based security monitor work offline. WhatsApp and SMS (TextBee) alerts and a cloud language model need the internet (alerts wait in the queue until it is back); a local model (Ollama) keeps AI explanations working offline. Without any model, investigations use rule-based summaries.

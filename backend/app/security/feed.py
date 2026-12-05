@@ -22,7 +22,7 @@ from ..events import event_row
 CATEGORIES = ("all", "access", "suspicious", "alerts", "notifications", "guests")
 RANGES = {"24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400, "90d": 90 * 86400}  # "today" = since local midnight (main.py)
 NOISE = ("face_detected", "member_recognized")  # one per camera track; the decision row says the same thing
-NOTIFICATION_TYPES = ("notification_sent", "notification_failed", "notification_not_configured", "notification_accepted", "notification_unconfirmed")
+NOTIFICATION_TYPES = ("notification_sent", "notification_failed", "notification_not_configured", "notification_accepted", "notification_unconfirmed", "notification_fallback")
 UNKNOWN_DENY = ("(type = 'access_decision' AND member_id IS NULL AND json_extract(data_json, '$.guest_id') IS NULL "
                 "AND json_extract(data_json, '$.outcome') IN ('DENY','HOLD') AND json_extract(data_json, '$.kind') = 'AUTO' "
                 "AND json_extract(data_json, '$.member_name') IS NULL AND json_extract(data_json, '$.guest_name') IS NULL)")

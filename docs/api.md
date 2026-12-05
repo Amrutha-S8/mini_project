@@ -48,16 +48,16 @@ API description.
 | GET | `/api/events/{id}/snapshot` | reader | JPEG snapshot of an `unknown_person` event (404 if none) |
 | GET | `/api/door` | reader | Virtual door state, including `auto_relock` and `relock_seconds` |
 | POST | `/api/door/lock` | admin | Lock the virtual door now. There is no direct door-unlock endpoint; see manual override above |
-| POST | `/api/notifications/test` | admin | `?channel=whatsapp\|sms` (default: every channel that is on). Sends one test message per channel now, no retry. `results[]` with `status`: `not_configured` (with `missing`), `failed` (with redacted `errors`) or `submitted`. Later `sent` / `delivered` only from WhatsApp's acks or an MSG91 delivery report |
-| GET | `/api/notifications/config` | admin | `whatsapp` (link state, QR code while waiting, linked number masked), `msg91` (`authkey_set`, template ID, sender), `webhook`, `public` (approval-link address: `off` / `quick` tunnel / `fixed`), `hold_timeout_s`, `status`, `missing`, `latest_error`. Never returns the auth key |
+| POST | `/api/notifications/test` | admin | `?channel=whatsapp\|sms` (default: every channel that is on). Sends one test message per channel now, no retry. `results[]` with `status`: `not_configured` (with `missing`), `failed` (with redacted `errors`) or `submitted`. Later `sent` / `delivered` only from WhatsApp's acks or TextBee's message status |
+| GET | `/api/notifications/config` | admin | `whatsapp` (link state, QR code while waiting, linked number masked), `textbee` (`enabled`, `api_key_set`, `device_id_set`, `device_id_tail`, last `check`, `queued`), `public` (approval-link address: `off` / `quick` tunnel / `fixed`), `hold_timeout_s`, `status`, `missing`, `latest_error`. Never returns the API key or device ID |
 | GET | `/api/notifications/whatsapp` | admin | WhatsApp link: `state` (`off`, `unavailable`, `starting`, `qr`, `authenticating`, `ready`, `disconnected`, `failed`), `qr` (data URL), `linked_number`, `error`, `session` |
 | POST | `/api/notifications/whatsapp/connect` \| `/reconnect` \| `/disconnect` | admin | Start WhatsApp Web (QR code when not linked), restart it with the saved session, or unlink and delete the session |
 | GET | `/api/approvals/{token}` | admin | The approval page for a signed link from the WhatsApp alert: visitor, time, camera, `state`, `remaining_s`, `result`, `used`. 404 invalid / forged, 410 expired |
 | GET | `/api/approvals/{token}/photo` | admin | The visitor's photo (JPEG) |
 | POST | `/api/approvals/{token}` | admin | `{action: approve\|reject}`. Uses the link up (409 when already used), then AccessEngine `resolve_hold` (actor `admin (WhatsApp link)`) |
-| PUT | `/api/notifications/config` | admin | Partial `{msg91_authkey, msg91_template_id, msg91_sender}`. Validated (422 with a plain reason), written to `backend/.env`, read back to confirm, applied without a restart. A webhook token is created with the auth key. Logged as a `settings` event with field **names** only |
+| PUT | `/api/notifications/config` | admin | Partial `{textbee_api_key, textbee_device_id, textbee_enabled: bool}`. Validated (422 with a plain reason), written to `backend/.env` (`TEXTBEE_API_KEY`, `TEXTBEE_DEVICE_ID`, `TEXTBEE_ENABLED`), read back to confirm, applied without a restart. Logged as a `settings` event with field **names** only |
+| POST | `/api/notifications/textbee/check` | admin | Asks TextBee (`GET /gateway/devices`) whether the key works and the Android phone is registered and enabled: `{ok, detail, device, enabled, last_seen}`. Sends nothing |
 | GET | `/api/notifications/history` | admin | Recent notification jobs `{items: [{channel, status: pending\|retrying\|sending\|submitted\|delivered\|failed\|interrupted, text, error, ...}], latest_error}` |
-| POST | `/api/notifications/msg91-dlr/{token}` | secret URL | MSG91 delivery reports (form field `data` or a JSON body). MSG91 does not sign webhooks, so the long random `{token}` in the URL is the check: any other token gets 404. Status 1 → `delivered`; 2, 9, 16, 17, 25, 26 → `failed`. Never downgrades a delivered message |
 | GET | `/api/security/events` | reader | Security Events feed. `?range=today\|24h\|7d\|30d\|90d\|all\|custom(&from_ts&to_ts)&category=all\|access\|suspicious\|alerts\|notifications\|guests&member=<id>\|unknown&kind=granted\|denied\|unknown\|hold\|guest\|manual\|door\|camera\|system\|notify_failed&severity=info\|warning\|critical&q&page&page_size(≤100)&after_id`. The same filters apply to `/api/security/export.csv`. Returns `{items, total, page, page_size}`; decision events carry their current `hold_state`, notification events the `for_message` they were sent for. `alerts` also feeds the header bell |
 | GET | `/api/security/events/{id}` | reader | One event with its AccessEngine decision, the HOLD chain (HOLD → resolution/expiry), door changes, notifications, linked camera snapshot, `findings` that include it, and a backend-written `similarity_note` |
 | GET | `/api/security/summary` | reader | `?range=`. Attempt counts `{total, authorized, denied, suspicious, hold, pending_holds}` (same rules as `/api/access/stats`) |
@@ -68,7 +68,7 @@ API description.
 | GET | `/api/analytics/export.csv` | reader | Same parameters. The same report as CSV: summary, previous period, trend, time of day, day of week, members, HOLD outcomes, and `figure` rows (rates, manual overrides, unknown faces, repeated failures, alerts, guests, notifications, camera time, filters). Values equal `/api/analytics` for the same request. Cells are escaped against spreadsheet formulas. `/api/analytics/report.pdf`: the same figures as a PDF |
 | GET | `/api/dashboard/summary` | reader | `?range=today\|7d\|30d`. Dashboard counts, members, guests, camera, recognition, door, pending HOLDs, tampering and `notifications` (service connected per channel, chosen method, last result; no numbers or keys) |
 
-| GET | `/api/settings` | reader | Page 6. Everything the Settings page shows: `access` (same as `/api/access/settings`), `door`, `alerts` (alert preferences), `camera` (`frame_rate`, live `status`, `vision`), `notifications` (`channels` whatsapp/sms connected yes/no, `recipient` masked to the last 4 digits, `last_delivery`, `status`), `admin` (`admin_token_set`, `allowed_origins`) and `system` values. It never contains a token, MSG91 auth key or full phone number (tested) |
+| GET | `/api/settings` | reader | Page 6. Everything the Settings page shows: `access` (same as `/api/access/settings`), `door`, `alerts` (alert preferences), `camera` (`frame_rate`, live `status`, `vision`), `notifications` (`channels` whatsapp/sms connected yes/no, `recipient` masked to the last 4 digits, `last_delivery`, `status`), `admin` (`admin_token_set`, `allowed_origins`) and `system` values. It never contains a token, TextBee API key or full phone number (tested) |
 | PATCH | `/api/settings/alerts` | admin | Partial `{alerts_enabled (main switch), method: "sms"\|"none" (SMS backup on / off; old "email" = off, "both" = on), whatsapp: bool, notify_unknown_person, notify_access_denied, notify_repeated_failures, notify_tampering (camera disconnected / covered), notify_system, notify_hold, notify_manual_override, notify_guests, notify_access_granted: bool, security_alert_level: "off"\|"high"\|"medium", cooldown_seconds: 30..3600}`. Decides which recorded events also send a WhatsApp / SMS. Events are always recorded. Each change is logged as a `settings` event |
 | PATCH | `/api/settings/camera` | admin | `{frame_rate: 1..10}` frames per second Live Monitoring sends; sent to the browser in the `/ws/camera` `ready` message. Logged as a `settings` event |
 | GET | `/api/settings/admin-check` | admin | `{ok: true}` when the token is accepted. Changes nothing; lets the Settings page verify the token in the tab |
@@ -77,9 +77,9 @@ All `/api/security/*` and `/api/analytics*` routes are read-only (GET), enforced
 and none of them can unlock the door or record an access decision (tested).
 
 Settings stay in two places on purpose:
-* `backend/.env` (read at startup, never returned by the API): admin token, MSG91 auth key and template ID, tunnel, recognition thresholds, HOLD timeout. The MSG91 values can also be written from Settings (`PUT /api/notifications/config`). The WhatsApp login is in `data/whatsapp-session`, the approval-link key in `data/approval.key`.
+* `backend/.env` (read at startup, never returned by the API): admin token, TextBee API key and device ID, tunnel, recognition thresholds, HOLD timeout. The TextBee values can also be written from Settings (`PUT /api/notifications/config`). The WhatsApp login is in `data/whatsapp-session`, the approval-link key in `data/approval.key`.
 * `settings` table (changed from the Settings page): `access.*` (face recognition, manual override, relock), `alerts.*` and `camera.*`.
-Provider error text is stored with the MSG91 auth key and the homeowner's number replaced by `[redacted]` / masked. Analytics never decides access and never touches the door.
+Provider error text is stored with the TextBee API key, device ID and the homeowner's number replaced by `[redacted]` / masked. Analytics never decides access and never touches the door.
 
 ### Security analysis (`app/security/analysis.py`)
 
@@ -162,6 +162,6 @@ Server sends `{"type": "hello", "version"}`, then `{"type": "event", "event": {.
 
 Event types: `camera_connected`, `camera_disconnected`, `face_detected`, `member_recognized`,
 `unknown_person`, `recognition_uncertain`, `access_decision`, `door_state`, `security_alert`, `settings`, `system`,
-`enrollment`, and the notification events `notification_accepted` (MSG91 or the mail server accepted it), `notification_sent`
-(`data.delivery` = `delivered` when an MSG91 delivery report confirmed it),
+`enrollment`, and the notification events `notification_accepted` (WhatsApp Web or TextBee accepted it), `notification_fallback` (sent by SMS because WhatsApp could not), `notification_sent`
+(`data.delivery` = `delivered` when WhatsApp or TextBee reported it delivered),
 `notification_unconfirmed` (no confirmation in time), `notification_failed`, `notification_not_configured`.

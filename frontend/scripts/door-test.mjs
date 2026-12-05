@@ -1,7 +1,7 @@
 /**
  * Virtual door, administrator approval and voice, end to end in Chrome (Chromium, fake camera) against the real backend
  * with a TEST DOUBLE face analyzer (backend/tests/ui_door_server.py: the test chooses which face the camera "sees").
- * Not a real webcam or real face recognition; MSG91 is a local fake (outbox.jsonl), nothing is sent.
+ * Not a real webcam or real face recognition; TextBee (SMS) is a local fake (outbox.jsonl), nothing is sent. WhatsApp is off here.
  *
  *   node scripts/door-test.mjs <outDir> [port]
  *
@@ -141,7 +141,7 @@ try {
   check("C: still one request and one announcement after more frames", (await pending()).length === 1 && count(await spoken(), P.unknown) === 1, JSON.stringify(await spoken()));
   const alerts = outbox().slice(sentBefore);
   check("C: the administrator is alerted by SMS (local fake; Submitted, not delivered)",
-    alerts.some((a) => a.kind === "sms" && a.alert === "Unknown visitor detected"), JSON.stringify(alerts));
+    alerts.some((a) => a.kind === "sms" && /Unknown visitor detected/.test(a.text)), JSON.stringify(alerts));
   const hist = (await api("/api/notifications/history")).items.filter((h) => h.event_type === "access_decision" && /UNKNOWN PERSON/.test(h.text));
   check("C: notification history is honest (Submitted, never Delivered without a report)", hist.length === 1 && hist.every((h) => h.status === "submitted"), JSON.stringify(hist.map((h) => h.status)));
   await live.screenshot({ path: `${out}/C-waiting.png` });

@@ -16,19 +16,21 @@ from app.main import create_app
 from conftest import FakeAnalyzer, remote
 from test_api import ADMIN, stream
 
-CREDS = dict(msg91_authkey="msg91SecretKey12345", msg91_template_id="6650f1a2d6fc05", homeowner_phone="+919812345678")
+CREDS = dict(textbee_api_key="tbkSecretKey1234567890", homeowner_phone="+919812345678")
 
 
 class Transport:
-    """MSG91 double: queued (status, text) answers, then success."""
+    """TextBee double: queued (status, text) answers to send-sms, then success."""
 
     def __init__(self, *responses):
         self.responses = list(responses)
         self.calls = []
 
-    def __call__(self, url, body, headers):
+    def __call__(self, method, url, body, headers):
+        if method != "POST":
+            return 200, '{"data": []}'
         self.calls.append(body)
-        return self.responses.pop(0) if self.responses else (200, '{"type": "success", "message": "36664"}')
+        return self.responses.pop(0) if self.responses else (201, '{"data": {"success": true, "smsBatchId": "36664"}}')
 
 
 def make_client(settings, clock, transport=None):
@@ -57,10 +59,10 @@ def deny(ev, track):
 
 
 def sent_for(client, etype):
-    """SMS notification rows recorded for events of this type (sent / failed / not_configured)."""
+    """WhatsApp (the main channel) notification rows recorded for events of this type (sent / failed / not_configured)."""
     db = client.app_.state.db
     client.app_.state.notifier.drain()
-    return db.query("SELECT n.status FROM notifications n JOIN events e ON e.id = n.event_id WHERE e.type = ? AND n.channel = 'sms'", (etype,))
+    return db.query("SELECT n.status FROM notifications n JOIN events e ON e.id = n.event_id WHERE e.type = ? AND n.channel = 'whatsapp'", (etype,))
 
 
 # ------------------------------------------------------------ view
@@ -87,20 +89,20 @@ def test_settings_view_never_contains_credentials_or_full_phone(settings, clock)
         n = json.loads(text)["notifications"]
         assert n["channels"] == {"whatsapp": False, "sms": True} and n["status"]["ready"] is True
         assert n["recipient"] == "•••• 5678"
-        for secret in ("msg91SecretKey12345", "+919812345678", "9812345678", "test-admin-token"):
+        for secret in ("tbkSecretKey1234567890", "+919812345678", "9812345678", "test-admin-token"):
             assert secret not in text
     finally:
         c.__exit__(None, None, None)
 
 
 def test_provider_errors_are_stored_without_credentials(settings, clock):
-    t = Transport((401, '{"type": "error", "message": "bad auth for msg91SecretKey12345"}'))
+    t = Transport((400, '{"message": "bad request from tbkSecretKey1234567890"}'))
     c = make_client(replace(settings, **CREDS), clock, t)
     try:
         r = c.post("/api/notifications/test?channel=sms", headers=ADMIN).json()["results"][0]
         assert r["status"] == "failed"
         stored = json.dumps(c.app_.state.db.query("SELECT detail FROM notifications")) + json.dumps(r) + c.get("/api/settings").text
-        assert "msg91SecretKey12345" not in stored and "[redacted]" in stored
+        assert "tbkSecretKey1234567890" not in stored and "[redacted]" in stored
         assert c.get("/api/settings").json()["notifications"]["last_delivery"]["status"] == "failed"
     finally:
         c.__exit__(None, None, None)

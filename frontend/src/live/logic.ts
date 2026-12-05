@@ -100,13 +100,15 @@ export function eventToActivity(e: EventDto): ActivityItem | null {
     case "door_state":
       return item(`Door ${String(d.state ?? "").toLowerCase() || "state changed"} (virtual)`, d.state === "UNLOCKED" ? "ok" : "info");
     case "notification_sent": // only sent for a delivery the provider confirmed
-      return item(`Alert delivered by ${channelName(d.channel)} (confirmed by ${channelName(d.channel) === "WhatsApp" ? "WhatsApp" : "MSG91"})`, "ok");
+      return item(`Alert delivered by ${channelName(d.channel)} (reported by ${channelName(d.channel) === "WhatsApp" ? "WhatsApp" : "TextBee"})`, "ok");
     case "notification_accepted": // the provider accepted it; delivery is not confirmed (yet)
       return item(`Alert submitted by ${channelName(d.channel)}: delivery not confirmed yet`, "info");
     case "notification_failed":
       return item(`Alert not delivered by ${channelName(d.channel)}: ${failReason(e.message)}`, "hold");
     case "notification_not_configured":
       return item("Alert not sent: notifications not configured", "hold");
+    case "notification_fallback":
+      return item("WhatsApp could not send the alert: sent by SMS instead", "info");
     case "visitor":
       return item(e.message, e.severity === "info" ? "info" : "hold");
     case "guest":
@@ -117,7 +119,7 @@ export function eventToActivity(e: EventDto): ActivityItem | null {
 }
 
 const channelName = (c: unknown) => ({ whatsapp: "WhatsApp" } as Record<string, string>)[String(c ?? "").toLowerCase()] ?? "SMS";
-/** "Alert not delivered by SMS (MSG91 rejected the auth key ...)" -> "MSG91 rejected the auth key ..." */
+/** "Alert not delivered by SMS (TextBee rejected the API key ...)" -> "TextBee rejected the API key ..." */
 function failReason(message: string): string {
   const m = message.match(/\((.*)\)(;.*)?$/);
   return m ? m[1] : message.replace(/^Alert not (delivered|confirmed)[^:]*:?\s*/i, "") || "see Settings > More settings";
@@ -136,6 +138,7 @@ export const ACTIVITY_TYPES = [
   "notification_accepted",
   "notification_failed",
   "notification_not_configured",
+  "notification_fallback",
   "visitor",
   "guest",
 ];

@@ -51,7 +51,7 @@ describe("serviceText", () => {
   test("WhatsApp not linked: one plain line and the Connect link", () => {
     const t = serviceText({ ...base, whatsapp_service: false });
     expect(t).toEqual({ tone: "warn", text: "WhatsApp is not linked yet: connect it and scan the QR code.", connect: true });
-    expect(t.text).not.toMatch(/MSG91_|SMTP|TWILIO|Meta|_/);
+    expect(t.text).not.toMatch(/MSG91|TEXTBEE_|SMTP|TWILIO|Meta|_/);
     // WhatsApp off: only the SMS service matters
     expect(serviceText({ ...base, whatsapp_on: false, sms_service: false }).connect).toBe(true);
     expect(serviceText({ ...base, whatsapp_on: false }).tone).toBe("ok");

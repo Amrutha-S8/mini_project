@@ -1,7 +1,7 @@
 """Settings > Notifications through the real app: homeowner details, the WhatsApp link (QR, status, disconnect,
-reconnect), the SMS backup (MSG91), Send test, history, delivery-report webhook, security, restart persistence, the
-visitor request and AccessEngine safety. MSG91 is FakeMsg91 (test_notify.py) and WhatsApp is FakeWhatsApp
-(fake_whatsapp.py): no real message is sent.
+reconnect), the SMS backup (TextBee), Send test, history, delivery status, security, restart persistence, the visitor
+request, offline operation and AccessEngine safety. TextBee is FakeTextBee (fake_textbee.py) and WhatsApp is
+FakeWhatsApp (fake_whatsapp.py): no real message is sent.
 """
 
 from __future__ import annotations
@@ -16,22 +16,22 @@ from fastapi.testclient import TestClient
 from app.main import create_app
 from conftest import FakeAnalyzer, frame, photo, remote
 from fake_whatsapp import FakeWhatsApp
-from test_notify import KEY, FakeMsg91
+from fake_textbee import API_KEY as KEY, DEVICE, FakeTextBee
 
 ADMIN = {"Authorization": "Bearer test-admin-token"}
-CONNECT = {"msg91_authkey": KEY, "msg91_template_id": "6650f1a2d6fc05"}
+CONNECT = {"textbee_api_key": KEY, "textbee_device_id": DEVICE}
 DETAILS = {"name": "Amrutha", "phone": "+91 98123 45678"}
 
 
 def make(make_settings, clock, tmp_path, sms=None, wa=None, **kw):
     s = make_settings(env_file=tmp_path / "backend.env", public_base_url="https://door.example.net", **kw)
     return create_app(s, analyzer_factory=lambda s: (FakeAnalyzer(), None), clock=clock, background=False,
-                      notifier_transport=sms or FakeMsg91(), whatsapp_bridge=wa or FakeWhatsApp())
+                      notifier_transport=sms or FakeTextBee(), whatsapp_bridge=wa or FakeWhatsApp())
 
 
 @pytest.fixture
 def sms():
-    return FakeMsg91()
+    return FakeTextBee()
 
 
 @pytest.fixture
@@ -126,13 +126,13 @@ def test_unauthorised_devices_cannot_see_the_qr_or_unlink(client):
 # ---------------------------------------------------------------- SMS backup set-up (administrator)
 def test_sms_setup_saves_to_env_and_never_returns_secrets(client):
     v = client.get("/api/notifications/config", headers=ADMIN).json()
-    assert v["msg91"]["authkey_set"] and v["status"]["sms_service"] and "smtp" not in v and "token_set" not in v["whatsapp"]
+    assert v["textbee"]["api_key_set"] and v["textbee"]["device_id_set"] and v["textbee"]["enabled"] and v["status"]["sms_service"]
+    assert v["textbee"]["device_id_tail"] == DEVICE[-4:] and "msg91" not in v and "webhook" not in v and "smtp" not in v
     env = client.env.read_text()
-    assert f"MSG91_AUTHKEY={KEY}" in env and re.search(r"MSG91_WEBHOOK_TOKEN=\S{20,}", env) and "SMTP" not in env
+    assert f"TEXTBEE_API_KEY={KEY}" in env and f"TEXTBEE_DEVICE_ID={DEVICE}" in env and "MSG91" not in env and "SMTP" not in env
     everywhere = (json.dumps(v) + client.get("/api/settings").text + json.dumps(client.st.db.query("SELECT * FROM events"))
                   + json.dumps(client.st.db.query("SELECT * FROM audit_log")))
-    assert KEY not in everywhere
-    assert v["webhook"]["url"].startswith("https://door.example.net/api/notifications/msg91-dlr/")
+    assert KEY not in everywhere and DEVICE not in everywhere
     assert v["public"] == {"mode": "fixed", "url": "https://door.example.net", "problem": None, "running": True}
     assert v["hold_timeout_s"] == 120
 
@@ -142,20 +142,21 @@ def test_saved_values_survive_a_restart(client, monkeypatch):
 
     from app import config
 
+    assert client.put("/api/notifications/config", json={"textbee_enabled": False}, headers=ADMIN).json()["textbee"]["enabled"] is False
     monkeypatch.setattr(os, "environ", dict(os.environ))
-    for k in [k for k in os.environ if k.startswith("MSG91_")]:
+    for k in [k for k in os.environ if k.startswith("TEXTBEE_")]:
         os.environ.pop(k)
     os.environ["SHS_DATA_DIR"] = str(client.env.parent)
     config._load_dotenv(client.env)
     s = config.load_settings()
-    assert (s.msg91_authkey, s.msg91_template_id) == (KEY, "6650f1a2d6fc05")
+    assert (s.textbee_api_key, s.textbee_device_id, s.textbee_enabled) == (KEY, DEVICE, False)
     assert s.policy.hold_timeout_s == 120  # an approval request waits 2 minutes
 
 
 def test_setup_validation_and_env_injection(client):
-    for bad in ({"msg91_authkey": "x"}, {"msg91_template_id": "has space"}, {"msg91_authkey": KEY + "\r\nX=1"},
-                {"msg91_template_id": "abc123\nSHS_ADMIN_TOKEN=x"}, {"msg91_webhook_token": "mine"}, {"smtp_host": "smtp.gmail.com"},
-                {"whatsapp_token": "EAAG" + "x" * 40}, {"twilio_account_sid": "AC1"}):
+    for bad in ({"textbee_api_key": "short"}, {"textbee_api_key": "has space in the key 123"}, {"textbee_api_key": KEY + "\r\nX=1"},
+                {"textbee_device_id": "abc123\nSHS_ADMIN_TOKEN=x"}, {"textbee_enabled": "yes"}, {"msg91_authkey": "385291AbCdEfGh12345678"},
+                {"smtp_host": "smtp.gmail.com"}, {"whatsapp_token": "EAAG" + "x" * 40}):
         assert client.put("/api/notifications/config", json=bad, headers=ADMIN).status_code == 422, bad
     env = client.env.read_text()
     assert "SHS_ADMIN_TOKEN=x" not in env and "\nX=1" not in env
@@ -164,19 +165,32 @@ def test_setup_validation_and_env_injection(client):
 def test_unauthorised_devices_cannot_configure_or_send(client):
     other = remote(client)
     assert other.get("/api/notifications/config").status_code == 401
-    assert other.put("/api/notifications/config", json={"msg91_sender": "EVILXX"}, headers={"Authorization": "Bearer wrong"}).status_code == 401
+    assert other.put("/api/notifications/config", json={"textbee_device_id": "EVILDEVICE1"}, headers={"Authorization": "Bearer wrong"}).status_code == 401
     assert other.post("/api/notifications/test").status_code == 401
+    assert other.post("/api/notifications/textbee/check").status_code == 401
     assert other.patch("/api/profile", json={"phone": "+919800000009"}).status_code == 401
-    assert "EVILXX" not in client.env.read_text()
+    assert "EVILDEVICE1" not in client.env.read_text()
 
 
 def test_a_save_that_cannot_be_written_changes_nothing(client, monkeypatch):
     from app import main as main_mod
 
     monkeypatch.setattr(main_mod, "update_env_file", lambda path, values: (_ for _ in ()).throw(PermissionError("read-only")))
-    r = client.put("/api/notifications/config", json={"msg91_template_id": "other12345"}, headers=ADMIN)
+    r = client.put("/api/notifications/config", json={"textbee_device_id": "other123456"}, headers=ADMIN)
     assert r.status_code == 500 and "nothing was changed" in r.json()["detail"]
-    assert client.get("/api/notifications/config", headers=ADMIN).json()["msg91"]["template_id"] == "6650f1a2d6fc05"
+    assert client.get("/api/notifications/config", headers=ADMIN).json()["textbee"]["device_id_tail"] == DEVICE[-4:]
+
+
+def test_textbee_check_in_settings(client, sms):
+    r = client.post("/api/notifications/textbee/check", headers=ADMIN).json()
+    assert r["ok"] and "Connected: samsung SM-A146B" in r["detail"] and [c[0] for c in sms.calls] == ["GET"] and sms.sms == []
+    assert client.get("/api/notifications/config", headers=ADMIN).json()["textbee"]["check"]["ok"] is True
+    sms.offline = True
+    assert "no internet connection" in client.post("/api/notifications/textbee/check", headers=ADMIN).json()["detail"]
+    sms.offline = False
+    client.put("/api/notifications/config", json={"textbee_api_key": "tbk_wrong_key_0000000000000"}, headers=ADMIN)
+    assert client.get("/api/notifications/config", headers=ADMIN).json()["textbee"]["check"] is None  # new key: old result dropped
+    assert "rejected the API key" in client.post("/api/notifications/textbee/check", headers=ADMIN).json()["detail"]
 
 
 def test_missing_service_is_reported_plainly(make_settings, clock, tmp_path, sms):
@@ -186,14 +200,14 @@ def test_missing_service_is_reported_plainly(make_settings, clock, tmp_path, sms
         assert st["sms_service"] is False and st["sms_state"] == "not_connected" and st["whatsapp_state"] == "not_connected"
         assert st["ready"] is False
         r = {x["channel"]: x for x in c.post("/api/notifications/test", headers=ADMIN).json()["results"]}
-        assert r["sms"]["status"] == "not_configured" and "MSG91 auth key" in r["sms"]["missing"] and sms.calls == []
+        assert r["sms"]["status"] == "not_configured" and "TextBee API key" in r["sms"]["missing"] and sms.calls == []
         assert r["whatsapp"]["status"] == "not_configured" and "WhatsApp linked (scan the QR code)" in r["whatsapp"]["missing"]
 
 
-def test_email_and_meta_routes_are_gone(client):
+def test_msg91_email_and_meta_routes_are_gone(client):
+    assert client.post("/api/notifications/msg91-dlr/abc", content=b"[]").status_code in (404, 405)
     assert client.post("/api/notifications/check-email", headers=ADMIN).status_code in (404, 405)
     assert client.get("/api/notifications/whatsapp-webhook/abc?hub.mode=subscribe").status_code in (404, 405)
-    assert client.post("/api/notifications/whatsapp-webhook/abc", content=b"{}").status_code in (404, 405)
     assert client.post("/api/notifications/test?channel=email", headers=ADMIN).status_code == 422
 
 
@@ -201,37 +215,27 @@ def test_email_and_meta_routes_are_gone(client):
 def test_send_test_per_channel(client, sms, wa):
     r = client.post("/api/notifications/test", headers=ADMIN).json()
     assert [x["channel"] for x in r["results"]] == ["whatsapp", "sms"] and {x["status"] for x in r["results"]} == {"submitted"}
-    assert sms.calls[-1][1]["recipients"][0]["alert"] == "Test message" and "Hi Amrutha" in wa.sent[-1]["text"]
+    assert "Hi Amrutha" in sms.sms[-1]["text"] and sms.sms[-1]["to"] == "+919812345678" and "Hi Amrutha" in wa.sent[-1]["text"]
     r = client.post("/api/notifications/test?channel=whatsapp", headers=ADMIN).json()
-    assert [x["channel"] for x in r["results"]] == ["whatsapp"] and len(sms.calls) == 1
+    assert [x["channel"] for x in r["results"]] == ["whatsapp"] and len(sms.sms) == 1
     h = client.get("/api/notifications/history", headers=ADMIN).json()["items"]
     assert {x["status"] for x in h} == {"submitted"} and all(x["event_type"] == "test" for x in h)
     assert status(client)["sms_state"] == "ok" and status(client)["whatsapp_state"] == "ok"
 
 
 def test_refused_test_is_explained_and_not_retried(client, sms):
-    sms.replies = [(200, {"type": "error", "message": "Authentication failure"})]
+    sms.replies = [(401, {"message": "Unauthorized"})]
     r = client.post("/api/notifications/test?channel=sms", headers=ADMIN).json()["results"][0]
-    assert r["status"] == "failed" and "rejected the auth key" in r["errors"][0] and len(sms.calls) == 1
+    assert r["status"] == "failed" and "rejected the API key" in r["errors"][0] and len(sms.calls) == 1
     assert status(client)["sms_state"] == "error"
-    assert "auth key" in client.get("/api/notifications/history", headers=ADMIN).json()["latest_error"]["detail"]
+    assert "API key" in client.get("/api/notifications/history", headers=ADMIN).json()["latest_error"]["detail"]
 
 
-# ---------------------------------------------------------------- delivery-report webhook
-def dlr(c, token, ref, code="1", desc="DELIVERED", form=True):
-    data = json.dumps([{"senderId": "SHSALR", "requestId": ref, "report": [{"number": "919812345678", "status": code, "desc": desc}]}])
-    if form:
-        return c.post(f"/api/notifications/msg91-dlr/{token}", data={"data": data})
-    return c.post(f"/api/notifications/msg91-dlr/{token}", content=data, headers={"content-type": "application/json"})
-
-
-def test_webhook_marks_delivered_and_rejects_wrong_tokens(client):
+def test_sms_delivery_status_is_polled(client, sms):
     client.post("/api/notifications/test?channel=sms", headers=ADMIN)
-    ref = client.st.db.one("SELECT sid FROM notification_jobs ORDER BY id DESC LIMIT 1")["sid"]
-    token = client.st.settings.msg91_webhook_token
-    assert dlr(client, "wrong-token", ref).status_code == 404
-    assert client.get("/api/notifications/history", headers=ADMIN).json()["items"][0]["status"] == "submitted"
-    assert dlr(client, token, ref, form=False).status_code == 200
+    sms.status[sms.sms[0]["batch"]] = "delivered"
+    client.clock.advance(31)
+    client.st.notifier.poll_sms()
     assert client.get("/api/notifications/history", headers=ADMIN).json()["items"][0]["status"] == "delivered"
 
 
@@ -252,7 +256,7 @@ def stream(c, who, n=4):
     return out
 
 
-def test_entry_denied_alert_follows_the_real_deny_decision(client, sms):
+def test_entry_denied_alert_follows_the_real_deny_decision(client, wa):
     m = client.post("/api/members", json={"name": "Ravi"}, headers=ADMIN).json()
     client.post(f"/api/members/{m['id']}/faces", files=[("files", ("a.jpg", photo("amrutha"), "image/jpeg"))], headers=ADMIN)
     client.patch(f"/api/members/{m['id']}", json={"active": False}, headers=ADMIN)
@@ -260,9 +264,8 @@ def test_entry_denied_alert_follows_the_real_deny_decision(client, sms):
     decisions = [f["decision"] for o in out for f in o["faces"] if f["decision"]]
     assert decisions[0]["outcome"] == "DENY" and client.get("/api/door").json()["state"] == "LOCKED"
     client.st.notifier.drain()
-    alerts = [c[1]["recipients"][0]["alert"] for c in sms.calls]
-    assert "Entry denied: Ravi" in alerts
-    job = client.st.db.one("SELECT * FROM notification_jobs WHERE short = 'Entry denied: Ravi' AND channel = 'sms'")
+    assert any("ENTRY DENIED to Ravi" in m["text"] for m in wa.sent)
+    job = client.st.db.one("SELECT * FROM notification_jobs WHERE short = 'Entry denied: Ravi' AND channel = 'whatsapp'")
     ev = client.st.db.one("SELECT decision_id FROM events WHERE id = ?", (job["event_id"],))
     assert ev["decision_id"] == decisions[0]["id"]  # tied to the recorded AccessEngine decision
 
@@ -277,33 +280,58 @@ def unknown_visitor(c):
     return hold[0]
 
 
-def test_unknown_face_sends_one_whatsapp_with_photo_and_one_sms(client, sms, wa):
-    """The whole path: camera socket -> AccessEngine HOLD (approval request, door closed) -> one WhatsApp (photo, links) and
-    one SMS -> Submitted; Delivered only when the provider reports it. A second look by the same visitor sends nothing more."""
+def test_unknown_face_sends_one_whatsapp_with_photo_and_no_sms(client, sms, wa):
+    """The whole path: camera socket -> AccessEngine HOLD (approval request, door closed) -> one WhatsApp (photo, links);
+    WhatsApp is connected, so no SMS. Submitted until the provider reports more. A second look sends nothing more."""
     unknown_visitor(client)
-    assert [(c[1]["recipients"][0]["mobiles"], c[1]["recipients"][0]["alert"]) for c in sms.calls] == [("919812345678", "Unknown visitor detected")]
-    assert sms.calls[0][2] == {"authkey": KEY}  # the key travels in the header, never in the body
+    assert sms.sms == []
     assert len(wa.sent) == 1 and wa.sent[0]["image"] == b"\xff\xd8fake-jpeg-crop\xff\xd9"  # the camera's photo of the face
     assert "APPROVE ACCESS: https://door.example.net/#/approval/" in wa.sent[0]["text"]
     h = client.get("/api/notifications/history", headers=ADMIN).json()["items"]
-    assert len(h) == 2 and {x["status"] for x in h} == {"submitted"} and {x["event_type"] for x in h} == {"access_decision"}
+    assert len(h) == 1 and h[0]["status"] == "submitted" and h[0]["event_type"] == "access_decision"
     types = [e["type"] for e in client.get("/api/events?limit=50").json()["items"]]
     assert "unknown_person" in types and "notification_accepted" in types and "notification_sent" not in types  # not "delivered"
     stream(client, "stranger")  # the same visitor again while the request waits
     client.st.notifier.drain()
-    assert len(sms.calls) == 1 and len(wa.sent) == 1
+    assert sms.sms == [] and len(wa.sent) == 1
 
 
-def test_unknown_face_refused_by_msg91_does_not_stop_whatsapp(client, sms, wa):
-    sms.replies = [(401, {"type": "error", "message": "Authentication failure"})]
+def test_whatsapp_disconnected_the_visitor_alert_goes_by_sms_with_one_link(client, sms, wa):
+    wa.state = "disconnected"  # linked, but the connection dropped
     unknown_visitor(client)
-    h = client.get("/api/notifications/history", headers=ADMIN).json()
-    by = {i["channel"]: i for i in h["items"]}
-    assert by["sms"]["status"] == "failed" and "auth key" in by["sms"]["error"]
-    assert by["whatsapp"]["status"] == "submitted" and len(h["items"]) == 2 and len(wa.sent) == 1
-    assert "auth key" in h["latest_error"]["detail"] and KEY not in str(h)
-    failed = [e for e in client.get("/api/events?limit=50").json()["items"] if e["type"] == "notification_failed"]
-    assert failed and "auth key" in failed[0]["message"] and "instead" not in failed[0]["message"]
+    assert wa.sent == [] and len(sms.sms) == 1 and sms.calls[0][3] == {"x-api-key": KEY}  # the key travels in the header only
+    assert "Unknown visitor detected at front-door" in sms.sms[0]["text"] and "https://door.example.net/#/approval/" in sms.sms[0]["text"]
+    by = {i["channel"]: i for i in client.get("/api/notifications/history", headers=ADMIN).json()["items"]}
+    assert by["sms"]["status"] == "submitted" and by["whatsapp"]["status"] == "skipped"
+    assert any(e["type"] == "notification_fallback" for e in client.get("/api/events?limit=50").json()["items"])
+
+
+def test_both_providers_down_access_engine_and_local_approval_still_work(client, sms, wa):
+    """No internet: WhatsApp disconnected, TextBee unreachable. Recognition, AccessEngine, the door and Approve in the app
+    work as always; the alert waits in the queue and goes out once when the internet is back."""
+    wa.state, sms.offline = "disconnected", True
+    hold = unknown_visitor(client)
+    assert client.get("/api/door").json()["state"] == "LOCKED"  # nothing is let in because a notification is pending
+    assert client.st.notifier.queued() == 2
+    r = client.post(f"/api/access/holds/{hold['id']}/resolve", json={"action": "ALLOW"}, headers=ADMIN)  # approved on this laptop
+    assert r.status_code == 200 and client.get("/api/door").json()["state"] == "UNLOCKED"
+    # a registered member is still recognised and let in while both services are down
+    m = client.post("/api/members", json={"name": "Asha"}, headers=ADMIN).json()
+    client.post(f"/api/members/{m['id']}/faces", files=[("files", ("a.jpg", photo("amrutha"), "image/jpeg"))], headers=ADMIN)
+    client.clock.advance(60)
+    out = stream(client, "amrutha_close")
+    assert any((f.get("decision") or {}).get("outcome") == "ALLOW" and (f.get("decision") or {}).get("member_name") == "Asha"
+               for o in out for f in o["faces"])
+    # internet back: one message, saying what happened (no approval link for a request that is over)
+    sms.offline = False
+    client.clock.advance(120)
+    client.st.notifier.run_due_retries()
+    visitor_sms = [x for x in sms.sms if "unknown visitor" in x["text"].lower()]
+    assert len(visitor_sms) == 1 and "/#/approval/" not in visitor_sms[0]["text"] and "Approved by the administrator" in visitor_sms[0]["text"]
+    wa.state = "ready"
+    client.clock.advance(3600)
+    client.st.notifier.run_due_retries()
+    assert not [m for m in wa.sent if "unknown visitor" in m["text"].lower()]
 
 
 def test_door_and_access_engine_work_without_any_provider(make_settings, clock, tmp_path, sms):
@@ -413,17 +441,14 @@ def test_visitor_request_notifies_the_homeowner_once_and_sends_nothing_to_the_vi
     assert r["request"]["state"] == "verified" and r["request"]["expires_at"] and "code" not in r["request"]  # waiting for approval
     client.post(f"/api/guests/requests/{rid}/approve", json={"access_mode": "recurring"}, headers=ADMIN)
     client.st.notifier.drain()
-    to_owner = [c[1]["recipients"][0]["alert"] for c in sms.calls if c[1]["recipients"][0]["mobiles"] == "919812345678"]
-    assert to_owner.count("Visitor needs approval") == 1 and "Guest approved" in to_owner and "New visitor at door" not in to_owner
-    assert not [c for c in sms.calls if c[1]["recipients"][0]["mobiles"] == "919800000002"]  # no code, nothing to the visitor
-    assert all(m["to"] == "+919812345678" for m in wa.sent)
+    shorts = [j["short"] for j in client.st.db.query("SELECT short FROM notification_jobs WHERE channel = 'whatsapp'")]
+    assert shorts.count("Visitor needs approval") == 1 and "Guest approved" in shorts and "New visitor at door" not in shorts
+    assert all(m["to"] == "+919812345678" for m in wa.sent) and sms.sms == []  # WhatsApp works: no SMS; nothing to the visitor
 
 
 def test_one_time_code_routes_are_gone(client):
     assert client.post("/api/visitors/1/verify", json={"code": "123456"}, headers=ADMIN).status_code in (404, 405)
     assert client.post("/api/visitors/1/resend", headers=ADMIN).status_code in (404, 405)
-    v = client.get("/api/notifications/config", headers=ADMIN).json()
-    assert "otp_template_id" not in v["msg91"]
     assert client.put("/api/notifications/config", json={"msg91_otp_template_id": "abcdef123"}, headers=ADMIN).status_code == 422
 
 

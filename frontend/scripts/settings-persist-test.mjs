@@ -108,6 +108,7 @@ for (let i = 0; i < count; i++) {
   const label = await s.getAttribute("aria-label");
   if (label === "Security Alerts") continue; // the main switch locks the alert types: flipped last
   if (label === "WhatsApp alerts" || label === "SMS backup") continue; // part of the Notification details form (saved with Save, needs a phone): settings-test.mjs
+  if (label === "TextBee SMS enabled") continue; // writes TEXTBEE_ENABLED into backend/.env of the server under test: settings-test.mjs
   const was = (await s.getAttribute("aria-checked")) === "true";
   if (await s.isDisabled()) { check(`Switch "${label}" is usable`, false, "disabled"); continue; }
   await s.click({ timeout: 5000 });

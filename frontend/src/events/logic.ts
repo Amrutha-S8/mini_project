@@ -134,13 +134,15 @@ export function eventRow(e: SecurityEventDto): EventRowView {
     }
     case "notification_sent": {
       const via = viaName(d.channel);
-      // "delivered" only when the provider's report confirmed it (MSG91 / WhatsApp)
+      // "delivered" only when the provider's report confirmed it (WhatsApp / TextBee)
       return row(d.delivery === "delivered" ? `Alert Delivered via ${via}` : `Alert Sent via ${via}`, "Homeowner",
-        `${d.delivery === "delivered" ? `Delivery confirmed by ${via === "WhatsApp" ? "WhatsApp" : "MSG91"}${d.read ? " (read)" : ""}` : "Delivery not confirmed"}${e.for_message ? ` · ${e.for_message}` : ""}`, "INFO", "mail");
+        `${d.delivery === "delivered" ? `Delivery confirmed by ${via === "WhatsApp" ? "WhatsApp" : "TextBee"}${d.read ? " (read)" : ""}` : "Delivery not confirmed"}${e.for_message ? ` · ${e.for_message}` : ""}`, "INFO", "mail");
     }
     case "notification_accepted":
       return row(`Alert Submitted (${viaName(d.channel)})`, "Homeowner",
         `Delivery not confirmed yet${e.for_message ? ` · ${e.for_message}` : ""}`, "INFO", "mail");
+    case "notification_fallback":
+      return row("Alert Sent by SMS Instead", "Homeowner", `WhatsApp could not send it${e.for_message ? ` · ${e.for_message}` : ""}`, "INFO", "mail");
     case "notification_unconfirmed":
       return row("Alert Delivery Not Confirmed", "Homeowner", e.message.replace(/^Alert delivery by \w+ not confirmed:\s*/i, ""), "WARN", "mail");
     case "notification_failed":

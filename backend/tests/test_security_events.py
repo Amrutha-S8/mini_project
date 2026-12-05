@@ -282,11 +282,12 @@ def test_denied_registered_member_explained(app, client, clock):
 def test_high_alert_is_sent_to_homeowner(make_settings, clock):
     sent = []
 
-    def transport(url, body, headers):
-        sent.append(body["recipients"][0]["alert"])
-        return 200, '{"type": "success", "message": "1"}'
+    def transport(method, url, body, headers):
+        if method == "POST":
+            sent.append(body["message"])
+        return 201, '{"data": {"success": true, "smsBatchId": "1"}}'
 
-    s = make_settings(msg91_authkey="key12345678", msg91_template_id="tmpl123456", homeowner_phone="+919999999999")
+    s = make_settings(textbee_api_key="tbk_live_9f3c2a1b7d6e5f4a3b2c1d0e", homeowner_phone="+919999999999")
     app = build(s, clock, transport)
     with TestClient(app):
         d = Driver(app, clock)
@@ -295,10 +296,10 @@ def test_high_alert_is_sent_to_homeowner(make_settings, clock):
             clock.advance(30)
         app.state.notifier.drain()
         for _ in range(40):
-            if "Repeated failed attempts" in sent:
+            if any("failed" in m.lower() for m in sent if "alert" in m.lower()):
                 break
             time.sleep(0.05)
-    assert "Repeated failed attempts" in sent
+    assert any("Smart Home Security alert" in m for m in sent), sent
 
 
 # ---------------------------------------------------------------- security boundary

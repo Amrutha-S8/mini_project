@@ -64,7 +64,7 @@ try {
   await sleep(1500);
   check("Nothing is sent to the visitor's phone", !outbox().some((m) => m.to === "+919812345678"));
   await door.screenshot({ path: `${out}/3-waiting-for-approval.png` });
-  // the SMS carries one short line (DLT variables are limited to 30 characters); the full alert text is in the history
+  // WhatsApp is off in this server: the homeowner's alert goes by SMS (TextBee fake)
   const ownerJob = (re) => until(async () => (await api("/api/notifications/history")).items.find((j) => j.channel === "sms" && re.test(j.text) && j.status === "submitted"), 8000);
   const toOwner = await ownerJob(/is at the door and asks to enter/);
   const ownerSms = outbox().filter((m) => m.to === "+919800000001");

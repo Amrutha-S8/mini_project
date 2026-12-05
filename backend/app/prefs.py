@@ -23,7 +23,7 @@ FRAME_RATE_MIN, FRAME_RATE_MAX = 1, 10
 @dataclass(frozen=True)
 class AlertPrefs:
     alerts_enabled: bool = True  # main Security Alerts switch: off = no message for any event (all still recorded)
-    method: str = "sms"  # SMS backup (MSG91): "sms" on, "none" off
+    method: str = "sms"  # SMS backup (TextBee): "sms" on, "none" off
     whatsapp: bool = True  # WhatsApp (your own account, linked device): the main channel
     notify_repeated_failures: bool = True  # analysis finding: repeated failed attempts
     notify_unknown_person: bool = True

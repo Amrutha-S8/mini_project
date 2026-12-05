@@ -2,7 +2,7 @@
 
 The real backend (AccessEngine, virtual door, approvals, notifications, events, WebSockets) with the face models
 swapped for `ControlledAnalyzer`: every camera frame shows the face the test chose through POST /__test__/who
-(a route that exists only in this test server). MSG91 is a local fake that appends to
+(a route that exists only in this test server). TextBee (SMS) is a local fake that appends to
 <data>/outbox.jsonl and WhatsApp is off; nothing is sent. Used by frontend/scripts/door-test.mjs.
 
     python tests/ui_door_server.py <data dir> <port>
@@ -44,16 +44,18 @@ class ControlledAnalyzer:
         return fa
 
 
-def fake_msg91(url, body, headers):
+def fake_textbee(method, url, body, headers):
+    if method != "POST":
+        return 200, json.dumps({"data": []})
     with outbox.open("a") as f:
-        f.write(json.dumps({"kind": "sms", "to": body["recipients"][0]["mobiles"], "alert": body["recipients"][0].get("alert")}) + "\n")
-    return 200, json.dumps({"type": "success", "message": uuid.uuid4().hex[:24]})
+        f.write(json.dumps({"kind": "sms", "to": body["recipients"][0], "text": body["message"]}) + "\n")
+    return 201, json.dumps({"data": {"success": True, "smsBatchId": uuid.uuid4().hex[:24]}})
 
 
 settings = Settings(data_dir=data, db_path=data / "door.db", frontend_dist=ROOT.parent / "frontend" / "dist", unlock_seconds=5.0,
-                    policy=AccessPolicy(hold_timeout_s=20.0), msg91_authkey="421337testAuthKey0000001", msg91_template_id="65a1b2c3d4e5f6",
+                    policy=AccessPolicy(hold_timeout_s=20.0), textbee_api_key="tbk_test_421337testAuthKey0000001",
                     homeowner_phone="+919800000001", whatsapp_enabled=False)
-app = create_app(settings, analyzer_factory=lambda s: (ControlledAnalyzer(), None), notifier_transport=fake_msg91)
+app = create_app(settings, analyzer_factory=lambda s: (ControlledAnalyzer(), None), notifier_transport=fake_textbee)
 db = app.state.db
 asha = db.create_member("Asha", "family", None)
 db.add_face(asha["id"], EMB["amrutha"], 0.95, "upload")
