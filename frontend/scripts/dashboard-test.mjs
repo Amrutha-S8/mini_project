@@ -55,7 +55,7 @@ if (mode === "offline") {
   const recent = await text('[data-testid="dash-recent"]');
   check("Recent Activity is the newest backend event", ev.items.length ? recent.length > 0 && !/No activity/.test(recent) : /No activity in 24 h/.test(recent), recent);
   if (mode === "empty") check("Empty backend shows zero and no percentage", t.total === 0 && safe === "–");
-  check("Header says System Online", (await text('[data-testid="backend-status"]')) === "System Online");
+  check("Header says System Online", (await text('[data-testid="backend-status"]')).replace(" · recognition off", "") === "System Online");
 }
 
 check("No page errors", errors.length === 0, errors.join(" | "));

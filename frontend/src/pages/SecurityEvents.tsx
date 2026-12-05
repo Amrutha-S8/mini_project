@@ -10,7 +10,7 @@ import { AuthedImg } from "../components/AuthedImg";
 import type { ComponentChildren } from "preact";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { Icon, type IconName } from "../components/Icon";
-import { api, subscribeEvents, type TimeWindow } from "../api/client";
+import { saveFile, api, subscribeEvents, type TimeWindow } from "../api/client";
 import type {
   AccessDecisionRow,
   AccessSettingsDto,
@@ -21,6 +21,8 @@ import type {
   SecurityEventsPage,
   SecurityFinding,
   SecurityRange,
+  EventKind,
+  EventSeverity,
   SecuritySummaryDto,
   SystemStatusDto,
 } from "../api/types";
@@ -33,16 +35,31 @@ import { BADGE_COLOR, eventRow, fmtEventTime, fmtFull, pageWindow, pct, SEVERITY
 
 const PAGE_SIZE = 7;
 const RANGES: { id: SecurityRange; label: string }[] = [
+  { id: "today", label: "Today" },
   { id: "24h", label: "Last 24 Hours" },
   { id: "7d", label: "Last 7 Days" },
   { id: "30d", label: "Last 30 Days" },
+  { id: "90d", label: "Last 90 Days" },
   { id: "all", label: "All Time" },
+];
+const KINDS: { id: EventKind; label: string }[] = [
+  { id: "granted", label: "Entry granted" },
+  { id: "denied", label: "Entry denied (known)" },
+  { id: "unknown", label: "Unknown face" },
+  { id: "hold", label: "On hold" },
+  { id: "guest", label: "Guest entry / visitors" },
+  { id: "manual", label: "Manual override" },
+  { id: "door", label: "Door activity" },
+  { id: "camera", label: "Camera issues" },
+  { id: "system", label: "System issues" },
+  { id: "notify_failed", label: "Notification failures" },
 ];
 const QUIET = new Set(["face_detected", "member_recognized"]);
 
 /* ------------------------------------------------------------------ data */
 
-function useSecurityData(range: SecurityRange, category: SecurityCategory, member: string, page: number, search: string, win: TimeWindow | null) {
+function useSecurityData(range: SecurityRange, category: SecurityCategory, member: string, page: number, search: string, win: TimeWindow | null,
+  kind: EventKind | "", severity: EventSeverity | "") {
   const [list, setList] = useState<SecurityEventsPage | null>(null);
   const [summary, setSummary] = useState<SecuritySummaryDto | null>(null);
   const [analysis, setAnalysis] = useState<SecurityAnalysisDto | null>(null);
@@ -51,19 +68,26 @@ function useSecurityData(range: SecurityRange, category: SecurityCategory, membe
   const [status, setStatus] = useState<SystemStatusDto | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [tick, setTick] = useState(0); // bumps when something new was recorded
-  const q = useRef({ range, category, member, page, search, win });
-  q.current = { range, category, member, page, search, win };
+  const q = useRef({ range, category, member, page, search, win, kind, severity });
+  q.current = { range, category, member, page, search, win, kind, severity };
 
+  // responses can arrive out of order: only the newest request for each part may update the page
+  const seq = useRef({ list: 0, totals: 0 });
   const loadList = useCallback(async () => {
     const c = q.current;
-    setList(await api.securityEvents({ range: c.range, category: c.category, member: c.member || undefined, q: c.search, window: c.win, page: c.page, pageSize: PAGE_SIZE }));
+    const my = ++seq.current.list;
+    const page = await api.securityEvents({ range: c.range, category: c.category, member: c.member || undefined, q: c.search, window: c.win,
+      kind: c.kind, severity: c.severity, page: c.page, pageSize: PAGE_SIZE });
+    if (my === seq.current.list) setList(page);
   }, []);
   const loadAll = useCallback(async () => {
     const c = q.current;
+    const my = ++seq.current.totals;
+    const fresh = <T,>(set: (v: T) => void) => (v: T) => { if (my === seq.current.totals) set(v); };
     const results = await Promise.allSettled([
       loadList(),
-      api.securitySummary(c.range, undefined, c.win).then(setSummary),
-      api.securityAnalysis(c.range, undefined, c.win).then(setAnalysis),
+      api.securitySummary(c.range, undefined, c.win).then(fresh(setSummary)),
+      api.securityAnalysis(c.range, undefined, c.win).then(fresh(setAnalysis)),
       api.members().then(setMembers),
       api.accessSettings().then(setSettings),
       api.status().then(setStatus),
@@ -75,7 +99,7 @@ function useSecurityData(range: SecurityRange, category: SecurityCategory, membe
   useEffect(() => {
     setList(null);
     loadList().then(() => setError(null), (e) => setError(errText(e)));
-  }, [category, member, page, search]);
+  }, [category, member, page, search, kind, severity]);
   useEffect(() => {
     setSummary(null);
     setAnalysis(null);
@@ -101,6 +125,7 @@ function useSecurityData(range: SecurityRange, category: SecurityCategory, membe
       },
     );
     const poll = window.setInterval(() => {
+      if (document.hidden) return;
       api.status().then(
         (s) => {
           setStatus(s);
@@ -135,8 +160,10 @@ export function SecurityEvents() {
   const [search, setSearch] = useState("");
   const [win, setWin] = useState<TimeWindow | null>(null);
   const [pickWindow, setPickWindow] = useState(false);
+  const [kind, setKind] = useState<EventKind | "">("");
+  const [severity, setSeverity] = useState<EventSeverity | "">("");
   const toasts = useToasts();
-  const d = useSecurityData(range, category, member, page, search, win);
+  const d = useSecurityData(range, category, member, page, search, win, kind, severity);
   const intel = useInvestigations(d.tick, !d.error);
   const aiError = (msg: string) => toasts.push("bad", `AI investigation: ${msg}`, 8000);
 
@@ -148,11 +175,12 @@ export function SecurityEvents() {
     }
     if (query.member !== undefined) setMember(query.member);
     if (query.event && Number(query.event) > 0) setDetail(Number(query.event));
+    if (query.findings === "1") setFindingsOpen(true); // Dashboard "AI Event Analysis": the findings and AI reports panel
   }, [query]);
 
   const exportCsv = async () => {
     try {
-      const { blob, filename } = await api.securityExport({ range, category, member: member || undefined, q: search, window: win });
+      const { blob, filename } = await api.securityExport({ range, category, member: member || undefined, q: search, window: win, kind, severity });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -175,7 +203,8 @@ export function SecurityEvents() {
       <StatCards summary={d.summary} error={d.error} />
       <EventsTable list={d.list} error={d.error} page={page} onPage={setPage} onOpen={setDetail} category={category}
         member={member} members={d.members} onMember={(m) => { setMember(m); setPage(1); }}
-        search={search} onSearch={(s) => { setSearch(s); setPage(1); }} />
+        search={search} onSearch={(s) => { setSearch(s); setPage(1); }}
+        kind={kind} onKind={(k) => { setKind(k); setPage(1); }} severity={severity} onSeverity={(v) => { setSeverity(v); setPage(1); }} />
       <AnalysisCard analysis={d.analysis} error={d.error} range={range} win={win} onDetails={() => setFindingsOpen(true)} onOpen={setDetail} latest={intel.latest} />
 
       {findingsOpen && d.analysis && (
@@ -209,13 +238,14 @@ export function windowLabel(w: TimeWindow): string {
   return `${f(w.from)} → ${w.to ? f(w.to) : "now"}`;
 }
 
-function WindowDialog({ initial, onClose, onApply }: { initial: TimeWindow | null; onClose: () => void; onApply: (w: TimeWindow) => void }) {
+export function WindowDialog({ initial, onClose, onApply }: { initial: TimeWindow | null; onClose: () => void; onApply: (w: TimeWindow) => void }) {
   const now = Date.now() / 1000;
   const [from, setFrom] = useState(toLocalInput(initial?.from ?? now - 86400));
   const [to, setTo] = useState(initial?.to ? toLocalInput(initial.to) : "");
   const f = from ? new Date(from).getTime() / 1000 : NaN;
   const t = to ? new Date(to).getTime() / 1000 : null;
-  const err = !Number.isFinite(f) ? "Choose a start date and time." : t !== null && t <= f ? "The end must be after the start."
+  const err = !Number.isFinite(f) ? "Choose a start date and time." : f > now ? "The start must be in the past."
+    : t !== null && t <= f ? "The end must be after the start."
     : (t ?? now) - f > 400 * 86400 ? "At most 400 days." : null;
   return (
     <Modal title="Custom date and time" icon="clock" onClose={onClose}>
@@ -252,8 +282,8 @@ function Toolbar({ category, onCategory, range, onRange, win, canExport, onExpor
         {TABS.map((t) => (
           <button key={t.id} type="button" role="tab" aria-selected={category === t.id}
             class={`se-tab inline-flex h-28 shrink-0 cursor-pointer items-center gap-6 rounded-8 px-10 text-11 font-medium ${category === t.id ? "se-tab-on" : ""}`}
-            onClick={() => onCategory(t.id)}>
-            <Icon name={t.icon} size="0.9rem" strokeWidth={2.2} /> {t.label}
+            onClick={() => onCategory(t.id)} title={t.label}>
+            <Icon name={t.icon} size="0.9rem" strokeWidth={2.2} /> <span class="se-tab-long">{t.label}</span><span class="se-tab-short" aria-hidden="true">{t.short}</span>
           </button>
         ))}
       </div>
@@ -345,15 +375,20 @@ const EMPTY_TEXT: Record<SecurityCategory, string> = {
   access: "No access decisions recorded in this period.",
   suspicious: "No suspicious activity recorded in this period.",
   alerts: "No alerts in this period.",
-  notifications: "No WhatsApp/SMS notifications in this period.",
+  notifications: "No WhatsApp or SMS notifications in this period.",
+  guests: "No visitor requests or guest activity in this period.",
 };
 
-function EventsTable({ list, error, page, onPage, onOpen, category, member, members, onMember, search, onSearch }: {
+function EventsTable({ list, error, page, onPage, onOpen, category, member, members, onMember, search, onSearch, kind, onKind, severity, onSeverity }: {
   search: string;
   onSearch: (s: string) => void;
   member: string;
   members: MemberDto[];
   onMember: (m: string) => void;
+  kind: EventKind | "";
+  onKind: (k: EventKind | "") => void;
+  severity: EventSeverity | "";
+  onSeverity: (s: EventSeverity | "") => void;
   list: SecurityEventsPage | null;
   error: string | null;
   page: number;
@@ -371,11 +406,25 @@ function EventsTable({ list, error, page, onPage, onOpen, category, member, memb
       <div class="se-table-head flex items-center justify-between gap-x-10 gap-y-6">
         <CardTitle icon="shieldCheck">{category === "all" ? "Recent Security Events" : TABS.find((t) => t.id === category)!.label}</CardTitle>
         <SearchBox value={search} onChange={onSearch} />
-        <select class="am-input am-select-sm se-select w-auto" aria-label="Member or visitor" value={member} onChange={(e) => onMember((e.target as HTMLSelectElement).value)}>
+      </div>
+      <div class="se-filters mt-6 grid gap-6" data-testid="se-filters">
+        <select class="am-input am-select-sm se-select min-w-0" aria-label="Member or visitor" value={member} onChange={(e) => onMember((e.target as HTMLSelectElement).value)}>
           <option value="">All members and visitors</option>
           <option value="unknown">Unknown visitors</option>
           {members.map((m) => <option key={m.id} value={String(m.id)}>{m.name}</option>)}
           {member && member !== "unknown" && !members.some((m) => String(m.id) === member) && <option value={member}>Member #{member}</option>}
+        </select>
+        <select class="am-input am-select-sm se-select min-w-0" aria-label="Event type" data-testid="se-kind" value={kind}
+          onChange={(e) => onKind((e.target as HTMLSelectElement).value as EventKind | "")}>
+          <option value="">All event types</option>
+          {KINDS.map((k) => <option key={k.id} value={k.id}>{k.label}</option>)}
+        </select>
+        <select class="am-input am-select-sm se-select min-w-0" aria-label="Severity" data-testid="se-severity" value={severity}
+          onChange={(e) => onSeverity((e.target as HTMLSelectElement).value as EventSeverity | "")}>
+          <option value="">Any severity</option>
+          <option value="critical">Critical</option>
+          <option value="warning">Warning</option>
+          <option value="info">Info</option>
         </select>
       </div>
       <div class="se-table-wrap mt-8 min-h-0 flex-1 overflow-hidden">
@@ -403,7 +452,7 @@ function EventsTable({ list, error, page, onPage, onOpen, category, member, memb
               </tr>
             ) : rows.length === 0 ? (
               <tr class="se-empty-row">
-                <td colSpan={5} role="status"><div class="py-12 text-(color:--text-muted)">{search.trim() ? `No events match "${search.trim()}" with these filters.` : EMPTY_TEXT[category]}</div></td>
+                <td colSpan={5} role="status"><div class="py-12 text-(color:--text-muted)">{search.trim() ? `No events match "${search.trim()}" with these filters.` : kind || severity ? "No events of this type or severity in this period." : EMPTY_TEXT[category]}</div></td>
               </tr>
             ) : (
               rows.map((r) => (
@@ -599,7 +648,11 @@ function EventDetailDialog({ id, tick, settings, onClose, onOpen, onResolved, la
   const [busy, setBusy] = useState(false);
   const [imgOk, setImgOk] = useState(true);
 
-  const load = useCallback(() => api.securityEvent(id).then((r) => { setDet(r); setErr(null); }, (e) => setErr(errText(e))), [id]);
+  const current = useRef(id);
+  current.current = id;
+  const load = useCallback(() => api.securityEvent(id).then(
+    (r) => { if (current.current === id) { setDet(r); setErr(null); } },
+    (e) => { if (current.current === id) setErr(errText(e)); }), [id]);
   useEffect(() => { setDet(null); setImgOk(true); load(); }, [id]);
   useEffect(() => { if (tick) load(); }, [tick]);
 
@@ -630,6 +683,12 @@ function EventDetailDialog({ id, tick, settings, onClose, onOpen, onResolved, la
         !err && <p class="m-0 py-8 text-12 text-(color:--text-muted)">Loading…</p>
       ) : (
         <div class="se-detail flex max-h-[68vh] flex-col gap-12 overflow-y-auto pr-4" data-testid="se-detail">
+          <div class="flex justify-end">
+            <button type="button" class="am-btn am-btn-sm" data-testid="se-incident-pdf"
+              onClick={async () => { try { saveFile(await api.incidentPdf(id)); } catch (e) { onAiError(`PDF: ${(e as Error).message}`); } }}>
+              <Icon name="download" size="0.85rem" /> Incident report (PDF)
+            </button>
+          </div>
           <div class="flex flex-wrap items-center gap-8">
             <Badge b={row.badge} pending={pendingHold} />
             <span class="text-12 tabular-nums text-(color:--text-muted)">{fmtFull(ev.created_at * 1000)} · event #{ev.id}</span>

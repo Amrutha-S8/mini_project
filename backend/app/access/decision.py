@@ -51,6 +51,9 @@ class Decision:
     track_id: int | None
     parent_id: int | None
     actor: str
+    guest_id: int | None = None
+    guest_name: str | None = None
+    evidence: str | None = None  # guests: 'face' | 'homeowner' ('otp' only in old records)
     _seal: object = field(default=None, init=False, repr=False, compare=False)
 
     def to_dict(self) -> dict:
@@ -67,6 +70,9 @@ class Decision:
             "track_id": self.track_id,
             "parent_id": self.parent_id,
             "actor": self.actor,
+            "guest_id": self.guest_id,
+            "guest_name": self.guest_name,
+            "evidence": self.evidence,
         }
 
 

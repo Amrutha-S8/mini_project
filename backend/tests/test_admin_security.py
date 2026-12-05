@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
-from conftest import FakeAnalyzer
+from conftest import FakeAnalyzer, remote
 
 TOKEN = "test-admin-token"
 ADMIN = {"Authorization": f"Bearer {TOKEN}"}
@@ -47,13 +47,16 @@ def test_strict_mode_requires_the_token_on_this_computer_too(make_settings, cloc
             pass
 
 
-def test_default_mode_reads_locally_but_every_change_needs_the_token(make_settings, clock):
+def test_default_mode_this_laptop_needs_no_token_other_devices_need_it_for_every_change(make_settings, clock):
     app = make(make_settings, clock)
     with TestClient(app) as c:
         assert c.get("/api/members").status_code == 200
+        assert c.patch("/api/settings/alerts", json={}).status_code == 200  # this laptop: no token
+        c = remote(c)
         changes = [(m, r.path) for r in app.routes for m in getattr(r, "methods", set())
                    if m in ("POST", "PUT", "PATCH", "DELETE") and r.path.startswith("/api/")]
-        public = {"/api/notifications/twilio-status"}  # verified by Twilio's signature instead (test_notify_persistence.py)
+        # these need the secret webhook token instead (test_notify_setup.py, test_whatsapp.py)
+        public = {"/api/notifications/msg91-dlr/{token}", "/api/notifications/whatsapp-webhook/{token}"}
         for method, path in changes:
             if path in public:
                 continue
@@ -64,18 +67,20 @@ def test_default_mode_reads_locally_but_every_change_needs_the_token(make_settin
 
 def test_wrong_tokens_are_throttled_and_logged_once(make_settings, clock):
     app = make(make_settings, clock)
-    with TestClient(app) as c:
+    with TestClient(app) as local:
+        c = remote(local)
         for _ in range(10):
             assert c.patch("/api/settings/alerts", json={}, headers={"Authorization": "Bearer guess"}).status_code == 401
         assert c.patch("/api/settings/alerts", json={}, headers=ADMIN).status_code == 429  # even the right token, for 5 min
-        warnings = [e for e in c.get("/api/events?limit=50").json()["items"] if "wrong admin tokens" in e["message"]]
+        warnings = [e for e in local.get("/api/events?limit=50").json()["items"] if "wrong admin tokens" in e["message"]]
         assert len(warnings) == 1
 
 
-def test_no_admin_token_disables_changes(make_settings, clock):
+def test_no_admin_token_allows_changes_only_from_this_laptop(make_settings, clock):
     app = make(make_settings, clock, admin_token=None)
     with TestClient(app) as c:
-        r = c.patch("/api/settings/alerts", json={}, headers=ADMIN)
+        assert c.patch("/api/settings/alerts", json={}).status_code == 200
+        r = remote(c).patch("/api/settings/alerts", json={}, headers=ADMIN)
         assert r.status_code == 503 and "SHS_ADMIN_TOKEN" in r.json()["detail"]
 
 

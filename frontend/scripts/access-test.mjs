@@ -119,10 +119,10 @@ check("Remove Selected Photo returns to default avatar", (await page.locator('[d
 await page.locator('[data-testid="photo-input"]').setInputFiles({ name: "upload-test.jpg", mimeType: "image/jpeg", buffer: await testJpeg("Amrutha S") });
 await page.waitForTimeout(600);
 
-// register -> admin token prompt -> backend
+// register -> backend (this laptop: no admin token prompt)
 await page.getByRole("button", { name: "Register Member" }).click();
 const asked = await enterTokenIfAsked();
-check("Register asks for the admin token", asked);
+check("Register on this laptop needs no admin token", !asked);
 await page.waitForTimeout(1500);
 const t1 = await toastText();
 await snap("registered-toast");
@@ -154,7 +154,7 @@ await snap("four-members");
 // ---------------------------------------------------------------- 9-10. edit details and update photo (webcam)
 const rohan = ms.find((m) => m.name === "Rohan S");
 await page.getByRole("button", { name: "Actions for Rohan S" }).click();
-await page.getByRole("menuitem", { name: "Edit details" }).click();
+await page.getByRole("menuitem", { name: /^Edit details/ }).click();
 await page.locator("#am-name").fill("Rohan Sharma");
 await page.locator("#am-rel").selectOption("Other");
 await page.getByLabel("Relationship (other)").fill("Cousin");
@@ -172,7 +172,7 @@ check("Profile photo updated from webcam", rohan2?.has_photo === true && (await 
 
 // remove current photo
 await page.getByRole("button", { name: "Actions for Rohan Sharma" }).click();
-await page.getByRole("menuitem", { name: "Update photo" }).click();
+await page.getByRole("menuitem", { name: /^Edit details/ }).click();
 await page.getByRole("button", { name: "Remove Current Photo" }).click();
 await page.getByRole("button", { name: "Save Changes" }).click();
 await page.waitForTimeout(1200);
@@ -212,21 +212,27 @@ await snap("members-page");
 await page.locator("nav a", { hasText: "Settings" }).click();
 await page.waitForTimeout(1500);
 const s0 = await apiGet("/api/access/settings");
-await page.getByLabel("Seconds before the door relocks").selectOption("10");
-await page.waitForTimeout(800);
+await page.locator('[data-testid="st-relock-seconds"]').selectOption("10");
 await page.getByRole("switch", { name: "Face Recognition access", exact: true }).click();
-await page.waitForTimeout(800);
+await page.waitForTimeout(300);
+const s0b = await apiGet("/api/access/settings");
+await page.locator('[data-testid="st-save"]').click(); // main-page cards are saved with Save Changes
+await page.waitForTimeout(1200);
 const s1 = await apiGet("/api/access/settings");
-const faceOffText = await page.locator(".st-access-card").textContent();
+const faceOffText = await page.locator(".st3-face").textContent();
 await page.getByRole("switch", { name: "Face Recognition access", exact: true }).click();
-await page.waitForTimeout(800);
+await page.locator('[data-testid="st-save"]').click(); // main-page cards are saved with Save Changes
+await page.waitForTimeout(1200);
 const s2 = await apiGet("/api/access/settings");
+check("Main-card changes wait for Save Changes", s0b.relock_seconds === s0.relock_seconds && s0b.face_access_enabled === s0.face_access_enabled, JSON.stringify(s0b));
 check("Auto Lock seconds saved in backend", s0.relock_seconds === 5 && s1.relock_seconds === 10 && (await apiGet("/api/door")).relock_seconds === 10, `${s0.relock_seconds} -> ${s1.relock_seconds}`);
 check("Face Recognition switch saved in backend (off, then on)", s1.face_access_enabled === false && s2.face_access_enabled === true && /wait for your approval/.test(faceOffText));
 const settingEvents = (await apiGet("/api/events?type=settings&limit=10")).items.length;
 check("Setting changes are logged as events", settingEvents >= 3, `${settingEvents} settings events`);
 
-// manual override: unlock now
+// manual override: unlock now (More settings)
+await page.locator('[data-testid="st-advanced-toggle"]').click();
+await page.waitForTimeout(1200);
 await page.getByRole("button", { name: "Unlock now…" }).click();
 await page.locator("#am-note").fill("browser test of manual override");
 await snap("manual-override-dialog");

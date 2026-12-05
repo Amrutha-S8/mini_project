@@ -123,9 +123,21 @@ for (const [label, cat] of [["Access Decisions", "access"], ["Suspicious Activit
   if (cat === "suspicious") await snap("suspicious-tab");
   if (cat === "notifications") {
     const t = await text("tbody");
-    check("Notification history shows real delivery records", /Alert Not Sent/.test(t) && /not configured/.test(t), t.slice(0, 120));
+    check("Notification history shows real delivery records", /Alert Not Sent/.test(t) && /Notification service not connected/.test(t), t.slice(0, 120));
   }
 }
+
+// ---------------------------------------------------------------- event type and severity filters
+for (const [kind, sev] of [["unknown", ""], ["door", ""], ["", "critical"], ["denied", "warning"]]) {
+  await page.locator('[data-testid="se-kind"]').selectOption(kind);
+  await page.locator('[data-testid="se-severity"]').selectOption(sev);
+  await settle();
+  const k = await apiGet(`/api/security/events?range=24h&category=all&page=1&page_size=7${kind ? `&kind=${kind}` : ""}${sev ? `&severity=${sev}` : ""}`);
+  check(`Filter type=${kind || "any"} severity=${sev || "any"} shows exactly the backend's events`, same(await rowIds(), k.items.map((e) => e.id)), `${k.total} events`);
+}
+await page.locator('[data-testid="se-kind"]').selectOption("");
+await page.locator('[data-testid="se-severity"]').selectOption("");
+await settle();
 
 // ---------------------------------------------------------------- member filter + range
 const ms = (await apiGet("/api/members")).items;
@@ -180,7 +192,7 @@ await dialog().getByRole("button", { name: "Allow" }).click();
 const asked = await enterTokenIfAsked();
 await settle(1500);
 const ch = await apiGet(`/api/security/events/${approve.id}`);
-check("Allow asks for the admin token", asked);
+check("Allow on this laptop needs no admin token", !asked);
 check("Approval recorded by AccessEngine (HOLD -> MANUAL ALLOW)", ch.decision.hold_state === "resolved" && ch.chain.at(-1).outcome === "ALLOW" && ch.chain.at(-1).kind === "MANUAL",
   ch.chain.map((c) => `${c.outcome}/${c.kind}`).join(" -> "));
 check("Virtual door unlocked through AccessEngine", ch.door.some((e) => e.data.state === "UNLOCKED"));

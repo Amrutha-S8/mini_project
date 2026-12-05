@@ -10,44 +10,58 @@ import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { Icon, type IconName } from "../components/Icon";
 import { DonutChart, type AccessBreakdown } from "../components/DonutChart";
 import { MemberAvatar } from "../components/Avatar";
-import { api, saveFile, subscribeEvents } from "../api/client";
-import type { AnalyticsDto, SecurityRange } from "../api/types";
+import { api, saveFile, subscribeEvents, type TimeWindow } from "../api/client";
+import { WindowDialog } from "./SecurityEvents";
+import type { AnalyticsDto, AnalyticsFilters, MemberDto, SecurityRange } from "../api/types";
 import { Card, CardTitle, errText } from "../access/shared";
 import { Toasts, useToasts } from "../access/ui";
 import { fmtEventTime, fmtFull } from "../events/logic";
 import { useClock } from "../lib/hooks";
 import { HourBars, SuspiciousChart, TrendChart, TrendLegend } from "../analytics/charts";
-import { busiestHour, change, RANGE_TEXT, SERIES, share } from "../analytics/logic";
+import { change, hoursText, RANGE_TEXT, SERIES, share } from "../analytics/logic";
 
 const RANGES: { id: SecurityRange; label: string; long: string }[] = [
+  { id: "today", label: "Today", long: "period since midnight" },
   { id: "24h", label: "24H", long: "last 24 hours" },
   { id: "7d", label: "7D", long: "last 7 days" },
   { id: "30d", label: "30D", long: "last 30 days" },
+  { id: "90d", label: "90D", long: "last 90 days" },
   { id: "all", label: "All", long: "all time" },
 ];
 const LIVE = new Set(["access_decision", "security_alert"]);
 
-function useAnalytics(range: SecurityRange) {
+function useAnalytics(range: SecurityRange, win: TimeWindow | null, f: AnalyticsFilters) {
   const [data, setData] = useState<AnalyticsDto | null>(null);
   const [error, setError] = useState<string | null>(null);
   const r = useRef(range);
   r.current = range;
+  const w = useRef(win);
+  w.current = win;
+  const fk = JSON.stringify(f);
+  const fr = useRef(f);
+  fr.current = f;
+  const fkr = useRef(fk);
+  fkr.current = fk;
   const load = useCallback(() => {
     const want = r.current;
-    return api.analytics(want).then(
+    const wantWin = w.current;
+    const wantF = fkr.current;
+    return api.analytics(want, undefined, wantWin, fr.current).then(
       (d) => {
-        if (r.current === want) {
+        if (r.current === want && w.current === wantWin && fkr.current === wantF) {
           setData(d);
           setError(null);
         }
       },
-      (e) => setError(errText(e)),
+      (e) => {
+        if (r.current === want && w.current === wantWin && fkr.current === wantF) setError(errText(e)); // a failure for a range the user already left must not hide the new one
+      },
     );
   }, []);
   useEffect(() => {
     setData(null);
     load();
-  }, [range]);
+  }, [range, win, fk]);
   useEffect(() => {
     let timer = 0;
     const unsub = subscribeEvents(
@@ -58,11 +72,10 @@ function useAnalytics(range: SecurityRange) {
       },
       (connected) => (connected ? load() : setError((x) => x ?? "Backend offline")),
     );
-    const poll = window.setInterval(() => setError((x) => (x ? (load(), x) : x)), 10000); // retry while offline
+    // no polling while offline: the live-update connection reports when the backend is back, and then this reloads
     return () => {
       unsub();
       window.clearTimeout(timer);
-      window.clearInterval(poll);
     };
   }, []);
   return { data: error ? null : data, error, loading: !data && !error };
@@ -72,14 +85,35 @@ function useAnalytics(range: SecurityRange) {
 
 export function Analytics() {
   const [range, setRange] = useState<SecurityRange>("7d");
-  const { data, error, loading } = useAnalytics(range);
+  const [win, setWin] = useState<TimeWindow | null>(null);
+  const [pick, setPick] = useState(false);
+  const [filters, setFilters] = useState<AnalyticsFilters>({});
+  const [qText, setQText] = useState("");
+  useEffect(() => {
+    const t = window.setTimeout(() => setFilters((f) => (f.q === qText ? f : { ...f, q: qText || undefined })), 400); // search after typing stops
+    return () => window.clearTimeout(t);
+  }, [qText]);
+  const { data, error, loading } = useAnalytics(range, win, filters);
+  const [members, setMembers] = useState<MemberDto[]>([]);
+  useEffect(() => { api.members().then(setMembers, () => {}); }, []);
+  const filtered = !!(filters.member || filters.outcome || filters.q);
   const toasts = useToasts();
   const empty = !!data && data.totals.total === 0;
-  const long = RANGES.find((x) => x.id === range)!.long;
+  const long = win ? "selected period" : RANGES.find((x) => x.id === range)!.long;
+
+  const exportPdf = async () => {
+    try {
+      const f = await api.analyticsPdf(range, win, filters);
+      saveFile(f);
+      toasts.push("ok", `Saved ${f.filename}`);
+    } catch (e) {
+      toasts.push("bad", `PDF failed: ${errText(e)}`, 8000);
+    }
+  };
 
   const exportCsv = async () => {
     try {
-      const f = await api.analyticsExport(range);
+      const f = await api.analyticsExport(range, win, filters);
       saveFile(f);
       toasts.push("ok", `Exported ${f.filename}`);
     } catch (e) {
@@ -94,24 +128,54 @@ export function Analytics() {
           {error ? "Backend unavailable: no analytics can be shown."
             : !data ? "Loading analytics…"
             : empty ? `No access attempts recorded in the ${long}.`
-            : `${data.totals.total} recorded access attempt${data.totals.total === 1 ? "" : "s"} · ${fmtFull(data.since * 1000)} – now · per ${data.bucket}`}
+            : `${data.totals.total} recorded access attempt${data.totals.total === 1 ? "" : "s"} · ${fmtFull(data.since * 1000)} – ${win ? fmtFull(data.until * 1000) : "now"} · per ${data.bucket}`}
         </p>
         <div class="flex shrink-0 items-center gap-8">
           <div class="an-seg flex rounded-8 p-2" role="radiogroup" aria-label="Date range">
             {RANGES.map((x) => (
-              <button key={x.id} type="button" role="radio" aria-checked={range === x.id} title={x.long}
-                class={`an-seg-btn h-24 cursor-pointer rounded-6 px-12 text-11 font-semibold ${range === x.id ? "an-seg-on" : ""}`}
-                onClick={() => setRange(x.id)}>{x.label}</button>
+              <button key={x.id} type="button" role="radio" aria-checked={!win && range === x.id} title={x.long}
+                class={`an-seg-btn h-24 cursor-pointer rounded-6 px-12 text-11 font-semibold ${!win && range === x.id ? "an-seg-on" : ""}`}
+                onClick={() => { setWin(null); setRange(x.id); }}>{x.label}</button>
             ))}
+            <button type="button" role="radio" aria-checked={!!win} title="Choose a start and end"
+              class={`an-seg-btn h-24 cursor-pointer rounded-6 px-12 text-11 font-semibold ${win ? "an-seg-on" : ""}`} data-testid="an-custom"
+              onClick={() => setPick(true)}>Custom</button>
           </div>
           <button type="button" class="neon-button inline-flex h-28 cursor-pointer items-center gap-6 rounded-8 px-10 text-11 font-medium disabled:cursor-default disabled:opacity-50"
             disabled={!data} title={data ? "Download this report as CSV" : "Backend unavailable"} onClick={exportCsv}>
             <Icon name="download" size="0.9rem" strokeWidth={2.2} /> Export CSV
           </button>
+          <button type="button" class="neon-button inline-flex h-28 cursor-pointer items-center gap-6 rounded-8 px-10 text-11 font-medium disabled:cursor-default disabled:opacity-50"
+            disabled={!data} title={data ? "Download this report as PDF" : "Backend unavailable"} onClick={exportPdf} data-testid="an-pdf">
+            <Icon name="download" size="0.85rem" /> PDF
+          </button>
+        </div>
+        <div class="an-filters flex items-center gap-8 text-11" data-testid="an-filters">
+          <span class="font-semibold">Filter</span>
+          <select class="st-select" aria-label="Person" data-testid="an-f-member" value={filters.member ?? ""}
+            onChange={(e) => setFilters((f) => ({ ...f, member: (e.target as HTMLSelectElement).value || undefined }))}>
+            <option value="">Everyone</option>
+            {members.map((m) => <option key={m.id} value={String(m.id)}>{m.name}</option>)}
+            <option value="guests">Guests</option>
+            <option value="unknown">Unknown visitors</option>
+            <option value="manual">Manual overrides</option>
+          </select>
+          <select class="st-select" aria-label="Outcome" data-testid="an-f-outcome" value={filters.outcome ?? ""}
+            onChange={(e) => setFilters((f) => ({ ...f, outcome: ((e.target as HTMLSelectElement).value || undefined) as AnalyticsFilters["outcome"] }))}>
+            <option value="">All outcomes</option>
+            <option value="allowed">Allowed</option>
+            <option value="denied">Denied (member)</option>
+            <option value="suspicious">Unknown face denied</option>
+            <option value="hold">On hold</option>
+          </select>
+          <input class="am-input" type="search" aria-label="Search reasons and names" placeholder="Search reasons, names…" maxLength={100}
+            data-testid="an-f-q" value={qText} onInput={(e) => setQText((e.target as HTMLInputElement).value)} />
+          {filtered && <button type="button" class="am-btn am-btn-sm" onClick={() => { setFilters({}); setQText(""); }}>Clear</button>}
+          <span class="an-f-hint text-(color:--text-muted)" title="Counts come from AccessEngine's recorded decisions">{filtered ? "Showing matching attempts only (charts, counts, exports)" : "From AccessEngine decisions"}</span>
         </div>
       </div>
 
-      <Kpis data={data} error={error} range={range} />
+      <Kpis data={data} error={error} range={win ? "custom" : range} />
 
       <ChartCard cls="an-trend-card" icon="chartNoAxesColumn" title="Access Activity Trend" delay={140} state={{ data, error, loading, empty, long }} right={data && !empty ? <TrendLegend /> : null}>
         {data && <TrendChart data={data} range={range} />}
@@ -132,44 +196,95 @@ export function Analytics() {
         right={data && !empty ? <span class="text-10 text-(color:--text-muted)" data-testid="an-member-count">{data.members.length} {data.members.length === 1 ? "row" : "rows"}</span> : null}>
         {data && <Members data={data} />}
       </ChartCard>
+      {data && <MonitoringStrip data={data} />}
+      {pick && <WindowDialog initial={win} onClose={() => setPick(false)} onApply={(w) => { setWin(w); setPick(false); }} />}
       <Toasts items={toasts.items} dismiss={toasts.dismiss} />
     </>
   );
 }
 
+/** Tampering, camera and recognition figures for the same period (from recorded events and decisions). */
+function MonitoringStrip({ data }: { data: AnalyticsDto }) {
+  const { tamper: t, camera: c, recognition: r, unknown_visitors: u, guests: g } = data;
+  const pct = r.recognized_share === null ? "–" : `${Math.round(r.recognized_share * 100)}%`;
+  return (
+    <div class="an-monitor glass-card rise-in flex flex-wrap items-center gap-x-18 gap-y-4 px-14 py-8 text-11" data-testid="an-monitor" style={{ "--d": "290ms" }}>
+      <span title={`Unknown faces at the door (each waited for the administrator's approval). Attempts less than ${u.visit_gap_s / 60} minutes apart count as one visit, so retries are not counted twice.`}>
+        <b>Unknown visitors</b> <span data-testid="an-unknown-visits">{u.visits}</span> visits · {u.attempts} attempts
+      </span>
+      {g && (
+        <span title="First-time visitors: phone numbers that asked to register. Returning guests: registered guests who came back and were checked by AccessEngine. Guest attempts: every decision for a guest.">
+          <b>Guests</b> <span data-testid="an-first-time">{g.first_time_visitors}</span> first-time · <span data-testid="an-returning">{g.returning_guests}</span> returning ·{" "}
+          <span data-testid="an-guest-attempts">{g.attempts}</span> attempts ({g.by_face} by face)
+        </span>
+      )}
+      <span title="Camera tampering (frozen, covered, interrupted), untrusted camera text, liveness failures, wrong-token bursts">
+        <b>Tampering</b> <span data-testid="an-tamper">{t.total}</span> · camera {t.camera} · liveness {t.liveness_failed} · tokens {t.wrong_admin_tokens}
+      </span>
+      <span title={`Camera sessions started, disconnects, frames analysed, and time with / without a connected camera${c.unclosed_sessions ? ` (${c.unclosed_sessions} session(s) without a recorded end are not counted)` : ""}`}>
+        <b>Camera</b> <span data-testid="an-camera-sessions">{c.sessions}</span> sessions · {c.disconnects} disconnects · {c.frames} frames
+        {c.measured_from !== null && <> · connected <span data-testid="an-camera-online">{hoursText(c.online_s)}</span> · not connected {hoursText(c.offline_s)}</>}
+      </span>
+      <span title="Manual overrides: the homeowner opened the door by hand (recorded by AccessEngine)">
+        <b>Manual overrides</b> <span data-testid="an-manual">{data.manual_overrides}</span>
+      </span>
+      <span title="Messages to the homeowner. Delivered only when WhatsApp or MSG91 reported it.">
+        <b>Notifications</b> {data.notifications.submitted} submitted · {data.notifications.delivered} delivered ·{" "}
+        <span class={data.notifications.failed ? "text-bad" : ""} data-testid="an-notify-failed">{data.notifications.failed}</span> failed
+        {data.notifications.not_configured ? ` · ${data.notifications.not_configured} not sent (service not connected)` : ""}
+      </span>
+      <span title="Faces AccessEngine decided on automatically">
+        <b>Recognition</b> <span data-testid="an-recognized">{r.recognized}</span> recognized · {r.uncertain} uncertain · {r.unknown} unknown · {pct} recognized
+        {r.avg_match_similarity !== null && ` · avg similarity ${r.avg_match_similarity.toFixed(2)}`}
+      </span>
+    </div>
+  );
+}
+
 /* ------------------------------------------------------------------ KPI cards */
 
-function Kpis({ data, error, range }: { data: AnalyticsDto | null; error: string | null; range: SecurityRange }) {
+function Kpis({ data, error, range }: { data: AnalyticsDto | null; error: string | null; range: SecurityRange | "custom" }) {
   const t = data?.totals;
   const denied = t ? t.denied + t.suspicious : 0;
-  const rate = t ? share(t.authorized, t.total) : null;
+  const rates = data?.rates;
+  const pct = (v: number | null | undefined) => (v === null || v === undefined ? "–" : `${Number.isInteger(v) ? v : v.toFixed(1)}%`);
   const ch = data ? change(data.totals.total, data.previous?.total) : null;
   const cards: { key: string; label: string; icon: IconName; color: string; value: string | null; sub: ComponentChildren }[] = [
     {
-      key: "total", label: "Total Attempts", icon: "users", color: "#4aa8ff", value: t ? String(t.total) : null,
+      key: "total", label: "Attempts", icon: "users", color: "#4aa8ff", value: t ? String(t.total) : null,
       sub: !data ? null : range === "all"
         ? data.first_record_at ? `Since ${fmtFull(data.first_record_at * 1000).slice(0, 11)}` : "No records yet"
-        : <span class={ch?.dir === "up" ? "text-[#4aa8ff]" : ch?.dir === "down" ? "text-[#8ea4d2]" : ""}>
-            {ch?.dir === "up" ? "▲ " : ch?.dir === "down" ? "▼ " : ""}{ch?.text} {ch?.dir !== "none" && `vs ${RANGE_TEXT[range]}`}
+        : <span class={ch?.dir === "up" ? "text-[#4aa8ff]" : ch?.dir === "down" ? "text-[#8ea4d2]" : ""}
+            title={ch?.dir !== "none" ? `${ch?.text} compared with ${RANGE_TEXT[range]}` : undefined}>
+            {ch?.dir === "up" ? "▲ " : ch?.dir === "down" ? "▼ " : ""}{ch?.text}{ch?.dir !== "none" && ch?.dir !== "flat" ? " vs before" : ""}
           </span>,
     },
     {
-      key: "rate", label: "Allowed", icon: "circleCheck", color: SERIES.authorized.color, value: t ? (rate === null ? "–" : `${rate}%`) : null,
-      sub: t ? (t.total ? `${t.authorized} of ${t.total} attempts` : "No attempts") : null,
+      key: "rate", label: "Success rate", icon: "circleCheck", color: SERIES.authorized.color, value: t ? pct(rates?.success_pct) : null,
+      sub: t ? (t.total ? `${t.authorized} of ${t.total} allowed` : "No attempts") : null,
     },
     {
       key: "denied", label: "Denied", icon: "circleX", color: SERIES.denied.color, value: t ? String(denied) : null,
-      sub: t ? `${t.suspicious} unknown face${t.suspicious === 1 ? "" : "s"} · ${t.denied} registered` : null,
+      sub: t ? `${pct(rates?.denial_pct)} · ${t.suspicious} unknown, ${t.denied} known` : null,
     },
     {
-      key: "alerts", label: "Security Alerts", icon: "triangleAlert", color: SERIES.suspicious.color, value: data ? String(data.alerts.total) : null,
-      sub: data ? `${data.alerts.high} high · ${data.alerts.medium} medium` : null,
+      key: "unknown", label: "Unknown faces", icon: "scanFace", color: "#ff7a3d", value: data ? String(data.unknown_visitors.visits) : null,
+      sub: data ? `visits · ${data.unknown_visitors.attempts} attempt${data.unknown_visitors.attempts === 1 ? "" : "s"}` : null,
+    },
+    {
+      key: "guests", label: "Guest entries", icon: "userCheck", color: "#b18cff", value: data ? String(data.guests.allowed) : null,
+      sub: data ? `of ${data.guests.attempts} · ${data.guests.first_time_visitors} new visitor${data.guests.first_time_visitors === 1 ? "" : "s"}` : null,
+    },
+    {
+      key: "alerts", label: "Alerts", icon: "triangleAlert", color: SERIES.suspicious.color, value: data ? String(data.alerts.total) : null,
+      sub: data ? `${data.alerts.high} high · ${data.alerts.medium} med · ${data.repeated_failures} repeated` : null,
     },
   ];
   return (
     <div class="an-kpis grid gap-10" role="list" aria-label="Key figures">
       {cards.map((c, i) => (
-        <section key={c.key} role="listitem" aria-label={c.label} class="glass-card se-stat rise-in flex items-center gap-10 px-12" style={{ "--d": `${60 + i * 30}ms`, "--c": c.color }}>
+        <section key={c.key} role="listitem" aria-label={c.label} title={c.key === "rate" ? data?.rates.definition : undefined}
+          class="glass-card se-stat rise-in flex items-center gap-10 px-12" style={{ "--d": `${60 + i * 30}ms`, "--c": c.color }}>
           <span class="se-stat-icon grid h-30 w-30 shrink-0 place-items-center rounded-8"><Icon name={c.icon} size="1.1rem" strokeWidth={2.3} /></span>
           <div class="min-w-0">
             <div class="truncate text-10 text-(color:--text-muted)">{c.label}</div>
@@ -177,7 +292,8 @@ function Kpis({ data, error, range }: { data: AnalyticsDto | null; error: string
               title={c.value === null ? (error ? `${error}: no figures available` : "Loading…") : undefined}>
               {c.value ?? <span class="text-(color:--text-muted)">–</span>}
             </div>
-            <div class="text-9 leading-tight text-(color:--text-muted)" data-testid={`an-kpi-${c.key}-sub`}>{c.sub ?? (error ? "Backend offline" : "")}</div>
+            <div class="truncate text-9 leading-tight text-(color:--text-muted)" data-testid={`an-kpi-${c.key}-sub`}
+              title={typeof c.sub === "string" ? c.sub : undefined}>{c.sub ?? (error ? "Backend offline" : "")}</div>
           </div>
         </section>
       ))}
@@ -268,13 +384,21 @@ function Distribution({ data }: { data: AnalyticsDto }) {
 
 /* ------------------------------------------------------------------ small legends */
 
+/** Peak hour and weekday: a conclusion only with enough attempts (backend `peak.min_attempts`). */
 function BusiestHour({ data }: { data: AnalyticsDto }) {
-  const b = busiestHour(data.by_hour);
-  return b ? (
+  const p = data.peak;
+  if (!p.sufficient || !p.hour)
+    return (
+      <span class="text-10 text-(color:--text-muted)" data-testid="an-busiest" title="A busiest hour or day is only named with enough attempts to mean something">
+        Peak: not enough data ({p.attempts}/{p.min_attempts})
+      </span>
+    );
+  return (
     <span class="text-10 text-(color:--text-muted)" data-testid="an-busiest">
-      Busiest: <b class="text-(color:--text)">{String(b.hour).padStart(2, "0")}:00</b> ({b.total})
+      Busiest: <b class="text-(color:--text)">{String(p.hour.hour).padStart(2, "0")}:00</b> ({p.hour.share_pct}%)
+      {p.weekday && <> · <b class="text-(color:--text)">{p.weekday.name}</b> ({p.weekday.share_pct}%)</>}
     </span>
-  ) : null;
+  );
 }
 
 function SuspiciousLegend() {
@@ -288,7 +412,7 @@ function SuspiciousLegend() {
 
 /* ------------------------------------------------------------------ members */
 
-const KIND_ICON: Record<string, IconName> = { unknown: "triangleAlert", uncertain: "circlePause", manual: "tabletDoor" };
+const KIND_ICON: Record<string, IconName> = { unknown: "triangleAlert", uncertain: "circlePause", manual: "tabletDoor", guest: "userCheck" };
 
 function Members({ data }: { data: AnalyticsDto }) {
   const now = useClock().getTime();
@@ -302,7 +426,7 @@ function Members({ data }: { data: AnalyticsDto }) {
             {m.kind === "member" && m.member_id !== null ? (
               <span class="an-ava grid h-24 w-24 shrink-0 place-items-center overflow-hidden rounded-full"><MemberAvatar seed={m.member_id} class="h-24 w-24" /></span>
             ) : (
-              <span class="an-ava grid h-24 w-24 shrink-0 place-items-center rounded-full" style={{ color: m.kind === "unknown" ? SERIES.suspicious.color : m.kind === "uncertain" ? SERIES.hold.color : "#4aa8ff" }}>
+              <span class="an-ava grid h-24 w-24 shrink-0 place-items-center rounded-full" style={{ color: m.kind === "unknown" ? SERIES.suspicious.color : m.kind === "uncertain" ? SERIES.hold.color : m.kind === "guest" ? "#b18cff" : "#4aa8ff" }}>
                 <Icon name={KIND_ICON[m.kind]} size="0.85rem" strokeWidth={2.3} />
               </span>
             )}

@@ -186,11 +186,13 @@ export function useCountUp(target: number, durationMs = 1200): number {
 }
 
 /** Close a popover when clicking outside of `ref` or pressing Escape. */
-export function useDismiss(open: boolean, ref: { current: HTMLElement | null }, close: () => void) {
+/** Close on a click outside `ref` (and outside `also`, e.g. a menu rendered in a Portal), or on Escape. */
+export function useDismiss(open: boolean, ref: { current: HTMLElement | null }, close: () => void, also?: { current: HTMLElement | null }) {
   useEffect(() => {
     if (!open) return;
     const onDown = (e: PointerEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) close();
+      const t = e.target as Node;
+      if (ref.current && !ref.current.contains(t) && !also?.current?.contains(t)) close();
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") close();

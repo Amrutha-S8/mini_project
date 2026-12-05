@@ -88,7 +88,8 @@ def test_evaluate_outcomes():
     assert evaluate(REC, MEMBER, WHEN).outcome is Outcome.ALLOW
     assert evaluate(REC, {**MEMBER, "active": False}, WHEN).outcome is Outcome.DENY
     assert evaluate(REC, None, WHEN).outcome is Outcome.DENY
-    assert evaluate(Assessment(FaceStatus.UNKNOWN, None, 0.1, "x", 3), None, WHEN).outcome is Outcome.DENY
+    unknown = evaluate(Assessment(FaceStatus.UNKNOWN, None, 0.1, "x", 3), None, WHEN)
+    assert unknown.outcome is Outcome.HOLD and "waiting for administrator approval" in unknown.reason  # never ALLOW by itself
     assert evaluate(Assessment(FaceStatus.UNCERTAIN, 1, 0.4, "x", 3), MEMBER, WHEN).outcome is Outcome.HOLD
     assert evaluate(Assessment(FaceStatus.ANALYZING, None, None, "x", 1), None, WHEN) is None
 
@@ -141,11 +142,61 @@ def test_cooldown_prevents_duplicate_decisions(env):
     assert db.one("SELECT COUNT(*) n FROM access_decisions")["n"] == 1
 
 
-def test_unknown_denied_and_door_stays_locked(env):
+def test_unknown_waits_for_approval_and_door_stays_locked(env):
     db, door, eng, m, clock = env
     _, d = eng.decide("cam", 7, frames(clock, None, -1.0))
-    assert d.outcome is Outcome.DENY and d.member_id is None
+    assert d.outcome is Outcome.HOLD and d.member_id is None and d.kind.value == "AUTO"
     assert door.snapshot()["state"] == "LOCKED"
+    assert db.one("SELECT hold_state FROM access_decisions WHERE id = ?", (d.id,))["hold_state"] == "pending"
+
+
+def test_one_approval_request_per_unknown_visitor(env):
+    """Repeated frames, a new track id (looked away and back) and the cooldown never create a second request."""
+    db, door, eng, m, clock = env
+    _, first = eng.decide("cam", 7, frames(clock, None, -1.0))
+    clock.advance(11)  # past the decision cooldown: same face, still waiting
+    assert eng.decide("cam", 7, frames(clock, None, -1.0))[1] is None
+    clock.advance(5)
+    assert eng.decide("cam", 8, frames(clock, None, -1.0))[1] is None  # new track id, same visitor
+    assert db.one("SELECT COUNT(*) n FROM access_decisions WHERE outcome = 'HOLD'")["n"] == 1
+    eng.resolve_hold(first.id, Outcome.DENY, "homeowner")
+    clock.advance(11)
+    assert eng.decide("cam", 7, frames(clock, None, -1.0))[1] is None  # answered: no new request for the same face
+    clock.advance(40)
+    _, later = eng.decide("cam", 9, frames(clock, None, -1.0))  # a new visit later is a new request
+    assert later is not None and later.outcome is Outcome.HOLD and door.snapshot()["state"] == "LOCKED"
+
+
+def test_no_second_request_in_the_moment_before_the_expiry_is_recorded(env):
+    """Found by the browser test: at exactly the timeout a new HOLD was opened for the same face before the old one expired."""
+    db, door, eng, m, clock = env
+    _, h = eng.decide("cam", 5, frames(clock, None, -1.0))
+    clock.advance(eng.policy.hold_timeout_s + 0.5)  # past the timeout, housekeeping has not run yet
+    assert eng.decide("cam", 5, frames(clock, None, -1.0))[1] is None
+    assert [x.kind.value for x in eng.expire_holds()] == ["TIMEOUT"]
+    clock.advance(11)
+    assert eng.decide("cam", 5, frames(clock, None, -1.0))[1] is None  # expired: no new request for the same face
+    assert db.one("SELECT COUNT(*) n FROM access_decisions WHERE outcome = 'HOLD'")["n"] == 1
+
+
+def test_unknown_visitor_approved_rejected_or_expired(env):
+    db, door, eng, m, clock = env
+    _, h = eng.decide("cam", 1, frames(clock, None, -1.0))
+    d = eng.resolve_hold(h.id, Outcome.ALLOW, "homeowner")  # approved: AccessEngine records the MANUAL ALLOW and opens
+    assert d.outcome is Outcome.ALLOW and d.kind.value == "MANUAL" and d.parent_id == h.id and door.snapshot()["state"] == "UNLOCKED"
+    with pytest.raises(HoldError):
+        eng.resolve_hold(h.id, Outcome.ALLOW, "homeowner")  # no second approval
+    clock.advance(100)
+    _, h2 = eng.decide("cam", 2, frames(clock, None, -1.0))
+    d2 = eng.resolve_hold(h2.id, Outcome.DENY, "homeowner")
+    assert d2.outcome is Outcome.DENY and d2.parent_id == h2.id
+    clock.advance(40)
+    _, h3 = eng.decide("cam", 3, frames(clock, None, -1.0))
+    clock.advance(eng.policy.hold_timeout_s + 1)
+    expired = eng.expire_holds()
+    assert [x.kind.value for x in expired] == ["TIMEOUT"] and expired[0].outcome is Outcome.DENY
+    with pytest.raises(HoldError):
+        eng.resolve_hold(h3.id, Outcome.ALLOW, "homeowner")  # an expired request cannot be approved
 
 
 def test_inactive_member_denied(env):

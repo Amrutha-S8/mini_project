@@ -1,6 +1,6 @@
 /** Small UI building blocks for Access Management (modal, toggle switch, toasts, admin token prompt). */
-import type { ComponentChildren } from "preact";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { render, type ComponentChildren } from "preact";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { Icon, type IconName } from "../components/Icon";
 import { onTokenRequest, type TokenRequest } from "../api/admin";
 
@@ -13,12 +13,16 @@ export function Modal({ title, icon, onClose, children, wide = false, busy = fal
   busy?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const live = useRef({ busy, onClose });
+  live.current = { busy, onClose };
+  // once per dialog: focus the first field, and give focus back to the opener when it closes
+  // (was re-run whenever `busy` changed, which lost the opener and kept a stale onClose)
   useEffect(() => {
     const prev = document.activeElement as HTMLElement | null;
     const first = ref.current?.querySelector<HTMLElement>("input, select, textarea, button:not([data-close])");
     first?.focus();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !busy) onClose();
+      if (e.key === "Escape" && !live.current.busy) live.current.onClose();
       if (e.key === "Tab" && ref.current) {
         const items = [...ref.current.querySelectorAll<HTMLElement>("button, input, select, textarea, [tabindex='0']")].filter((x) => !x.hasAttribute("disabled"));
         if (!items.length) return;
@@ -35,10 +39,11 @@ export function Modal({ title, icon, onClose, children, wide = false, busy = fal
     document.addEventListener("keydown", onKey);
     return () => {
       document.removeEventListener("keydown", onKey);
-      prev?.focus?.();
+      if (prev?.isConnected) prev.focus?.();
     };
-  }, [busy]);
+  }, []);
   return (
+    <BodyPortal>
     <div class="am-overlay fixed inset-0 z-50 grid place-items-center p-16" onMouseDown={(e) => e.target === e.currentTarget && !busy && onClose()}>
       <div ref={ref} role="dialog" aria-modal="true" aria-label={title} class={`am-dialog pop glass-card w-full rounded-14 p-18 ${wide ? "max-w-640" : "max-w-460"}`}>
         <div class="mb-14 flex items-center justify-between">
@@ -53,7 +58,22 @@ export function Modal({ title, icon, onClose, children, wide = false, busy = fal
         {children}
       </div>
     </div>
+    </BodyPortal>
   );
+}
+
+/** Renders its children in a <div> on <body>. Cards use the `rise-in` animation, whose kept transform makes
+ * `position: fixed` relative to the card; a dialog opened inside a card was squeezed into it (Settings). */
+function BodyPortal({ children }: { children: ComponentChildren }) {
+  const host = useRef<HTMLDivElement | null>(null);
+  if (!host.current && typeof document !== "undefined") host.current = document.createElement("div");
+  useLayoutEffect(() => {
+    const h = host.current!;
+    document.body.appendChild(h);
+    return () => { render(null, h); h.remove(); };
+  }, []);
+  useLayoutEffect(() => { render(<>{children}</>, host.current!); });
+  return null;
 }
 
 export function Toggle({ checked, onChange, label, disabled, busy }: { checked: boolean; onChange: (v: boolean) => void; label: string; disabled?: boolean; busy?: boolean }) {
@@ -127,8 +147,8 @@ export function AdminTokenDialog() {
       >
         {req.reason === "rejected" && <p class="am-error mb-10 rounded-8 px-10 py-6 text-12">The backend rejected that token. Check it and try again.</p>}
         <p class="mt-0 mb-12 text-12 leading-relaxed text-(color:--text-muted)">
-          Changes need the admin token. Copy the value of <code>SHS_ADMIN_TOKEN</code> from <code>backend\.env</code> on this laptop. It is kept only
-          until you close this tab.
+          This device needs the admin token (the laptop running the backend does not). Copy the value of <code>SHS_ADMIN_TOKEN</code> from
+          <code>backend\.env</code> on that laptop. It is kept only until you close this tab.
         </p>
         <label class="am-label" for="am-token">Admin token</label>
         <input id="am-token" type="password" autoComplete="off" spellcheck={false} class="am-input" value={value} onInput={(e) => setValue((e.target as HTMLInputElement).value)} />

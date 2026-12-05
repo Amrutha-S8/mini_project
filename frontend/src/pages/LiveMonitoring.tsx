@@ -1,8 +1,9 @@
 import { AuthedImg } from "../components/AuthedImg";
 import type { ComponentChildren } from "preact";
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { Icon, type IconName } from "../components/Icon";
 import { SecureShield } from "../components/Graphics";
+import { Portal } from "../components/Portal";
 import { api } from "../api/client";
 import type { EventDto, FaceDto } from "../api/types";
 import { navigate, useClock } from "../lib/hooks";
@@ -10,6 +11,10 @@ import { eventToActivity, faceStyle, fmtStamp, fmtTime, mapBoxToView, ACTIVITY_T
 import { useBackendFeed } from "../live/useBackendFeed";
 import { useCamera } from "../live/useCamera";
 import { useRecognition } from "../live/useRecognition";
+import { VisitorDialog } from "../guests/VisitorDialog";
+import { DoorPanel } from "../door/DoorPanel";
+import { faceDoorChip, UNKNOWN_LABEL } from "../door/logic";
+import { useDoorStatus, type DoorStatus } from "../door/useDoorStatus";
 
 const ALERT_WINDOW_S = 10 * 60;
 
@@ -35,8 +40,11 @@ export function LiveMonitoring() {
   const stageRef = useRef<HTMLDivElement>(null);
   const cam = useCamera(videoRef);
   const live = cam.state.status === "live";
-  const rec = useRecognition(videoRef, live, { label: cam.state.label, width: cam.state.width, height: cam.state.height });
+  const [visitor, setVisitor] = useState(false);
+  // paused while a visitor registers: their own frames would only add repeated "unknown person" decisions
+  const rec = useRecognition(videoRef, live && !visitor, { label: cam.state.label, width: cam.state.width, height: cam.state.height });
   const feed = useBackendFeed();
+  const doorStatus = useDoorStatus();
   const now = useClock();
 
   // Ask for the camera when the page opens (the browser shows its permission prompt).
@@ -48,15 +56,12 @@ export function LiveMonitoring() {
   const unknownEvents = feed.events.filter((e) => e.type === "unknown_person");
   const latestUnknown = unknownEvents[0] ?? null;
   const recentThreats = unknownEvents.filter((e) => now.getTime() / 1000 - e.created_at < ALERT_WINDOW_S).length;
-  const pendingHold = useMemo(() => {
-    const holds = feed.events.filter((e) => e.type === "access_decision" && e.data?.outcome === "HOLD");
-    return holds.length > 0 && now.getTime() / 1000 - holds[0].created_at < 60 ? holds[0] : null;
-  }, [feed.events, Math.floor(now.getTime() / 5000)]);
+  const pendingHold = doorStatus.pending.length > 0; // from the backend: AccessEngine HOLDs still waiting for the homeowner
 
   return (
     <>
       <div class="live-left flex min-h-0 flex-col gap-12">
-        <CameraCard cam={cam} rec={rec} videoRef={videoRef} stageRef={stageRef} now={now.getTime()} />
+        <CameraCard cam={cam} rec={rec} videoRef={videoRef} stageRef={stageRef} now={now.getTime()} onVisitor={() => setVisitor(true)} door={doorStatus} />
         <ActivityCard events={feed.events} reachable={feed.reachable} />
       </div>
       <div class="live-right flex min-h-0 flex-col gap-12">
@@ -67,22 +72,25 @@ export function LiveMonitoring() {
           notMonitoringReason={!live ? "Camera is off" : rec.vision?.ready === false ? "Face recognition unavailable" : "Recognition backend not connected"}
           threats={recentThreats}
           hold={pendingHold}
-          door={feed.door?.state ?? null}
+          door={doorStatus.door?.state ?? null}
         />
         <AlertCard event={latestUnknown} reachable={feed.reachable} />
       </div>
+      {visitor && <VisitorDialog onClose={() => setVisitor(false)} />}
     </>
   );
 }
 
 /* ------------------------------------------------------------------ camera */
 
-function CameraCard({ cam, rec, videoRef, stageRef, now }: {
+function CameraCard({ cam, rec, videoRef, stageRef, now, onVisitor, door }: {
+  door: DoorStatus;
   cam: ReturnType<typeof useCamera>;
   rec: ReturnType<typeof useRecognition>;
   videoRef: { current: HTMLVideoElement | null };
   stageRef: { current: HTMLDivElement | null };
   now: number;
+  onVisitor: () => void;
 }) {
   const live = cam.state.status === "live";
   const [view, setView] = useState({ w: 0, h: 0 });
@@ -144,7 +152,7 @@ function CameraCard({ cam, rec, videoRef, stageRef, now }: {
           <div class="pointer-events-none absolute inset-0" aria-live="polite">
             {faces.map((f) => {
               const rect = mapBoxToView(f.box, det.frame!, view);
-              return <FaceBox key={f.track_id} face={f} rect={rect} labelInside={rect.top / unit < topReserve + 32} />;
+              return <FaceBox key={f.track_id} face={f} rect={rect} labelInside={rect.top / unit < topReserve + 32} door={door} />;
             })}
           </div>
         )}
@@ -154,16 +162,26 @@ function CameraCard({ cam, rec, videoRef, stageRef, now }: {
         {flash && <div class="absolute inset-0 bg-white/60" />}
 
         {live && (
-          <div class="absolute bottom-8 left-8 rounded-6 bg-[rgba(0,4,16,0.72)] px-8 py-3 text-11 font-medium tabular-nums">
+          <div class="live-stamp absolute left-8 rounded-6 bg-[rgba(0,4,16,0.72)] px-8 py-3 text-11 font-medium tabular-nums">
             {fmtStamp(now)}
           </div>
         )}
+        {live && (
+          // the door screen's way in for visitors who were not recognised (first visit: name and phone, then the homeowner approves)
+          <button type="button" data-testid="visitor-open" onClick={onVisitor}
+            class={`visitor-chip live-stamp absolute right-8 flex h-26 cursor-pointer items-center gap-6 rounded-6 px-10 text-11 font-semibold ${
+              faces.some((f) => f.status === "unknown" || f.status === "uncertain") ? "visitor-chip-alert" : ""}`}>
+            <Icon name="userPlus" size="0.9rem" strokeWidth={2.2} />
+            {faces.some((f) => f.status === "unknown" || f.status === "uncertain") ? "Not recognised? Visitor check-in" : "Visitor check-in"}
+          </button>
+        )}
+        <div class="door-overlay"><DoorPanel status={door} compact /></div>
       </div>
 
       <div class="mt-10 grid grid-cols-5 gap-10">
         <CtlButton icon="play" label="Start" onClick={cam.start} disabled={cam.state.status === "live" || cam.state.status === "starting"} />
         <CtlButton icon="square" label="Stop" onClick={cam.stop} disabled={!live} danger />
-        <CtlButton icon="refreshCw" label="Refresh" onClick={cam.start} />
+        <CtlButton icon="refreshCw" label="Refresh" onClick={cam.start} disabled={cam.state.status === "starting"} />
         <CtlButton icon="scan" label="Full Screen" onClick={fullscreen} disabled={!live} />
         <CtlButton icon="camera" label="Capture" onClick={capture} disabled={!live} title="Save the current frame to your computer" />
       </div>
@@ -185,9 +203,10 @@ function LiveChip({ status }: { status: string }) {
   );
 }
 
-function FaceBox({ face, rect, labelInside }: { face: FaceDto; rect: { left: number; top: number; width: number; height: number }; labelInside: boolean }) {
+function FaceBox({ face, rect, labelInside, door }: { face: FaceDto; rect: { left: number; top: number; width: number; height: number }; labelInside: boolean; door: DoorStatus }) {
   const s = faceStyle(face);
-  const outcome = face.last_decision?.outcome;
+  // the door, as the backend reports it: never ALLOW / DENY / HOLD, and never "open" before the backend unlocked it
+  const chip = faceDoorChip(face, door.door, door.pendingIds);
   return (
     <div
       class={`face-box face-${s.tone} absolute`}
@@ -195,13 +214,13 @@ function FaceBox({ face, rect, labelInside }: { face: FaceDto; rect: { left: num
       data-status={face.status}
     >
       <div class={`face-label absolute ${labelInside ? "top-4" : "-top-28"} left-1/2 flex -translate-x-1/2 items-center gap-5 rounded-6 px-8 py-3 text-11 font-semibold whitespace-nowrap`}>
-        {s.label}
+        {face.status === "unknown" ? UNKNOWN_LABEL : s.label}
         {face.status === "recognized" && <Icon name="check" size="0.75rem" strokeWidth={3} />}
         {face.status === "unknown" && <Icon name="triangleAlert" size="0.75rem" strokeWidth={2.6} />}
       </div>
-      {(outcome || face.similarity !== null) && (
+      {(chip || face.similarity !== null) && (
         <div class="absolute -bottom-20 left-1/2 flex -translate-x-1/2 gap-4 text-9 font-semibold whitespace-nowrap">
-          {outcome && <span class={`decision-chip decision-${outcome.toLowerCase()} rounded-4 px-5 py-1`}>{outcome}</span>}
+          {chip && <span class={`door-chip door-chip-${chip.tone} rounded-4 px-5 py-1`} data-testid="face-door">{chip.text}</span>}
           {face.similarity !== null && (
             <span class="rounded-4 bg-[rgba(0,4,16,0.7)] px-5 py-1 text-(color:--text-muted)" title="Cosine similarity from the ArcFace model">
               sim {face.similarity.toFixed(2)}
@@ -238,7 +257,7 @@ function visionBannerText(rec: ReturnType<typeof useRecognition>): { text: strin
     // A page opened from disk has origin "null"; the backend rejects it on purpose (other sites' sandboxed
     // iframes also send "null"). The backend serves this app itself, so point the user there.
     return { text: "This file was opened from disk, so it cannot connect to the backend. Start the backend and open http://127.0.0.1:8000/#/live-monitoring", tone: "bad" };
-  if (rec.link === "offline") return { text: "Recognition backend offline: start it with  python -m uvicorn app.main:app  (retrying…)", tone: "bad" };
+  if (rec.link === "offline") return { text: "Recognition backend offline: start it with start-windows.bat (retrying automatically…)", tone: "bad" };
   if (rec.vision && !rec.vision.ready) return { text: `Face recognition unavailable: ${rec.vision.reason ?? "unknown reason"}`, tone: "bad" };
   if (rec.link === "ready" && rec.enrolledFaces === 0) return { text: "No family members enrolled yet: every face will be treated as unknown.", tone: "hold" };
   return null;
@@ -365,21 +384,21 @@ function SecurityStatusCard({ reachable, monitoring, notMonitoringReason, threat
   monitoring: boolean;
   notMonitoringReason: string;
   threats: number;
-  hold: EventDto | null;
+  hold: boolean;
   door: string | null;
 }) {
   const offline = reachable === false;
   const alert = threats > 0;
   // "Secure" is only claimed while the camera is live AND real face recognition is running.
   const blind = offline || !monitoring;
-  const state = alert ? "Alert" : offline ? "Unknown" : hold ? "On Hold" : blind ? "Not Monitoring" : "Secure";
+  const state = alert ? "Alert" : offline ? "Unknown" : hold ? "Waiting" : blind ? "Not Monitoring" : "Secure";
   const color = alert ? "text-bad" : blind || hold ? "text-hold" : "text-ok text-glow-green";
   const detail = offline
     ? "Backend unreachable"
     : alert
       ? `${threats} unknown person alert${threats > 1 ? "s" : ""} (10 min)`
       : hold
-        ? "Access decision on HOLD"
+        ? "Waiting for administrator approval"
         : blind
           ? notMonitoringReason
           : "No suspicious activity";
@@ -418,13 +437,17 @@ function AlertCard({ event, reachable }: { event: EventDto | null; reachable: bo
       <CardTitle icon="triangleAlert" tone={event ? "text-bad" : "text-[#9fd0ff]"}>Suspicious Activity Alert</CardTitle>
       {event ? (
         <div class="mt-6 flex min-h-0 flex-1 items-center gap-12">
-          <div class="h-52 w-52 shrink-0 overflow-hidden rounded-8 border border-[rgba(255,61,94,0.6)] bg-[#01040f]">
-            {event.has_snapshot && imgOk ? (
-              <AuthedImg src={api.snapshotUrl(event.id)} alt="Snapshot of the unknown person" class="h-full w-full object-cover" onError={() => setImgOk(false)} />
-            ) : (
-              <div class="grid h-full place-items-center text-9 text-(color:--text-muted)">No snapshot</div>
-            )}
-          </div>
+          {event.has_snapshot && imgOk ? (
+            // size set inline as well: the thumbnail must stay small even if the browser still has an older stylesheet
+            <button type="button" class="alert-thumb h-56 w-56 shrink-0 overflow-hidden rounded-8 border border-[rgba(255,61,94,0.6)]"
+              style={{ width: "3.5rem", height: "3.5rem", flex: "none", overflow: "hidden", padding: 0 }}
+              aria-label="View the full captured photo" data-testid="alert-thumb" onClick={() => setOpen(true)}>
+              <AuthedImg src={api.snapshotUrl(event.id)} alt="Snapshot of the unknown person" onError={() => setImgOk(false)}
+                style={{ display: "block", width: "100%", height: "100%", objectFit: "contain" }} />
+            </button>
+          ) : (
+            <div class="grid h-56 w-56 shrink-0 place-items-center rounded-8 border border-[rgba(255,61,94,0.6)] bg-[#01040f] text-9 text-(color:--text-muted)">No snapshot</div>
+          )}
           <div class="min-w-0 flex-1">
             <div class="text-12 font-semibold whitespace-nowrap text-bad">Unknown Person Detected</div>
             <div class="mt-3 text-10 text-(color:--text-muted)">
@@ -438,7 +461,7 @@ function AlertCard({ event, reachable }: { event: EventDto | null; reachable: bo
       ) : (
         <p class="m-0 mt-12 text-12 text-(color:--text-muted)">{reachable === false ? "Backend offline: alerts unavailable." : "No unknown persons detected."}</p>
       )}
-      {open && event && <AlertDetails event={event} onClose={() => setOpen(false)} />}
+      {open && event && <Portal><AlertDetails event={event} onClose={() => setOpen(false)} /></Portal>}
     </Card>
   );
 }
@@ -451,15 +474,21 @@ function AlertDetails({ event, onClose }: { event: EventDto; onClose: () => void
   }, []);
   const d = (event.data ?? {}) as Record<string, unknown>;
   return (
-    <div class="fixed inset-0 z-50 grid place-items-center bg-[rgba(0,2,13,0.7)]" onClick={onClose}>
-      <div role="dialog" aria-label="Alert details" class="menu pop w-420 rounded-12 p-16" onClick={(e) => e.stopPropagation()}>
+    <div class="fixed inset-0 z-50 grid place-items-center overflow-y-auto bg-[rgba(0,2,13,0.7)] p-16" onClick={onClose}>
+      <div role="dialog" aria-modal="true" aria-label="Alert details" data-testid="alert-details"
+        class="menu pop w-560 max-w-[calc(100vw-2rem)] rounded-12 p-16" onClick={(e) => e.stopPropagation()}>
         <div class="flex items-center justify-between">
           <h3 class="m-0 text-15 font-semibold text-bad">Unknown Person Detected</h3>
           <button type="button" aria-label="Close" class="cursor-pointer border-0 bg-transparent p-2" onClick={onClose}>
             <Icon name="x" size="1.125rem" />
           </button>
         </div>
-        {event.has_snapshot && <AuthedImg src={api.snapshotUrl(event.id)} alt="Snapshot" class="mt-10 max-h-240 w-full rounded-8 object-contain" />}
+        {event.has_snapshot && (
+          <div class="mt-10 rounded-8 bg-[#01040f] p-4" data-testid="alert-photo">
+            <AuthedImg src={api.snapshotUrl(event.id)} alt="Captured photo of the unknown person" class="alert-photo rounded-6"
+              style={{ display: "block", maxWidth: "100%", maxHeight: "min(48vh, 28rem)", margin: "0 auto", objectFit: "contain" }} />
+          </div>
+        )}
         <dl class="mt-10 grid grid-cols-[auto_1fr] gap-x-12 gap-y-4 text-12">
           <dt class="text-(color:--text-muted)">Time</dt>
           <dd class="m-0">{fmtStamp(event.created_at * 1000)}</dd>

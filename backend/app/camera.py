@@ -11,13 +11,32 @@ import uuid
 from pathlib import Path
 from typing import Callable
 
-from .access.engine import AccessEngine, FaceStatus, Observation
+from .access.engine import AccessEngine, FaceStatus, Observation, subject
 from .events import EventLog
-from .vision.matcher import Gallery
+from .vision.matcher import Gallery, InvalidEmbedding
 from .vision.tracker import IouTracker
 from .access.liveness import landmarks
+from .guests.store import get_guest
 
 log = logging.getLogger("shs.camera")
+
+# Two good-quality frames of the same face score far above this (measured with the real models: 0.48 even with heavy
+# blur, usually above 0.7); two different people stay far below (at most 0.21).
+SAME_FACE_MIN = 0.30
+
+
+def _cos(a: list[float], b: list[float]) -> float:
+    return sum(x * y for x, y in zip(a, b))
+
+
+def _swapped(prev: tuple, obs: Observation, emb: list[float], uncertain: float) -> bool:
+    """True when this clear frame shows a different person than the track's previous clear frame: the two faces are
+    unlike each other AND they do not both point clearly (at least 'uncertain') at the same enrolled identity."""
+    p_obs, p_emb = prev
+    if _cos(p_emb, emb) >= SAME_FACE_MIN:
+        return False
+    same_id = subject(p_obs) is not None and subject(p_obs) == subject(obs) and min(p_obs.similarity, obs.similarity) >= uncertain
+    return not same_id
 
 
 class CameraService:
@@ -31,7 +50,8 @@ class CameraService:
         self.snapshots_dir = snapshots_dir
         self.clock = clock
         self.active: dict[str, "CameraSession"] = {}
-        self.latest: dict[str, tuple[float, bytes]] = {}  # newest JPEG per camera, for the authenticated MJPEG view
+        self.latest: dict[str, tuple[float, bytes]] = {}
+        self.monitor = None  # SecurityMonitor, set by create_app  # newest JPEG per camera, for the authenticated MJPEG view
 
     def latest_frame(self, camera_id: str, max_age_s: float = 5.0) -> tuple[float, bytes] | None:
         """The newest frame if the camera is still live; None for a stopped or stale camera."""
@@ -79,6 +99,8 @@ class CameraSession:
         self.svc.active.pop(self.session_id, None)
         self.svc.events.emit("camera_disconnected", "warning", f"{self.camera_id} disconnected: {reason}", camera_id=self.camera_id,
                              data={"session": self.session_id, "frames": self.frames})
+        if self.svc.monitor is not None:
+            self.svc.monitor.on_close(self.camera_id, self.session_id)
 
     def process(self, seq: int, jpeg: bytes) -> dict:
         svc = self.svc
@@ -87,6 +109,8 @@ class CameraSession:
         now = svc.clock()
         self.last_frame_at = now
         svc.latest[self.camera_id] = (now, jpeg)
+        if svc.monitor is not None:  # tamper indicators from the frame itself; observation only, never a decision
+            svc.monitor.on_frame(self.camera_id, self.session_id, jpeg)
         analyzer, reason = svc.analyzer_state()
         if analyzer is None:
             return {"type": "detections", "seq": seq, "vision": {"ready": False, "reason": reason}, "faces": [], "latency_ms": 0}
@@ -98,11 +122,25 @@ class CameraSession:
 
         faces_out = []
         for face, track in zip(analysis.faces, tracks):
+            m = None
             if face.embedding is not None:
-                m = svc.gallery.match(face.embedding)
-                obs = Observation(now, m.member_id, m.similarity, m.second_similarity, True, landmarks=landmarks(face.kps))
+                try:
+                    m = svc.gallery.match(face.embedding)
+                except InvalidEmbedding:  # never treated as "unknown person": the frame simply does not count
+                    log.warning("frame %s: face embedding unusable, frame ignored", seq)
+            if m is not None:
+                obs = Observation(now, m.member_id, m.similarity, m.second_similarity, True, landmarks=landmarks(face.kps), guest_id=m.guest_id)
+            elif face.embedding is not None:
+                obs = Observation(now, None, -1.0, -1.0, False, "face could not be compared")
             else:
                 obs = Observation(now, None, -1.0, -1.0, False, face.quality_reason)
+            if obs.quality_ok:
+                prev = track.state.get("last_good")
+                if prev is not None and _swapped(prev, obs, face.embedding, svc.engine.policy.uncertain_threshold):
+                    # not the face this track followed (people swapped places): start over, nothing carries over
+                    svc.engine.forget_track(self.camera_id, track.id)
+                    track = self.tracker.restart(track, now)
+                track.state["last_good"] = (obs, face.embedding)
             track.history.append(obs)
 
             if not track.state.get("detected_event"):
@@ -115,18 +153,23 @@ class CameraSession:
                 track.state["last_decision"] = decision.to_dict()
             self._status_events(track, assessment, analysis, face)
 
-            member = None
+            member = guest = None
             if assessment.status is FaceStatus.RECOGNIZED and assessment.member_id is not None:
                 row = svc.db.get_member(assessment.member_id)
                 if row:
                     member = {"id": row["id"], "name": row["name"], "relation": row["relation"]}
+            if assessment.status is FaceStatus.RECOGNIZED and assessment.guest_id is not None:
+                g = get_guest(svc.db, assessment.guest_id)
+                if g:
+                    guest = {"id": g["id"], "name": g["name"]}  # returning guest; the decision says whether they may enter
             faces_out.append({
                 "track_id": track.id,
                 "box": list(face.box),
                 "status": assessment.status.value,
                 "reason": assessment.reason,
                 "member": member,
-                "similarity": round(obs.similarity, 3) if obs.quality_ok and obs.member_id is not None else None,
+                "guest": guest,
+                "similarity": round(obs.similarity, 3) if obs.quality_ok and (obs.member_id is not None or obs.guest_id is not None) else None,
                 "det_score": round(face.det_score, 3),
                 "quality": {"ok": face.quality_ok, "reason": face.quality_reason},
                 "decision": decision.to_dict() if decision is not None else None,
@@ -144,12 +187,17 @@ class CameraSession:
 
     def _status_events(self, track, assessment, analysis, face) -> None:
         svc, st = self.svc, assessment.status
-        key = f"status_event:{st.value}:{assessment.member_id}"
+        key = f"status_event:{st.value}:{assessment.member_id}:{assessment.guest_id}"
         if st is FaceStatus.ANALYZING or track.state.get(key):
             return
         track.state[key] = True
         data = {"track_id": track.id, "similarity": assessment.similarity, "reason": assessment.reason}
-        if st is FaceStatus.RECOGNIZED:
+        if st is FaceStatus.RECOGNIZED and assessment.guest_id is not None:
+            g = get_guest(svc.db, assessment.guest_id)
+            name = g["name"] if g else f"guest #{assessment.guest_id}"
+            svc.events.emit("guest", "info", f"Returning guest recognized: {name}", camera_id=self.camera_id,
+                            data={**data, "guest_id": assessment.guest_id, "guest_name": name, "step": "recognized"})
+        elif st is FaceStatus.RECOGNIZED:
             row = svc.db.get_member(assessment.member_id) if assessment.member_id else None
             name = row["name"] if row else f"member #{assessment.member_id}"
             svc.events.emit("member_recognized", "info", f"Recognized: {name}", camera_id=self.camera_id,

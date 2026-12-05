@@ -1,7 +1,7 @@
 """Homeowner preferences for alerts and the camera (Page 6 Settings), persisted in the `settings` table.
 
 None of these change access decisions. Alert preferences only decide which recorded events also send a
-WhatsApp/SMS message; every event is still recorded and shown in the app. The camera frame rate only sets how
+SMS / email message; every event is still recorded and shown in the app. The camera frame rate only sets how
 often the browser sends frames for recognition. AccessEngine still makes every ALLOW / DENY / HOLD decision.
 """
 
@@ -14,26 +14,43 @@ from typing import Generic, TypeVar
 from .access.settings import SettingsError
 from .db import Database
 
-ALERT_LEVELS = ("off", "high", "medium")  # security_alert findings sent: none, high only, medium and high
+ALERT_LEVELS = ("off", "high", "medium")
+METHODS = ("sms", "none", "email", "both")  # the SMS backup: "sms" on, "none" off. Email was removed: old "email" = off, old "both" = on
 COOLDOWN_MIN_S, COOLDOWN_MAX_S = 30.0, 3600.0
 FRAME_RATE_MIN, FRAME_RATE_MAX = 1, 10
 
 
 @dataclass(frozen=True)
 class AlertPrefs:
+    alerts_enabled: bool = True  # main Security Alerts switch: off = no message for any event (all still recorded)
+    method: str = "sms"  # SMS backup (MSG91): "sms" on, "none" off
+    whatsapp: bool = True  # WhatsApp (your own account, linked device): the main channel
+    notify_repeated_failures: bool = True  # analysis finding: repeated failed attempts
     notify_unknown_person: bool = True
     notify_hold: bool = True
     notify_manual_override: bool = True
     security_alert_level: str = "high"
     cooldown_seconds: float = 120.0
+    # added with guest registration: each one only chooses whether a recorded event also sends a message
+    notify_guests: bool = True  # new visitor requests, phone verified (approval needed), approval/rejection, codes not delivered
+    notify_access_granted: bool = False  # AccessEngine ALLOW for a member or guest (off by default: every SMS costs money)
+    notify_access_denied: bool = True  # AccessEngine DENY for a known member or guest (deactivated, schedule, expired, revoked)
+    notify_tampering: bool = True  # camera disconnected, covered or frozen; untrusted text in view
+    notify_system: bool = True  # important failures: recognition unavailable, repeated wrong admin tokens, restore staged
 
     def to_dict(self) -> dict:
         return asdict(self)
 
     def validated(self) -> "AlertPrefs":
-        for name in ("notify_unknown_person", "notify_hold", "notify_manual_override"):
+        for name in ("alerts_enabled", "notify_repeated_failures", "notify_unknown_person", "notify_hold", "notify_manual_override",
+                     "notify_guests", "notify_access_granted", "notify_access_denied", "notify_tampering", "notify_system", "whatsapp"):
             if not isinstance(getattr(self, name), bool):
                 raise SettingsError(f"{name} must be true or false")
+        if self.method not in METHODS:
+            raise SettingsError("method must be sms or none")
+        legacy = {"email": "none", "both": "sms"}.get(self.method)
+        if legacy:
+            return replace(self, method=legacy).validated()
         if self.security_alert_level not in ALERT_LEVELS:
             raise SettingsError(f"security_alert_level must be one of {', '.join(ALERT_LEVELS)}")
         try:

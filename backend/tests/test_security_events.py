@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 
 from app.access.engine import Observation
 from app.main import create_app
-from conftest import Clock, FakeAnalyzer
+from conftest import Clock, FakeAnalyzer, remote
 
 ADMIN = {"Authorization": "Bearer test-admin-token"}
 SECURITY_DIR = Path(__file__).resolve().parent.parent / "app" / "security"
@@ -98,26 +98,26 @@ def test_categories_and_member_filter(app, client, clock):
     d = Driver(app, clock)
     rohan = member(app)
     assert d.member(rohan["id"]).outcome.value == "ALLOW"
-    assert d.unknown().outcome.value == "DENY"
+    assert d.unknown().outcome.value == "HOLD"  # unknown visitor: waits for the homeowner
     assert d.uncertain(rohan["id"]).outcome.value == "HOLD"
 
     access = events(client, category="access")["items"]
-    assert [e["data"]["outcome"] for e in access] == ["HOLD", "DENY", "ALLOW"]
+    assert [e["data"]["outcome"] for e in access] == ["HOLD", "HOLD", "ALLOW"]
     assert access[0]["hold_state"] == "pending"
 
     suspicious = events(client, category="suspicious")["items"]
-    assert any(e["type"] == "access_decision" and e["data"]["outcome"] == "DENY" for e in suspicious)
+    assert any(e["type"] == "access_decision" and e["data"]["outcome"] == "HOLD" and e["data"]["member_id"] is None for e in suspicious)
     assert not any(e["type"] == "access_decision" and e["data"]["outcome"] == "ALLOW" for e in suspicious)
 
     mine = events(client, category="access", member=str(rohan["id"]))["items"]
     assert {e["data"]["outcome"] for e in mine} == {"ALLOW", "HOLD"}
     unknown = events(client, category="access", member="unknown")["items"]
-    assert [e["data"]["outcome"] for e in unknown] == ["DENY"]
+    assert [e["data"]["outcome"] for e in unknown] == ["HOLD"]
 
-    # alerts: HOLD (warning) and unknown DENY (critical), but not the ALLOW
+    # alerts: the uncertain HOLD (warning) and the unknown visitor's request (critical), but not the ALLOW
     alerts = events(client, category="alerts")["items"]
-    outcomes = {e["data"]["outcome"] for e in alerts if e["type"] == "access_decision"}
-    assert outcomes == {"HOLD", "DENY"}
+    sev = sorted(e["severity"] for e in alerts if e["type"] == "access_decision")
+    assert {e["data"]["outcome"] for e in alerts if e["type"] == "access_decision"} == {"HOLD"} and sev == ["critical", "warning"]
 
     # per-track camera chatter is not part of the feed
     assert not any(e["type"] in ("face_detected", "member_recognized") for e in events(client, page_size=100)["items"])
@@ -133,7 +133,7 @@ def test_notification_history_links_to_the_alert(app, client, clock):
             break
         time.sleep(0.05)
     assert notes and notes[0]["type"] == "notification_not_configured"  # never silently dropped
-    assert notes[0]["for_message"] == "Unknown person detected"
+    assert notes[0]["for_message"].startswith("HOLD: unknown person")  # the alert is AccessEngine's approval request
 
 
 def test_pagination_range_and_validation(app, client, clock):
@@ -160,7 +160,7 @@ def test_summary_counts_match_access_stats(app, client, clock):
     rohan = member(app)
     d.member(rohan["id"]); d.unknown(); d.uncertain(rohan["id"])
     s = client.get("/api/security/summary", params={"range": "24h"}).json()
-    assert (s["total"], s["authorized"], s["suspicious"], s["hold"], s["denied"], s["pending_holds"]) == (3, 1, 1, 1, 0, 1)
+    assert (s["total"], s["authorized"], s["suspicious"], s["hold"], s["denied"], s["pending_holds"]) == (3, 1, 1, 1, 0, 2)
     old = client.get("/api/access/stats", params={"range": "today"}).json()
     assert old["total"] == 3 and old["authorized"] == 1
 
@@ -186,7 +186,7 @@ def test_hold_resolution_shows_in_detail_chain(app, client, clock):
     hold_event = events(client, category="access")["items"][0]
     assert hold_event["decision_id"] == hold.id
 
-    assert client.post(f"/api/access/holds/{hold.id}/resolve", json={"action": "ALLOW"}).status_code == 401  # admin only
+    assert remote(client).post(f"/api/access/holds/{hold.id}/resolve", json={"action": "ALLOW"}).status_code == 401  # admin only
     r = client.post(f"/api/access/holds/{hold.id}/resolve", json={"action": "ALLOW"}, headers=ADMIN)
     assert r.status_code == 200 and r.json()["kind"] == "MANUAL"
 
@@ -199,13 +199,13 @@ def test_hold_resolution_shows_in_detail_chain(app, client, clock):
 
 def test_unknown_person_detail_links_decision_and_finding(app, client, clock):
     d = Driver(app, clock)
-    for _ in range(3):
+    for _ in range(3):  # three separate visits (each its own approval request)
         d.unknown()
-        clock.advance(20)
+        clock.advance(40)
     cam = events(client, category="suspicious", page_size=50)["items"]
     unknown_event = next(e for e in cam if e["type"] == "unknown_person")
     det = client.get(f"/api/security/events/{unknown_event['id']}").json()
-    assert det["decision"]["outcome"] == "DENY"
+    assert det["decision"]["outcome"] == "HOLD"
     assert any(f["kind"] == "repeated_denied" for f in det["findings"])
 
 
@@ -220,7 +220,7 @@ def test_repeated_failed_attempts_flagged_once_and_explained(app, client, clock)
     assert a["advisory_only"] is True and a["threat_level"] == "high"
     f = a["findings"][0]
     assert f["kind"] == "repeated_denied" and f["count"] == 4
-    assert "4 access attempts by unrecognised faces were denied" in f["explanation"]
+    assert "4 access attempts by unrecognised faces were not let in" in f["explanation"]
     assert "below the 0.35" in f["explanation"] and f["recommendation"]
     assert len(f["evidence_events"]) == 4
     opened = client.get(f"/api/security/events/{f['evidence_events'][0]}").json()
@@ -282,11 +282,11 @@ def test_denied_registered_member_explained(app, client, clock):
 def test_high_alert_is_sent_to_homeowner(make_settings, clock):
     sent = []
 
-    def transport(url, form, auth):
-        sent.append(form["Body"])
-        return 201, "{}"
+    def transport(url, body, headers):
+        sent.append(body["recipients"][0]["alert"])
+        return 200, '{"type": "success", "message": "1"}'
 
-    s = make_settings(twilio_account_sid="AC1", twilio_auth_token="t", twilio_whatsapp_from="+1000", homeowner_phone="+1999")
+    s = make_settings(msg91_authkey="key12345678", msg91_template_id="tmpl123456", homeowner_phone="+919999999999")
     app = build(s, clock, transport)
     with TestClient(app):
         d = Driver(app, clock)
@@ -295,10 +295,10 @@ def test_high_alert_is_sent_to_homeowner(make_settings, clock):
             clock.advance(30)
         app.state.notifier.drain()
         for _ in range(40):
-            if any("Repeated failed access attempts" in b for b in sent):
+            if "Repeated failed attempts" in sent:
                 break
             time.sleep(0.05)
-    assert any("Repeated failed access attempts" in b for b in sent)
+    assert "Repeated failed attempts" in sent
 
 
 # ---------------------------------------------------------------- security boundary

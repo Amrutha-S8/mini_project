@@ -12,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import _RedactTokens, create_app
-from conftest import FakeAnalyzer, frame
+from conftest import FakeAnalyzer, frame, remote
 
 ADMIN = {"Authorization": "Bearer test-admin-token"}
 ORIGIN = {"origin": "http://127.0.0.1:8000"}
@@ -32,7 +32,7 @@ def ticket(c, cam="front-door"):
 
 def test_stream_needs_a_ticket_even_on_this_computer(app):
     with TestClient(app) as c:
-        assert c.post("/api/camera/stream-ticket").status_code == 401  # issuing needs the admin token
+        assert remote(c).post("/api/camera/stream-ticket").status_code == 401  # other devices need the admin token to get one
         assert c.get("/api/camera/front-door/stream.mjpg").status_code == 401  # TestClient counts as loopback
         assert c.get("/api/camera/front-door/stream.mjpg?ticket=forged").status_code == 401
         t = ticket(c)

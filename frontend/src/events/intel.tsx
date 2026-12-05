@@ -88,7 +88,7 @@ export function InvestigationPanel({ inv, fingerprint, eventId, onOpen, onChange
     return (
       <div class="mt-8 flex flex-wrap items-center gap-8 text-10" data-testid="se-ai-none">
         <button type="button" class="am-btn am-btn-sm text-10" disabled={busy} onClick={start}><Icon name="sparkles" size="0.8rem" /> Investigate with AI</button>
-        <span class="text-(color:--text-muted)">Not investigated yet. Needs the admin token.</span>
+        <span class="text-(color:--text-muted)">Not investigated yet.</span>
       </div>
     );
   }

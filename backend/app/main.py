@@ -8,45 +8,70 @@ import hmac
 import ipaddress
 import os
 import logging
+import json
+import math
 import re
+import sqlite3
 import struct
 import threading
 import time
 from urllib.parse import urlparse
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from typing import Callable, List, Optional
 
 from datetime import datetime, timedelta
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Path, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import photos
+
+from . import pdf, photos, system_settings
 from .access.decision import Outcome
 from .access.door import VirtualDoor
 from .access.engine import AccessEngine, HoldError, OverrideError
 from .access.settings import AccessSettings, AccessSettingsStore, SettingsError
 from .camera import CameraService
+from .vision import pose
 from .streaming import BOUNDARY, StreamTickets, Viewers, mjpeg
 from .security import analytics, feed
 from .security.analysis import SecurityAnalyzer, attempt_counts
+from .security.monitor import SecurityMonitor
 from .config import Settings, load_settings
-from .db import Database, audit, member_photo_file
+from .db import SCHEMA_VERSION, Database, audit, member_photo_file
+from .envfile import update_env_file
 from .intel import llm as intel_llm
 from .intel.routes import register as register_intel
 from .intel.service import IntelService
 from .events import EventLog
-from .notify import Notifier, Transport, twilio_transport
-from .notify import twilio_signature as notify_signature
+from .notify import Notifier
+from .approvals import ApprovalError, ApprovalLinks
+from .providers import Transport, msg91_transport
+from .tunnel import QuickTunnel, backend_port
+from .whatsapp import NoWhatsApp, WhatsAppBridge
 from .prefs import (ALERT_LEVELS, COOLDOWN_MAX_S, COOLDOWN_MIN_S, FRAME_RATE_MAX, FRAME_RATE_MIN, AlertPrefs, CameraPrefs,
                     PrefsStore, mask_phone)
-from .schemas import (AccessSettingsUpdate, AlertPrefsUpdate, CameraPrefsUpdate, HoldResolve, LockRequest, ManualUnlock, MemberCreate,
+from .schemas import (AccessSettingsUpdate, AlertPrefsUpdate, CameraPrefsUpdate, ApprovalAction, HoldResolve, LockRequest, ManualUnlock, MemberCreate,
                       MemberUpdate, Schedule, TestNotification)
 from .vision.matcher import Gallery
+from .guests.service import VisitorError, VisitorService
+from .guests.store import all_guest_embeddings, store_guest_faces
+
+
+class FrontendFiles(StaticFiles):
+    """The frontend build (index.html, assets/app.css, assets/main.js: fixed names). `no-cache` makes the browser ask
+    before reusing a stored copy (a cheap 304 when unchanged), so after an update it never mixes new code with an old
+    stylesheet."""
+
+    async def get_response(self, path, scope):
+        r = await super().get_response(path, scope)
+        r.headers.setdefault("Cache-Control", "no-cache")
+        return r
+
 
 log = logging.getLogger("shs")
 if not log.handlers:
@@ -76,6 +101,20 @@ class _RedactTokens(logging.Filter):
 
 for _name in ("uvicorn.error", "uvicorn.access"):
     logging.getLogger(_name).addFilter(_RedactTokens())
+
+
+def json_dumps(v) -> str:
+    return json.dumps(v, ensure_ascii=False, sort_keys=True)[:800]
+
+
+def websocket_library() -> Optional[str]:
+    """The package uvicorn uses for WebSockets ('websockets' or 'wsproto'), or None when neither is installed."""
+    import importlib.util  # noqa: PLC0415
+
+    for name in ("websockets", "wsproto"):
+        if importlib.util.find_spec(name) is not None:
+            return name
+    return None
 
 
 class BodyLimit:
@@ -148,6 +187,8 @@ def _schedule(s: Optional[Schedule]) -> Optional[dict]:
             raise HTTPException(422, f"schedule.{k} must be HH:MM")
     if d.get("days") is not None and any(x not in range(7) for x in d["days"]):
         raise HTTPException(422, "schedule.days must be 0..6 (Monday=0)")
+    if d.get("start") and d.get("start") == d.get("end"):
+        raise HTTPException(422, "schedule.start and schedule.end must differ (the window would be empty)")
     return d or None
 
 
@@ -166,36 +207,79 @@ class VisionState:
 def create_app(
     settings: Optional[Settings] = None,
     analyzer_factory: Optional[Callable[[Settings], tuple]] = None,
-    notifier_transport: Transport = twilio_transport,
+    notifier_transport: Transport = msg91_transport,
+    whatsapp_bridge=None,
+    tunnel=None,
     clock: Callable[[], float] = time.time,
     background: bool = True,
     llm_factory: Optional[Callable[[Settings], tuple]] = None,
 ) -> FastAPI:
     settings = settings or load_settings()
+    restored = system_settings.apply_pending_restore(settings.db_path, settings.db_path.parent, SCHEMA_VERSION)  # before opening it
     db = Database(settings.db_path)
+    settings = system_settings.load(db, settings)  # homeowner-edited thresholds, HOLD timeout, retention (validated)
     events = EventLog(db, clock=clock)
+    if restored:
+        log.warning(restored)
+        events.emit("system", "warning", restored)
     # .env values are the defaults; the homeowner's saved choices (Access Control Settings) override them.
     access_settings = AccessSettingsStore(db, AccessSettings(relock_seconds=settings.unlock_seconds))
     cur = access_settings.get()
     door = VirtualDoor(db, cur.relock_seconds, events=events, clock=clock, auto_relock=cur.auto_relock_enabled)
     engine = AccessEngine(db, door, settings.policy, events=events, clock=clock, settings=access_settings.get)
     gallery = Gallery()
-    gallery.load(db.all_embeddings())
+
+    def reload_gallery() -> None:
+        """Members' and registered guests' face embeddings (one search space for the camera)."""
+        bad = gallery.load(db.all_embeddings(), all_guest_embeddings(db))
+        if bad:  # damaged rows are never compared; the homeowner is told whose face data to register again
+            names = sorted({f"member #{i}" if k == "m" else f"guest #{i}" for k, i in bad})
+            log.warning("skipped %d unusable stored face embedding(s): %s", len(bad), ", ".join(names))
+            events.emit("system", "warning", f"Face data damaged for {', '.join(names)}: register the face again "
+                        f"({len(bad)} stored embedding(s) ignored)", data={"invalid_embeddings": len(bad)})
+
+    reload_gallery()
     vision = VisionState()
     # Settings page preferences. .env values are the defaults; saved choices override them. None of them decide access.
     alert_prefs = PrefsStore(db, "alerts.", AlertPrefs(cooldown_seconds=min(COOLDOWN_MAX_S, max(COOLDOWN_MIN_S, settings.notify_cooldown_s))))
     camera_prefs = PrefsStore(db, "camera.", CameraPrefs())
-    notifier = Notifier(settings, db, events, transport=notifier_transport, clock=clock, prefs=alert_prefs.get)
+    def homeowner() -> dict:
+        """Name and phone from the homeowner profile (Settings); the .env value is the fallback for older installs."""
+        saved = db.get_settings()
+        return {"name": saved.get("profile.name") or "", "phone": saved.get("profile.phone") or settings.homeowner_phone or ""}
+
+    # WhatsApp through the homeowner's own account (linked device, backend/whatsapp_bridge); tests pass a test double
+    if whatsapp_bridge is not None:
+        whatsapp = whatsapp_bridge
+    elif settings.whatsapp_enabled:
+        whatsapp = WhatsAppBridge(settings.data_dir, node=settings.whatsapp_node, chrome=settings.whatsapp_chrome)
+    else:
+        whatsapp = NoWhatsApp()
+    # public https address for the approval links: a Cloudflare quick tunnel (SHS_TUNNEL=quick) unless SHS_PUBLIC_BASE_URL is set
+    if tunnel is None and settings.tunnel == "quick" and not settings.public_base_url:
+        tunnel = QuickTunnel(*backend_port())
+    approvals = ApprovalLinks(db, settings.data_dir, clock=clock)
+    notifier = Notifier(settings, db, events, transport=notifier_transport, clock=clock, prefs=alert_prefs.get, recipient=homeowner,
+                        whatsapp=whatsapp, approvals=approvals)
     events.add_listener(notifier.on_event)
     # advisory only: reads recorded decisions/events and logs security_alert events; it has no access to the door
     analyzer = SecurityAnalyzer(db, events, settings.policy, clock=clock)
     events.add_listener(analyzer.on_event)
     # AI Security Intelligence: explains findings with retrieved knowledge and an optional language model. Advisory only:
     # its tools read through a read-only SQLite connection and it has no reference to AccessEngine or the door.
-    llm, llm_reason = (llm_factory or intel_llm.from_settings)(settings)
+    make_llm = llm_factory or intel_llm.from_settings
+    llm, llm_reason = make_llm(settings)
     intel = IntelService(settings, db, events, notifier, llm=llm, llm_reason=llm_reason, clock=clock)
     events.add_listener(intel.on_event)
+    from .vision.tracker import continue_track_ids_after
+
+    continue_track_ids_after(db.one("SELECT MAX(track_id) AS n FROM access_decisions")["n"] or 0)
     camera = CameraService(vision, gallery, engine, events, db, settings.snapshots_dir, clock=clock)
+    # visitor requests and guests: homeowner approval, consent (no one-time codes). It hands evidence to AccessEngine,
+    # which decides; it has no reference to the door.
+    visitors = VisitorService(settings, db, events, notifier, engine, reload_gallery, clock=clock)
+    monitor = SecurityMonitor(events, clock=clock)  # tampering and untrusted-context indicators; no access to the door
+    camera.monitor = monitor
 
     def load_vision():
         if analyzer_factory is not None:
@@ -213,6 +297,37 @@ def create_app(
             log.info("face recognition ready (%s), %d enrolled face(s)",
                      "TEST DOUBLE" if getattr(analyzer, "is_test_double", False) else f"models: {settings.models_dir}",
                      len(gallery))
+            enroll_pending(analyzer)
+
+    def enroll_pending(analyzer) -> None:
+        """Photos saved while face recognition was unavailable are enrolled as soon as it runs: same analyzer, same
+        quality rules as an upload. A member counts as enrolled only after the embedding is stored."""
+        from .vision.runtime import enrol_quality
+
+        rows = db.query("SELECT m.id, m.name FROM members m WHERE m.photo IS NOT NULL "
+                        "AND NOT EXISTS (SELECT 1 FROM face_embeddings f WHERE f.member_id = m.id)")
+        done = 0
+        for m in rows:
+            path = photos.resolve(settings.photos_dir, member_photo_file(db, m["id"]))
+            if path is None:
+                continue
+            try:
+                faces = analyzer.analyze(path.read_bytes()).faces
+            except Exception as e:  # noqa: BLE001 - one bad photo must not stop the others
+                db.set_enroll_error(m["id"], f"photo not enrolled: {e}")
+                continue
+            face = faces[0] if len(faces) == 1 else None
+            err = (f"expected exactly one face, found {len(faces)}" if face is None else enrol_quality(face, settings.min_sharpness))
+            if err:
+                db.set_enroll_error(m["id"], f"photo not enrolled: {err}")
+                continue
+            db.add_face(m["id"], face.embedding, face.det_score, "profile", replace_source=True)
+            db.set_enroll_error(m["id"], None)
+            events.emit("enrollment", "info", f"Saved photo enrolled for {m['name']} now that face recognition runs", member_id=m["id"])
+            done += 1
+        if done:
+            reload_gallery()
+            log.info("enrolled %d saved photo(s) that were waiting for face recognition", done)
 
     def cleanup_snapshots():
         cutoff = time.time() - settings.snapshot_retention_days * 86400
@@ -224,9 +339,14 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         dist_ok = (settings.frontend_dist / "index.html").is_file()
+        ws_lib = websocket_library()
+        if ws_lib is None:
+            # uvicorn then answers every WebSocket with 404: every page shows "Backend offline" for live updates
+            log.error("no WebSocket support: install it with  pip install websockets==15.0.1  (see requirements.txt), "
+                      "then restart. Live updates and the camera will not connect until then.")
         log.info("database: %s", settings.db_path)
         log.info("frontend: %s", f"serving {settings.frontend_dist}" if dist_ok else f"NOT FOUND at {settings.frontend_dist} (API only)")
-        log.info("admin token: %s", "set" if settings.admin_token else "NOT SET (admin endpoints return 503; see .env.example)")
+        log.info("admin token: %s", "set" if settings.admin_token else "not set (changes only from this laptop; other devices are refused)")
         if settings.admin_token and len(settings.admin_token) < 24:
             log.warning("admin token is short (%d characters). Use: python -c \"import secrets; print(secrets.token_urlsafe(32))\"", len(settings.admin_token))
         log.info("allowed hosts: %s", ", ".join(settings.allowed_hosts))
@@ -241,6 +361,11 @@ def create_app(
         log.info("notifications: %s", ", ".join(k for k, v in ch.items() if v) or "not configured")
         log.info("loading face recognition models...")
         cleanup_snapshots()
+        if tunnel is not None:
+            await run_in_threadpool(tunnel.start)
+        if settings.whatsapp_enabled and getattr(whatsapp, "has_session", False):
+            # linked before: reconnect in the background (WhatsApp Web takes a while to open)
+            threading.Thread(target=whatsapp.start, name="whatsapp-start", daemon=True).start()
         notifier.start()
         intel.start()
         if background:
@@ -253,6 +378,9 @@ def create_app(
             task.cancel()
         notifier.stop()
         intel.stop()
+        await run_in_threadpool(whatsapp.stop)
+        if tunnel is not None:
+            await run_in_threadpool(tunnel.stop)
 
     async def _housekeeping():
         last_cleanup = time.time()
@@ -261,6 +389,7 @@ def create_app(
             try:
                 door.tick()
                 await run_in_threadpool(engine.expire_holds)
+                await run_in_threadpool(visitors.tick)
                 await run_in_threadpool(intel.tick)
                 if time.time() - last_cleanup > 3600:  # snapshot retention also applies to a long-running backend
                     last_cleanup = time.time()
@@ -272,19 +401,34 @@ def create_app(
     app = FastAPI(title="Smart Home Security API", version=API_VERSION, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.settings, app.state.db, app.state.events, app.state.door = settings, db, events, door
     app.state.engine, app.state.gallery, app.state.vision, app.state.notifier, app.state.camera = engine, gallery, vision, notifier, camera
+    app.state.reload_gallery = reload_gallery  # tests and maintenance code reload after changing stored faces
     app.state.load_vision = load_vision
     app.state.analyzer = analyzer
     app.state.intel = intel
+    app.state.visitors = visitors
+    app.state.whatsapp, app.state.approvals, app.state.tunnel = whatsapp, approvals, tunnel
     app.state.alert_prefs, app.state.camera_prefs = alert_prefs, camera_prefs
     app.add_middleware(
         CORSMiddleware, allow_origins=list(settings.allowed_origins), allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-        allow_headers=["Authorization", "Content-Type"],
+        allow_headers=["Authorization", "Content-Type", "X-Visitor-Token"],
     )
     # Bodies: one photo (5 MB) plus form overhead; the multi-photo enrolment route allows up to 10 photos.
     one_photo = settings.max_photo_bytes + 1_000_000
-    app.add_middleware(BodyLimit, limit=lambda path: one_photo * 10 if path.endswith("/faces") else one_photo)
+    app.add_middleware(BodyLimit, limit=lambda path: system_settings.MAX_BACKUP_BYTES + 1_000_000 if path == "/api/system/restore"
+                       else one_photo * 10 if path.endswith(("/faces", "/face-scan")) else one_photo)
     # Only answer to the expected Host names (DNS rebinding protection). Added last, so it runs first.
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(settings.allowed_hosts))
+    @app.exception_handler(sqlite3.DatabaseError)
+    async def _database_down(request: Request, exc: sqlite3.DatabaseError):
+        # a locked, damaged or missing database file: say so (503), instead of a bare 500 the page cannot explain
+        log.error("database error on %s %s: %s", request.method, request.url.path, exc)
+        return JSONResponse({"detail": "database unavailable"}, status_code=503)
+
+    @app.exception_handler(OverflowError)
+    async def _too_large(request: Request, exc: OverflowError):
+        # SQLite integers are 64 bit: an id beyond that is bad input, not a server error
+        return JSONResponse({"detail": "number out of range"}, status_code=422)
+
     throttle = TokenThrottle(clock)
     app.state.throttle = throttle
 
@@ -313,9 +457,41 @@ def create_app(
             log.warning("too many wrong admin tokens from %s: refusing tokens from it for %.0f s", host, throttle.window)
             events.emit("system", "warning", f"Too many wrong admin tokens from {host}; further tries are refused for 5 minutes")
 
+    def origin_allowed(conn, origin: Optional[str]) -> bool:
+        """SHS_ALLOWED_ORIGINS, or the backend's own address (the page it served itself, on whatever port or scheme).
+
+        The Host header has already passed TrustedHostMiddleware, and another web site cannot send this Origin, so
+        accepting it is as safe as the configured list. Without it, the app served on a port other than the ones in
+        SHS_ALLOWED_ORIGINS (for example when port 8000 is busy) could not open its own WebSocket or save changes.
+        """
+        if origin is None or origin in settings.allowed_origins:
+            return True
+        host = conn.headers.get("host")
+        scheme = {"ws": "http", "wss": "https"}.get(conn.url.scheme, conn.url.scheme)
+        return bool(host) and origin == f"{scheme}://{host}"
+
+    def local_changes_ok(conn) -> bool:
+        """A change from this laptop that needs no admin token (SHS_LOOPBACK_TRUSTED=1, the default).
+
+        Other web pages open in the same browser also connect from 127.0.0.1, and a plain HTML form can POST to
+        the backend without a CORS preflight. So a browser request must come from one of the app's own origins:
+        browsers always send Origin on POST/PUT/PATCH/DELETE, and Sec-Fetch-Site marks cross-site requests.
+        Programs on this laptop (curl, scripts) send neither header and are trusted like before for reads.
+        """
+        if not (_loopback(conn.client.host if conn.client else None) and not _via_public_address(conn)):
+            return False
+        if not origin_allowed(conn, conn.headers.get("origin")):
+            return False
+        return conn.headers.get("sec-fetch-site") != "cross-site"
+
     def require_admin(request: Request):
+        if local_changes_ok(request):  # this laptop: no token needed (a stale or wrong token in the tab is ignored)
+            if request.method != "GET":
+                who = "admin" if _token_ok(request.headers.get("authorization")) else "local"
+                audit(db, f"{who}@{_client(request)}", f"{request.method} {request.url.path}", clock=clock)
+            return
         if not settings.admin_token:
-            raise HTTPException(503, "admin endpoints disabled: set SHS_ADMIN_TOKEN in backend/.env")
+            raise HTTPException(503, "changes from other devices are disabled: set SHS_ADMIN_TOKEN in backend/.env")
         host, header = _client(request), request.headers.get("authorization")
         if throttle.blocked(host):
             raise HTTPException(429, "too many wrong admin tokens; try again in a few minutes")
@@ -331,7 +507,8 @@ def create_app(
     def _via_public_address(conn) -> bool:
         """A request that arrived through the public https address (e.g. a tunnel running on this laptop) comes from
         the internet even though the tunnel connects from 127.0.0.1: never treat it as this computer."""
-        if public_host and (conn.headers.get("host") or "").split(":")[0].lower() == public_host.lower():
+        host = (conn.headers.get("host") or "").split(":")[0].lower()
+        if public_host and host == public_host.lower() or host.endswith(".trycloudflare.com"):
             return True
         # a tunnel or reverse proxy on this laptop may rewrite Host; it still adds forwarding headers, a browser never does
         return any(conn.headers.get(h) for h in ("x-forwarded-for", "forwarded", "cf-connecting-ip", "x-real-ip", "true-client-ip"))
@@ -344,8 +521,7 @@ def create_app(
         raise HTTPException(401, "token required for remote clients")
 
     def ws_allowed(ws: WebSocket) -> bool:
-        origin = ws.headers.get("origin")
-        if origin is not None and origin not in settings.allowed_origins:
+        if not origin_allowed(ws, ws.headers.get("origin")):
             return False  # blocks cross-site WebSocket hijacking from other web pages
         host = ws.client.host if ws.client else None
         if _loopback(host) and not _via_public_address(ws):
@@ -360,8 +536,23 @@ def create_app(
 
     # ------------------------------------------------------------ system
     @app.get("/api/health")
-    def health():
-        return {"ok": True, "version": API_VERSION, "time": clock(), "token_for_reading": not settings.loopback_trusted}
+    def health(request: Request):
+        try:
+            db.one("SELECT COUNT(*) AS n FROM sqlite_master")  # reads the file itself (SELECT 1 never touches it)
+            database = True
+        except Exception:
+            log.exception("health: database check failed")
+            database = False
+        # ok = the backend process answers; database is reported separately so the page does not call a database
+        # problem "backend offline"
+        local = _loopback(request.client.host if request.client else None) and not _via_public_address(request)
+        analyzer, reason = vision()
+        return {"ok": True, "version": API_VERSION, "time": clock(), "database": database,
+                "token_for_reading": not settings.loopback_trusted, "token_for_changes": not local_changes_ok(request),
+                # can THIS client read? False = it needs (or sent a wrong) admin token: an authentication problem, not offline
+                "read_ok": local or _token_ok(request.headers.get("authorization")),
+                # dependent service, reported without making the backend "offline"; no paths or secrets
+                "recognition": {"ready": analyzer is not None, "reason": reason if analyzer is None else None}}
 
     @app.get("/api/system/status", dependencies=[Depends(require_reader)])
     def system_status():
@@ -394,9 +585,17 @@ def create_app(
         if len(analysis.faces) != 1:
             return None, f"expected exactly one face, found {len(analysis.faces)}"
         face = analysis.faces[0]
-        if not face.quality_ok or face.embedding is None:
-            return None, face.quality_reason or "face not clear enough"
+        reason = _enrol_reason(face)
+        if reason:
+            return None, reason
         return face, None
+
+    def _enrol_reason(face) -> Optional[str]:
+        """Faces that are SAVED must be better than what recognition accepts: they are the reference for every frame.
+        Same analyzer, same alignment and model as Live Monitoring; only the limits are stricter."""
+        from .vision.runtime import enrol_quality
+
+        return enrol_quality(face, settings.min_sharpness)
 
     async def _check_photo(data: bytes):
         """Validate a profile photo and, when face recognition is running, find its face *before* anything is saved.
@@ -436,7 +635,7 @@ def create_app(
             raise
         if old and old != name:
             photos.remove(settings.photos_dir, old)
-        gallery.load(db.all_embeddings())
+        reload_gallery()
         if face is not None:
             events.emit("enrollment", "info", f"Profile photo enrolled for {member['name']}", member_id=member["id"],
                         data={"det_score": round(face.det_score, 3)})
@@ -459,8 +658,128 @@ def create_app(
     def list_members():
         return {"items": db.list_members()}
 
+    # ------------------------------------------------------------ guided multi-angle face scan
+    SCAN_ANGLES = ("left", "right", "up", "down")  # plus the front photo, which becomes the profile photo
+    SCAN_REQUIRED = ("left", "right")  # up and down are optional: the scan can be finished after front, left, right
+
+    def _cosine(a: list[float], b: list[float]) -> float:
+        na, nb = math.sqrt(sum(x * x for x in a)), math.sqrt(sum(x * x for x in b))
+        return sum(x * y for x, y in zip(a, b)) / (na * nb) if na and nb else -1.0
+
+    async def _check_scan(front: bytes, angles: dict[str, bytes], member_id: Optional[int], guest_id: Optional[int] = None):
+        """Check a face scan (front, left, right; up and down when given) before anything is saved. Raises 4xx with the failing angle; returns (kind, front_face, faces).
+
+        Every image must show exactly one clear face, turned the way its angle says (checked from the landmarks), and
+        every angle must be the same person as the front photo. A scan that already matches ANOTHER member is refused.
+        """
+        analyzer, reason = vision()
+        if analyzer is None:
+            raise HTTPException(503, f"the face scan needs face recognition running: {reason}")
+        missing = [a for a in SCAN_REQUIRED if not angles.get(a)]
+        if missing:
+            raise HTTPException(422, f"face scan incomplete: missing {', '.join(missing)}")
+        given = [a for a in SCAN_ANGLES if angles.get(a)]
+        try:
+            kind = photos.validate(front, settings.max_photo_bytes)
+            for a in given:
+                photos.validate(angles[a], settings.max_photo_bytes)
+        except photos.PhotoError as e:
+            raise HTTPException(422, f"face scan: {e}")
+        front_face, err = await _one_face(analyzer, front)
+        if front_face is None:
+            raise HTTPException(422, f"front: {err}. Look straight at the camera.")
+        fp = pose.estimate(front_face.kps)
+        if fp is None or pose.classify(fp, None) != "front":
+            raise HTTPException(422, "front: the face is not looking straight at the camera")
+        faces = {}
+        for a in given:
+            face, err = await _one_face(analyzer, angles[a])
+            if face is None:
+                raise HTTPException(422, f"{a}: {err}")
+            p = pose.estimate(face.kps)
+            got = pose.classify(p, fp.pitch) if p else None
+            if got != a:
+                raise HTTPException(422, f"{a}: the head is not turned {a} ({'looks ' + got if got else 'between angles'})")
+            sim = _cosine(face.embedding, front_face.embedding)
+            if sim < settings.policy.uncertain_threshold:
+                raise HTTPException(422, f"{a}: this does not look like the same person as the front photo (similarity {sim:.2f})")
+            faces[a] = face
+        other = gallery.match(front_face.embedding)
+        if other.similarity >= settings.policy.match_threshold:
+            if other.member_id is not None and (guest_id is not None or other.member_id != member_id):
+                who = db.get_member(other.member_id)
+                raise HTTPException(409, f"this face is already enrolled as {who['name'] if who else 'another member'}; remove it there first")
+            if other.guest_id is not None and other.guest_id != guest_id:
+                raise HTTPException(409, "this face is already registered for another guest; the homeowner can delete that face data first")
+        return kind, front_face, faces
+
+    def _apply_scan(member: dict, front: bytes, kind: str, front_face, faces: dict) -> dict:
+        """Save the front photo as the profile photo and store the scanned angles; replaces any earlier scan."""
+        result = _apply_photo(member, front, kind, front_face, None)
+        got = [a for a in SCAN_ANGLES if a in faces]
+        db.replace_scan_faces(member["id"], [(a, faces[a].embedding, faces[a].det_score) for a in got])
+        reload_gallery()
+        events.emit("enrollment", "info", f"Face scan enrolled for {member['name']}: front, {', '.join(got)}",
+                    member_id=member["id"], data={"angles": ["front", *got]})
+        result["member"] = db.get_member(member["id"])
+        result["enrollment"]["angles"] = ["front", *got]
+        return result
+
+    @app.post("/api/enroll/scan-check", dependencies=[Depends(require_admin)])
+    async def scan_check(frame: UploadFile = File(...), target: str = Form(...), front_pitch: Optional[float] = Form(None)):
+        """One camera frame during the guided scan: is there one clear face, and is it turned towards `target`?
+
+        Nothing is stored and nothing reaches AccessEngine (the Live Monitoring camera socket is not used).
+        """
+        if target not in pose.POSES:
+            raise HTTPException(422, f"target must be one of {', '.join(pose.POSES)}")
+        if front_pitch is not None and not (math.isfinite(front_pitch) and -1.0 < front_pitch < 2.0):
+            raise HTTPException(422, "front_pitch out of range")
+        analyzer, reason = vision()
+        if analyzer is None:
+            raise HTTPException(503, f"the face scan needs face recognition running: {reason}")
+        data = await frame.read(settings.max_photo_bytes + 1)
+        try:
+            photos.validate(data, settings.max_photo_bytes)
+        except photos.PhotoError as e:
+            raise HTTPException(422, str(e))
+        try:
+            analysis = await run_in_threadpool(analyzer.analyze, data)
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        out = {"faces": len(analysis.faces), "ok": False, "pose": None, "yaw": None, "pitch": None,
+               "test_double": bool(getattr(analyzer, "is_test_double", False))}
+        if len(analysis.faces) != 1:
+            return {**out, "hint": "No face found: move into the oval" if not analysis.faces else "Only one person in front of the camera"}
+        face = analysis.faces[0]
+        p = pose.estimate(face.kps)
+        if p is None:
+            return {**out, "hint": "Face not clear: move closer and look at the camera"}
+        label = pose.classify(p, front_pitch)
+        out.update(pose=label, yaw=round(p.yaw, 3), pitch=round(p.pitch, 3))
+        bad = _enrol_reason(face)
+        if bad:
+            return {**out, "hint": f"Hold still: {bad}" if "blurry" in bad or "sharp" in bad else bad[0].upper() + bad[1:]}
+        return {**out, "ok": label == target, "hint": pose.hint(p, target, front_pitch)}
+
+    @app.put("/api/members/{member_id}/face-scan", dependencies=[Depends(require_admin)])
+    async def set_face_scan(member_id: int, front: UploadFile = File(...), left: UploadFile = File(...), right: UploadFile = File(...),
+                            up: Optional[UploadFile] = File(None), down: Optional[UploadFile] = File(None)):
+        """Replace the member's photo and face data with a guided face scan (front, left, right; up and down optional).
+        Nothing changes if any angle fails."""
+        member = db.get_member(member_id)
+        if not member:
+            raise HTTPException(404, "member not found")
+        lim = settings.max_photo_bytes + 1
+        front_b = await front.read(lim)
+        angles = {a: (await f.read(lim) if f is not None else b"") for a, f in (("left", left), ("right", right), ("up", up), ("down", down))}
+        kind, front_face, faces = await _check_scan(front_b, angles, member_id)
+        return _apply_scan(member, front_b, kind, front_face, faces)
+
     @app.post("/api/members/register", status_code=201, dependencies=[Depends(require_admin)])
-    async def register_member(name: str = Form(...), relation: str = Form("family"), photo: Optional[UploadFile] = File(None)):
+    async def register_member(name: str = Form(...), relation: str = Form("family"), photo: Optional[UploadFile] = File(None),
+                              scan_left: Optional[UploadFile] = File(None), scan_right: Optional[UploadFile] = File(None),
+                              scan_up: Optional[UploadFile] = File(None), scan_down: Optional[UploadFile] = File(None)):
         """Add Member form: details plus an optional photo, checked before the member is created.
 
         With face recognition running, a photo without exactly one usable face is rejected (422) and nothing is
@@ -468,7 +787,18 @@ def create_app(
         """
         name = _clean_text(name, "Full name", 80, True)
         relation = _clean_text(relation, "Relationship", 40, False) or "family"
-        data = await photo.read(settings.max_photo_bytes + 1) if photo is not None else b""
+        lim = settings.max_photo_bytes + 1
+        data = await photo.read(lim) if photo is not None else b""
+        scan_files = {"left": scan_left, "right": scan_right, "up": scan_up, "down": scan_down}
+        if any(f is not None for f in scan_files.values()):
+            # guided face scan: `photo` is the front view; all five are checked before the member is created
+            if not data:
+                raise HTTPException(422, "face scan incomplete: missing front")
+            angles = {a: (await f.read(lim) if f is not None else b"") for a, f in scan_files.items()}
+            kind, front_face, faces = await _check_scan(data, angles, None)
+            m = db.create_member(name, relation, None)
+            events.emit("enrollment", "info", f"Member registered: {m['name']}", member_id=m["id"])
+            return _apply_scan(m, data, kind, front_face, faces)
         checked = await _check_photo(data) if data else None
         m = db.create_member(name, relation, None)
         events.emit("enrollment", "info", f"Member registered: {m['name']}", member_id=m["id"])
@@ -491,9 +821,11 @@ def create_app(
             raise HTTPException(404, "member not found")
         old = member_photo_file(db, member_id)
         db.delete_faces_from(member_id, "profile")
+        for a in SCAN_ANGLES:  # the face scan's angles belong with the photo: the member must not stay recognisable
+            db.delete_faces_from(member_id, f"scan-{a}")
         db.set_photo(member_id, None, None)
         photos.remove(settings.photos_dir, old)
-        gallery.load(db.all_embeddings())
+        reload_gallery()
         events.emit("enrollment", "warning", f"Profile photo and its face data removed for {member['name']}", member_id=member_id)
         return db.get_member(member_id)
 
@@ -515,7 +847,7 @@ def create_app(
             raise HTTPException(422, f"photo not enrolled: {err}. Use a clear, front-facing photo with only one face.")
         db.add_face(member_id, face.embedding, face.det_score, "profile", replace_source=True)
         db.set_enroll_error(member_id, None)
-        gallery.load(db.all_embeddings())
+        reload_gallery()
         events.emit("enrollment", "info", f"Profile photo enrolled for {member['name']}", member_id=member_id)
         return {"member": db.get_member(member_id), "enrollment": {"enrolled": True, "reason": None, "det_score": round(face.det_score, 3)}}
 
@@ -528,7 +860,8 @@ def create_app(
 
     @app.post("/api/members", status_code=201, dependencies=[Depends(require_admin)])
     def create_member(body: MemberCreate):
-        m = db.create_member(body.name.strip(), body.relation.strip() or "family", _schedule(body.schedule))
+        m = db.create_member(_clean_text(body.name, "Full name", 80, True), _clean_text(body.relation, "Relationship", 40, False) or "family",
+                             _schedule(body.schedule))
         events.emit("enrollment", "info", f"Member registered: {m['name']}", member_id=m["id"])
         return m
 
@@ -544,9 +877,22 @@ def create_app(
         if not db.get_member(member_id):
             raise HTTPException(404, "member not found")
         fields = _dump(body)
+        if fields.get("name") is not None:
+            fields["name"] = _clean_text(fields["name"], "Full name", 80, True)
+        if fields.get("relation") is not None:
+            fields["relation"] = _clean_text(fields["relation"], "Relationship", 40, False) or "family"
         if "schedule" in fields:
             fields["schedule"] = _schedule(body.schedule)
-        return db.update_member(member_id, **fields)
+        m = db.update_member(member_id, **fields)
+        if fields:  # recorded, and pushed to open pages (the sidebar profile, member cards) over /ws/events
+            if "active" in fields and fields["active"] is not None:
+                what = "reactivated: can be let in again" if fields["active"] else "deactivated: is denied at the door"
+                events.emit("enrollment", "warning" if not fields["active"] else "info", f"Member {what} ({m['name']})", member_id=member_id,
+                            data={"changed": sorted(fields), "active": bool(fields["active"])})
+            else:
+                events.emit("enrollment", "info", f"Member details updated: {m['name']}", member_id=member_id,
+                            data={"changed": sorted(fields)})
+        return m
 
     @app.delete("/api/members/{member_id}", status_code=204, dependencies=[Depends(require_admin)])
     def delete_member(member_id: int):
@@ -554,7 +900,7 @@ def create_app(
         if not db.delete_member(member_id):
             raise HTTPException(404, "member not found")
         photos.remove(settings.photos_dir, photo)
-        gallery.load(db.all_embeddings())
+        reload_gallery()
         events.emit("enrollment", "warning", f"Member #{member_id} and their face data deleted", data={"member_id": member_id})
 
     @app.post("/api/members/{member_id}/faces", dependencies=[Depends(require_admin)])
@@ -582,7 +928,7 @@ def create_app(
                 continue
             fid = db.add_face(member_id, face.embedding, face.det_score, "upload")
             results.append({"file": f.filename, "enrolled": True, "face_id": fid, "det_score": round(face.det_score, 3)})
-        gallery.load(db.all_embeddings())
+        reload_gallery()
         n = sum(r["enrolled"] for r in results)
         events.emit("enrollment", "info", f"{n} face image(s) enrolled for {member['name']}", member_id=member_id)
         return {"member_id": member_id, "results": results, "enrolled": n}
@@ -591,13 +937,113 @@ def create_app(
     def delete_face(member_id: int, face_id: int):
         if not db.delete_face(member_id, face_id):
             raise HTTPException(404, "face not found")
-        gallery.load(db.all_embeddings())
+        reload_gallery()
+
+    # ------------------------------------------------------------ visitors (the screen at the door)
+    # Same rule as every change: this laptop's own page, or a device with the admin token. On top of that, each request
+    # carries a random token that only the screen that started it holds (X-Visitor-Token), so one visitor's request
+    # cannot be continued, read or used for face registration from anywhere else.
+    def _visitor_call(fn, *args):
+        try:
+            return fn(*args)
+        except VisitorError as e:
+            raise HTTPException(e.status, {"message": e.message, **e.extra} if e.extra else e.message)
+
+    def _vtoken(request: Request) -> str:
+        return (request.headers.get("x-visitor-token") or "")[:100]
+
+    @app.post("/api/visitors", status_code=201, dependencies=[Depends(require_admin)])
+    def visitor_start(body: dict, request: Request):
+        """A visitor who was not recognised: name, mobile number, optional purpose. The request waits for the homeowner
+        (who is notified); nothing is sent to the visitor. The door stays locked; nothing here can open it."""
+        if not isinstance(body, dict) or set(body) - {"name", "phone", "purpose", "camera_id"}:
+            raise HTTPException(422, "fields: name, phone, purpose, camera_id")
+        req, token = _visitor_call(visitors.start, body.get("name"), body.get("phone"), body.get("purpose"), body.get("camera_id"), _client(request))
+        return {"request": req, "token": token}
+
+    @app.get("/api/visitors/{rid}", dependencies=[Depends(require_admin)])
+    def visitor_status(rid: int, request: Request):
+        _visitor_call(visitors._own, rid, _vtoken(request))
+        return _visitor_call(visitors.view, rid)
+
+    @app.post("/api/visitors/{rid}/cancel", dependencies=[Depends(require_admin)])
+    def visitor_cancel(rid: int, request: Request):
+        return _visitor_call(visitors.cancel, rid, _vtoken(request))
+
+    @app.post("/api/visitors/{rid}/consent", dependencies=[Depends(require_admin)])
+    def visitor_consent(rid: int, body: dict, request: Request):
+        if not isinstance((body or {}).get("consent"), bool):
+            raise HTTPException(422, "consent must be true or false")
+        return _visitor_call(visitors.consent, rid, _vtoken(request), body["consent"])
+
+    @app.put("/api/visitors/{rid}/face-scan", dependencies=[Depends(require_admin)])
+    async def visitor_face_scan(rid: int, request: Request, front: UploadFile = File(...), left: UploadFile = File(...),
+                                right: UploadFile = File(...), up: Optional[UploadFile] = File(None), down: Optional[UploadFile] = File(None)):
+        """Register an approved guest's face, only after they agreed (consent), with the same five-angle scan and quality
+        checks as members. Never from Live Monitoring frames; nothing is stored if any angle fails."""
+        guest = _visitor_call(visitors.face_guest_for_scan, rid, _vtoken(request))  # approved + consent given + time window
+        lim = settings.max_photo_bytes + 1
+        front_b = await front.read(lim)
+        angles = {a: (await f.read(lim) if f is not None else b"") for a, f in (("left", left), ("right", right), ("up", up), ("down", down))}
+        _, front_face, faces = await _check_scan(front_b, angles, None, guest_id=guest["id"])
+        got = [a for a in SCAN_ANGLES if a in faces]
+        items = [("front", front_face.embedding, front_face.det_score)] + [(a, faces[a].embedding, faces[a].det_score) for a in got]
+        store_guest_faces(db, guest["id"], items, clock())
+        return _visitor_call(visitors.face_registered, rid, guest, ["front", *got])
+
+    # ------------------------------------------------------------ guests (homeowner)
+    @app.get("/api/guests", dependencies=[Depends(require_reader)])
+    def list_guests_route():
+        return {"items": visitors.guests()}
+
+    @app.get("/api/guests/requests", dependencies=[Depends(require_reader)])
+    def list_visitor_requests(state: str = Query("pending", pattern="^(pending|open|all)$"), limit: int = Query(50, ge=1, le=200)):
+        states = {"pending": ("verified",), "open": ("verified", "approved"), "all": None}[state]
+        items = [r for r in visitors.requests(states, limit) if state != "pending" or r["kind"] == "register"]
+        return {"items": items}
+
+    @app.post("/api/guests/requests/{rid}/approve", dependencies=[Depends(require_admin)])
+    def approve_visitor(rid: int, body: dict):
+        """Approve a waiting first-time visitor: creates the guest with the chosen permission. With admit_now, AccessEngine
+        records a MANUAL ALLOW (needs Manual Override on) and opens the door through the normal path."""
+        if not isinstance(body, dict) or set(body) - {"access_mode", "valid_from", "valid_until", "schedule", "admit_now", "note"}:
+            raise HTTPException(422, "fields: access_mode, valid_from, valid_until, schedule, admit_now, note")
+        return _visitor_call(visitors.approve, rid, "homeowner", body)
+
+    @app.post("/api/guests/requests/{rid}/reject", dependencies=[Depends(require_admin)])
+    def reject_visitor(rid: int, body: Optional[dict] = None):
+        return _visitor_call(visitors.reject, rid, "homeowner", (body or {}).get("note"))
+
+    @app.get("/api/guests/{gid}", dependencies=[Depends(require_reader)])
+    def get_guest_route(gid: int):
+        return _visitor_call(visitors.guest_view, gid)
+
+    @app.patch("/api/guests/{gid}", dependencies=[Depends(require_admin)])
+    def update_guest_route(gid: int, body: dict):
+        return _visitor_call(visitors.update_permission, gid, "homeowner", body or {})
+
+    @app.post("/api/guests/{gid}/{action}", dependencies=[Depends(require_admin)])
+    def guest_status_route(gid: int, action: str, body: Optional[dict] = None):
+        if action not in ("deactivate", "reactivate", "revoke"):
+            raise HTTPException(404, "not found")
+        return _visitor_call(visitors.set_status, gid, "homeowner", action, (body or {}).get("reason"))
+
+    @app.delete("/api/guests/{gid}/faces", dependencies=[Depends(require_admin)])
+    def delete_guest_faces_route(gid: int):
+        return _visitor_call(visitors.delete_faces, gid, "homeowner")
 
     # ------------------------------------------------------------ access decisions
     @app.get("/api/access/decisions", dependencies=[Depends(require_reader)])
     def list_decisions(limit: int = Query(50, ge=1, le=500), outcome: Optional[str] = None, pending_holds: bool = False,
-                       before_id: Optional[int] = None, since: Optional[float] = None):
+                       before_id: Optional[int] = None, since: Optional[float] = None, member_id: Optional[int] = None,
+                       guest_id: Optional[int] = None):
         sql, params = "SELECT * FROM access_decisions WHERE 1=1", []
+        if member_id is not None:  # one member's access history (Access Management)
+            sql += " AND member_id = ?"
+            params.append(member_id)
+        if guest_id is not None:  # one guest's visits
+            sql += " AND guest_id = ?"
+            params.append(guest_id)
         if outcome:
             if outcome.upper() not in ("ALLOW", "DENY", "HOLD"):
                 raise HTTPException(422, "outcome must be ALLOW, DENY or HOLD")
@@ -695,17 +1141,19 @@ def create_app(
             # configured yes/no, missing variable NAMES and a masked recipient only: no credential or number is returned
             "notifications": {
                 "channels": notifier.channels(),
-                "missing": notifier.missing(),
-                "recipient": mask_phone(settings.homeowner_phone),
+                "recipient": mask_phone(notifier._who()["phone"]),
                 "last_delivery": notifier.last_delivery(),
+                "status": _notify_status(),
             },
             "admin": {
                 "admin_token_set": bool(settings.admin_token),
                 "remote_reads_need_token": True,
                 "allowed_origins": list(settings.allowed_origins),
             },
-            # read-only startup values from backend/.env (shown so the homeowner can see what is in force)
+            # values in force: backend/.env, overridden by the homeowner's saved choices (PATCH /api/settings/system)
             "system": {
+                "editable": {system_settings.VIEW_NAME.get(k, k): list(v) for k, v in system_settings.LIMITS.items()},
+                "restore_pending": (settings.db_path.parent / system_settings.PENDING).exists(),
                 "recognized_at_similarity": p.match_threshold,
                 "unknown_below_similarity": p.uncertain_threshold,
                 "hold_timeout_s": p.hold_timeout_s,
@@ -717,9 +1165,143 @@ def create_app(
             },
         }
 
+    @app.patch("/api/settings/system", dependencies=[Depends(require_admin)])
+    def update_system_settings(body: dict):
+        """Recognition thresholds, HOLD timeout and snapshot retention. Applied at once and kept after a restart."""
+        nonlocal settings
+        # the page uses the names it shows; AccessEngine's own parameter names stay in the backend
+        body = {system_settings.ALIASES.get(k, k): v for k, v in body.items()}
+        try:
+            new, diff = system_settings.save(db, settings, body)
+        except system_settings.SystemSettingsError as e:
+            raise HTTPException(422, str(e))
+        settings = new
+        app.state.settings = new
+        engine.policy = new.policy  # AccessEngine enforces the new values from the next frame on
+        analyzer.ap = new.policy  # advisory rules use the same thresholds
+        intel.s = new
+        intel.analyzer.ap = new.policy
+        _setting_events("System", diff)
+        return _settings_view()["system"]
+
+    # ------------------------------------------------------------ homeowner profile (Page 6, shown in the sidebar)
+    PROFILE_FIELDS = {"name": 80, "home": 80, "email": 120, "phone": 20, "note": 200}
+
+    def _profile() -> dict:
+        saved = db.get_settings()
+        return {k: saved.get(f"profile.{k}") or "" for k in PROFILE_FIELDS}
+
+    @app.get("/api/profile", dependencies=[Depends(require_reader)])
+    def get_profile():
+        return _profile()
+
+    @app.patch("/api/profile", dependencies=[Depends(require_admin)])
+    def update_profile(body: dict):
+        unknown = set(body) - set(PROFILE_FIELDS)
+        if unknown:
+            raise HTTPException(422, f"unknown profile field(s): {', '.join(sorted(unknown))}")
+        clean = {}
+        for k, v in body.items():
+            if not isinstance(v, str):
+                raise HTTPException(422, f"{k} must be text")
+            clean[k] = _clean_text(v, k, PROFILE_FIELDS[k], False)
+        if clean.get("email") and not re.fullmatch(r"[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+", clean["email"]):
+            raise HTTPException(422, "Enter a valid email address")
+        if "phone" in clean:
+            ph = re.sub(r"[\s().-]", "", clean["phone"])
+            if ph and not re.fullmatch(r"\+[1-9]\d{7,14}", ph):
+                raise HTTPException(422, "Enter the phone number with the country code, e.g. +91 98123 45678")
+            clean["phone"] = ph
+        old = _profile()
+        db.put_settings({f"profile.{k}": v for k, v in clean.items()})
+        changed = sorted(k for k in clean if clean[k] != old[k])
+        if changed:  # values are personal: the event names the fields only
+            events.emit("settings", "info", f"Homeowner profile updated: {', '.join(changed)}", data={"key": "profile", "fields": changed})
+        return _profile()
+
+    # ------------------------------------------------------------ AI model (optional; access control never needs it)
+    def _llm_view() -> dict:
+        return {"base_url": settings.llm_base_url, "model": settings.llm_model, "embed_model": settings.embed_model,
+                "api_key_set": bool(settings.llm_api_key), "persisted_to": ".env" if settings.env_file else None,
+                "status": intel.status()["llm"]}
+
+    @app.get("/api/intel/config", dependencies=[Depends(require_admin)])
+    def get_llm_config():
+        return _llm_view()
+
+    @app.put("/api/intel/config", dependencies=[Depends(require_admin)])
+    def set_llm_config(body: dict):
+        """Endpoint, model and key for AI reports. The key is written only to backend/.env and never returned.
+        An empty base_url turns AI off (rule-based summaries). Applied at once; AccessEngine is not affected."""
+        nonlocal settings
+        unknown = set(body) - {"base_url", "model", "api_key", "embed_model"}
+        if unknown:
+            raise HTTPException(422, f"unknown field(s): {', '.join(sorted(unknown))}")
+        for k, v in body.items():
+            if v is not None and not isinstance(v, str):
+                raise HTTPException(422, f"{k} must be text")
+        url = (body.get("base_url", settings.llm_base_url) or "").strip().rstrip("/") or None
+        model = (body.get("model", settings.llm_model) or "").strip() or None
+        embed = (body.get("embed_model", settings.embed_model) or "").strip() or None
+        key = settings.llm_api_key if body.get("api_key") is None else (body["api_key"].strip() or None)  # None = keep, "" = remove
+        if url and not re.match(r"^https?://[^\s/]+", url):
+            raise HTTPException(422, "base_url must start with http:// or https://")
+        if url and not model:
+            raise HTTPException(422, "a model name is needed when an address is set")
+        if (model and len(model) > 120) or (embed and len(embed) > 120) or (key and len(key) > 400) or (url and len(url) > 300):
+            raise HTTPException(422, "value too long")
+        if any(c in (x or "") for x in (url, model, embed, key) for c in "\r\n"):
+            raise HTTPException(422, "values must be on one line")
+        new = replace(settings, llm_base_url=url, llm_model=model if url else None, embed_model=embed if url else None, llm_api_key=key if url else None)
+        client, reason = make_llm(new)
+        if url and client is None:
+            raise HTTPException(422, f"AI settings not usable: {reason}")
+        if settings.env_file:
+            update_env_file(settings.env_file, {"SHS_LLM_BASE_URL": url or "", "SHS_LLM_MODEL": new.llm_model or "",
+                                                "SHS_EMBED_MODEL": new.embed_model or "", "SHS_LLM_API_KEY": new.llm_api_key or ""})
+        settings = new
+        app.state.settings = new
+        intel.s = new
+        intel.llm, intel.llm_reason = client, reason
+        events.emit("settings", "info", "AI model settings changed: " + (f"{new.llm_model} at {urlparse(url).hostname}" if url else "off (rule-based summaries)"),
+                    data={"key": "ai.model", "configured": bool(url), "key_set": bool(new.llm_api_key)})  # no key or full URL in the log
+        return _llm_view()
+
+    @app.get("/api/system/backup", dependencies=[Depends(require_admin)])
+    def system_backup():
+        """A consistent copy of the whole database (members, face data, decisions, events, settings). Admin only."""
+        data = system_settings.backup_bytes(settings.db_path, settings.db_path.parent / "tmp")
+        events.emit("system", "info", "Database backup downloaded")
+        name = f"smart-home-security-backup-{datetime.fromtimestamp(clock()).strftime('%Y%m%d-%H%M')}.db"
+        return Response(data, media_type="application/x-sqlite3", headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+    @app.post("/api/system/restore", dependencies=[Depends(require_admin)])
+    async def system_restore(backup: UploadFile = File(...)):
+        """Validate an uploaded backup and stage it. It replaces the database at the next backend start (the current
+        database is kept in data/backups). Nothing changes now."""
+        data = await backup.read(system_settings.MAX_BACKUP_BYTES + 1)
+        try:
+            summary = system_settings.stage_restore(data, settings.db_path.parent, SCHEMA_VERSION)
+        except system_settings.SystemSettingsError as e:
+            raise HTTPException(422, str(e))
+        events.emit("system", "warning", f"Database restore staged ({summary['members']} members, {summary['decisions']} decisions): applied at the next backend start",
+                    data=summary)
+        return {"staged": True, "restart_required": True, **summary}
+
+    @app.delete("/api/system/restore", dependencies=[Depends(require_admin)])
+    def cancel_restore():
+        p = settings.db_path.parent / system_settings.PENDING
+        existed = p.exists()
+        p.unlink(missing_ok=True)
+        if existed:
+            events.emit("system", "info", "Staged database restore cancelled")
+        return {"staged": False}
+
     @app.get("/api/settings", dependencies=[Depends(require_reader)])
-    def get_all_settings():
-        return _settings_view()
+    def get_all_settings(request: Request):
+        v = _settings_view()
+        v["admin"]["changes_need_token"] = not local_changes_ok(request)  # False on this laptop (SHS_LOOPBACK_TRUSTED=1)
+        return v
 
     @app.patch("/api/settings/alerts", dependencies=[Depends(require_admin)])
     def update_alert_prefs(body: AlertPrefsUpdate):
@@ -761,10 +1343,15 @@ def create_app(
         return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
 
     # ------------------------------------------------------------ security events (read-only + advisory analysis)
-    RANGE_PATTERN = "^(24h|7d|30d|all|custom)$"
+    RANGE_PATTERN = "^(today|24h|7d|30d|90d|all|custom)$"
+    ANALYTICS_RANGE = RANGE_PATTERN  # custom needs from_ts (to_ts defaults to now)
+    KIND_PATTERN = "^(" + "|".join(feed.KIND_SQL) + ")$"
+    SEVERITY_PATTERN = "^(info|warning|critical)$"
     CATEGORY_PATTERN = "^(" + "|".join(feed.CATEGORIES) + ")$"
 
     def _since(rng: str) -> Optional[float]:
+        if rng == "today":
+            return _range_start("today")
         return None if rng in ("all", "custom") else clock() - feed.RANGES[rng]
 
     def _window(rng: str, from_ts: Optional[float], to_ts: Optional[float]) -> tuple[Optional[float], Optional[float]]:
@@ -778,6 +1365,8 @@ def create_app(
         until = to_ts if to_ts is not None else clock()
         if not 0 <= from_ts <= until or until - from_ts > 400 * 86400:
             raise HTTPException(422, "from_ts must be before to_ts, at most 400 days apart")
+        if from_ts > clock() + 86400:
+            raise HTTPException(422, "the window must start before now")
         return from_ts, until
 
     @app.get("/api/security/summary", dependencies=[Depends(require_reader)])
@@ -813,19 +1402,21 @@ def create_app(
     def security_events(range: str = Query("24h", pattern=RANGE_PATTERN), category: str = Query("all", pattern=CATEGORY_PATTERN),  # noqa: A002
                         member: Optional[str] = None, page: int = Query(1, ge=1, le=100000), page_size: int = Query(7, ge=1, le=100),
                         after_id: Optional[int] = None, q: Optional[str] = Query(None, max_length=feed.SEARCH_MAX),
-                        from_ts: Optional[float] = None, to_ts: Optional[float] = None):
+                        from_ts: Optional[float] = None, to_ts: Optional[float] = None,
+                        kind: Optional[str] = Query(None, pattern=KIND_PATTERN), severity: Optional[str] = Query(None, pattern=SEVERITY_PATTERN)):
         category, member = _feed_args(category, member)
         since, until = _window(range, from_ts, to_ts)
-        return {"range": range, "category": category, "q": q or None,
-                **feed.list_events(db, category, since, member, page, page_size, after_id, until, q)}
+        return {"range": range, "category": category, "q": q or None, "kind": kind, "severity": severity,
+                **feed.list_events(db, category, since, member, page, page_size, after_id, until, q, kind, severity)}
 
     @app.get("/api/security/export.csv", dependencies=[Depends(require_reader)])
     def security_export(range: str = Query("24h", pattern=RANGE_PATTERN), category: str = Query("all", pattern=CATEGORY_PATTERN),  # noqa: A002
                         member: Optional[str] = None, q: Optional[str] = Query(None, max_length=feed.SEARCH_MAX),
-                        from_ts: Optional[float] = None, to_ts: Optional[float] = None):
+                        from_ts: Optional[float] = None, to_ts: Optional[float] = None,
+                        kind: Optional[str] = Query(None, pattern=KIND_PATTERN), severity: Optional[str] = Query(None, pattern=SEVERITY_PATTERN)):
         category, member = _feed_args(category, member)
         since, until = _window(range, from_ts, to_ts)
-        body = feed.export_csv(db, category, since, member, until=until, q=q)
+        body = feed.export_csv(db, category, since, member, until=until, q=q, kind=kind, severity=severity)
         span = range if range != "custom" else f"{datetime.fromtimestamp(since).strftime('%Y%m%d%H%M')}-{datetime.fromtimestamp(until).strftime('%Y%m%d%H%M')}"
         name = f"security-events-{category}-{span}{'-search' if q and q.strip() else ''}-{datetime.fromtimestamp(clock()).strftime('%Y%m%d-%H%M')}.csv"
         return Response(body, media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{name}"'})
@@ -852,16 +1443,179 @@ def create_app(
         detail["hold_timeout_s"] = pol.hold_timeout_s
         return detail
 
+    @app.get("/api/security/events/{event_id}/report.pdf", dependencies=[Depends(require_reader)])
+    def security_event_pdf(event_id: int):
+        """One incident as a PDF: the event, AccessEngine's decision chain, findings, evidence, door and notifications."""
+        d = security_event_detail(event_id)
+        ev = d["event"]
+        fmt = lambda t: datetime.fromtimestamp(t).strftime("%d %b %Y %H:%M:%S") if t else "-"  # noqa: E731
+        lines: list = [f"Event #{ev['id']}   {fmt(ev['created_at'])}   type {ev['type']}   severity {ev['severity']}",
+                       f"Camera {ev.get('camera_id') or '-'}", ev["message"]]
+        if d["decision"]:
+            dec = d["decision"]
+            lines += [("h", "AccessEngine decision"), f"#{dec['id']} {dec['outcome']} ({dec['kind']}) for {dec.get('member_name') or 'unknown visitor'}",
+                      f"Reason: {dec['reason']}"]
+            if d.get("similarity_note"):
+                lines.append(f"Similarity {d['similarity_note']}")
+        if d["chain"]:
+            lines.append(("h", "Decision chain"))
+            lines += [f"{fmt(c['created_at'])}  #{c['id']} {c['outcome']} ({c['kind']}) by {c.get('actor') or '-'}: {c['reason']}" for c in d["chain"]]
+        if d["findings"]:
+            lines.append(("h", "Advisory findings (rule-based, cannot change decisions)"))
+            lines += [f"[{f.get('severity')}] {f.get('title')}: {'; '.join(f.get('points') or [])}" for f in d["findings"]]
+        if ev.get("data", {}).get("evidence"):
+            lines += [("h", "Evidence"), json_dumps(ev["data"]["evidence"])]
+        lines += [("h", "Virtual door")] + ([f"{fmt(x['created_at'])}  {x['message']}" for x in d["door"]] or ["No door change linked to this event."])
+        lines += [("h", "Homeowner notifications")] + ([f"{fmt(x['created_at'])}  {x['message']}" for x in d["notifications"]] or ["None recorded."])
+        lines += [("h", "Snapshot"), "A camera snapshot is stored with this event (view it in Security Events)." if ev.get("has_snapshot") else "No snapshot."]
+        body = pdf.build(f"Smart Home Security - Incident #{ev['id']}", lines)
+        return Response(body, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="incident-{ev["id"]}.pdf"'})
+
     # ------------------------------------------------------------ analytics (read-only)
     @app.get("/api/analytics", dependencies=[Depends(require_reader)])
-    def analytics_report(range: str = Query("7d", pattern=RANGE_PATTERN)):  # noqa: A002
-        return analytics.report(db, range, clock())
+    def analytics_report(range: str = Query("7d", pattern=ANALYTICS_RANGE), from_ts: Optional[float] = None, to_ts: Optional[float] = None,  # noqa: A002
+                         member: Optional[str] = Query(None, pattern=r"^(unknown|manual|guests|g?\d{1,12})$"),
+                         outcome: Optional[str] = Query(None, pattern="^(allowed|denied|suspicious|hold)$"),
+                         q: Optional[str] = Query(None, max_length=100)):
+        return _analytics(range, from_ts, to_ts, member, outcome, q)
+
+    def _analytics(rng: str, from_ts: Optional[float], to_ts: Optional[float], member: Optional[str] = None,
+                   outcome: Optional[str] = None, q: Optional[str] = None) -> dict:
+        f = {"member": member, "outcome": outcome, "q": q,
+             "active_sessions": tuple(x["session"] for x in camera.status()["active_sessions"])}
+        if rng != "custom":
+            if from_ts is not None or to_ts is not None:
+                raise HTTPException(422, "from_ts/to_ts need range=custom")
+            return analytics.report(db, rng, clock(), **f)
+        since, until = _window("custom", from_ts, to_ts)  # same checks as Security Events (order, at most 400 days)
+        return analytics.report(db, "custom", clock(), window=(since, min(until, clock())), **f)
 
     @app.get("/api/analytics/export.csv", dependencies=[Depends(require_reader)])
-    def analytics_export(range: str = Query("7d", pattern=RANGE_PATTERN)):  # noqa: A002
-        body = analytics.report_csv(analytics.report(db, range, clock()))
-        name = f"analytics-{range}-{datetime.fromtimestamp(clock()).strftime('%Y%m%d-%H%M')}.csv"
+    def analytics_export(range: str = Query("7d", pattern=ANALYTICS_RANGE), from_ts: Optional[float] = None, to_ts: Optional[float] = None,  # noqa: A002
+                         member: Optional[str] = Query(None, pattern=r"^(unknown|manual|guests|g?\d{1,12})$"),
+                     outcome: Optional[str] = Query(None, pattern="^(allowed|denied|suspicious|hold)$"), q: Optional[str] = Query(None, max_length=100)):
+        rep_ = _analytics(range, from_ts, to_ts, member, outcome, q)
+        body = analytics.report_csv(rep_)
+        span = range if range != "custom" else (f"{datetime.fromtimestamp(rep_['since']).strftime('%Y%m%d')}-"
+                                                 f"{datetime.fromtimestamp(rep_['until']).strftime('%Y%m%d')}")
+        name = f"analytics-{span}-{datetime.fromtimestamp(clock()).strftime('%Y%m%d-%H%M')}.csv"
         return Response(body, media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+    @app.get("/api/analytics/report.pdf", dependencies=[Depends(require_reader)])
+    def analytics_pdf(range: str = Query("7d", pattern=ANALYTICS_RANGE), from_ts: Optional[float] = None, to_ts: Optional[float] = None,  # noqa: A002
+                      member: Optional[str] = Query(None, pattern=r"^(unknown|manual|guests|g?\d{1,12})$"),
+                     outcome: Optional[str] = Query(None, pattern="^(allowed|denied|suspicious|hold)$"), q: Optional[str] = Query(None, max_length=100)):
+        r = _analytics(range, from_ts, to_ts, member, outcome, q)
+        fmt = lambda t: datetime.fromtimestamp(t).strftime("%d %b %Y %H:%M") if t else "-"  # noqa: E731
+        t, ho, tm, cam, rec = r["totals"], r["hold_outcomes"], r["tamper"], r["camera"], r["recognition"]
+        lines: list = [f"Period: {fmt(r['since'])} to {fmt(r['until'])}   Generated: {fmt(clock())}",
+                       "Counts come from AccessEngine's recorded decisions (one attempt = one decision that does not resolve an earlier HOLD).",
+                       *([f"Filters: " + ", ".join(f"{k} = {v}" for k, v in r["filters"].items() if v)] if any(r["filters"].values()) else []),
+                       ("h", "Access attempts"),
+                       f"Total {t['total']}   Allowed {t['authorized']}   Denied (registered member) {t['denied']}   Unknown face denied {t['suspicious']}   On hold {t['hold']}",
+                       (f"Success rate {r['rates']['success_pct']} %   Denial rate {r['rates']['denial_pct']} %   On hold {r['rates']['hold_pct']} %"
+                        f"   (of {r['rates']['denominator']} attempts)") if r["rates"]["denominator"] else "No access attempts: no rates.",
+                       f"Manual overrides {r['manual_overrides']}   Repeated failed-attempt alerts {r['repeated_failures']}"]
+        if r["previous"]:
+            p = r["previous"]
+            lines.append(f"Previous period of the same length: total {p['total']}, allowed {p['authorized']}, denied {p['denied']}, unknown {p['suspicious']}, hold {p['hold']}")
+        u = r["unknown_visitors"]
+        lines += [("h", "Unknown visitors"),
+                  f"{u['visits']} visits ({u['attempts']} denied attempts; attempts less than {u['visit_gap_s'] // 60} minutes apart count as one visit)",
+                  ("h", "HOLD outcomes"), ", ".join(f"{k} {v}" for k, v in ho.items()),
+                  ("h", "Security alerts and tampering"),
+                  f"Alerts {r['alerts']['total']} (high {r['alerts']['high']}, medium {r['alerts']['medium']})   Tampering {tm['total']} "
+                  f"(camera {tm['camera']}, liveness failed {tm['liveness_failed']}, wrong admin tokens {tm['wrong_admin_tokens']})",
+                  *(f"  {k}: {v}" for k, v in tm["by_kind"].items()),
+                  ("h", "Camera and recognition"),
+                  f"Camera sessions {cam['sessions']}, disconnects {cam['disconnects']}, frames analysed {cam['frames']}, "
+                  f"connected {cam['online_s'] // 3600} h {cam['online_s'] % 3600 // 60} min, not connected {cam['offline_s'] // 3600} h {cam['offline_s'] % 3600 // 60} min"
+                  + (f" ({cam['unclosed_sessions']} session(s) without a recorded end not counted)" if cam["unclosed_sessions"] else ""),
+                  ("h", "Notifications to the homeowner"),
+                  "Submitted {submitted}, delivered (provider report) {delivered}, failed {failed}, not configured {not_configured}, retrying {retrying}"
+                  .format(**r["notifications"]),
+                  f"Faces decided {rec['decided_faces']}: recognized {rec['recognized']}, uncertain {rec['uncertain']}, unknown {rec['unknown']}"
+                  + (f"; average match similarity {rec['avg_match_similarity']}" if rec["avg_match_similarity"] is not None else ""),
+                  ("h", "By person")]
+        lines += [f"{m['name']}: {m['total']} (allowed {m['authorized']}, denied {m['denied'] + m['suspicious']}, hold {m['hold']}), last {fmt(m['last_at'])}"
+                  for m in r["members"]] or ["No access attempts in this period."]
+        pk = r["peak"]
+        if pk["sufficient"]:
+            busiest = sorted(r["by_hour"], key=lambda h: -h["total"])[:3]
+            lines += [("h", "Peak activity"), "Busiest hours: " + ", ".join(f"{h['hour']:02d}:00 ({h['total']})" for h in busiest if h["total"]),
+                      *([f"Busiest day: {pk['weekday']['name']} ({pk['weekday']['total']}, {pk['weekday']['share_pct']} %)"] if pk["weekday"] else [])]
+        else:
+            lines += [("h", "Peak activity"), f"Not enough data for a conclusion ({pk['attempts']} attempts, at least {pk['min_attempts']} needed)."]
+        body = pdf.build("Smart Home Security - Analytics report", lines)
+        name = f"analytics-{range}-{datetime.fromtimestamp(clock()).strftime('%Y%m%d-%H%M')}.pdf"
+        return Response(body, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+    # ------------------------------------------------------------ dashboard (Page 1)
+    DASHBOARD_RANGES = {"today": None, "7d": 7 * 86400, "30d": 30 * 86400}
+    LIVE_FRAME_S = 5.0  # a camera session counts as streaming if a frame arrived this recently
+
+    @app.get("/api/dashboard/summary", dependencies=[Depends(require_reader)])
+    def dashboard_summary(range: str = Query("today", pattern="^(today|7d|30d)$")):  # noqa: A002
+        """Everything the Dashboard shows besides the event list, from the database and the running services.
+
+        Read only. Counts use the same rules as Analytics and Security Events. No names of the AI provider,
+        tokens, phone numbers or credentials are included. A database error is a 503 "database unavailable",
+        so the page can tell it apart from the backend being down.
+        """
+        now = clock()
+        since = _range_start("today") if range == "today" else now - DASHBOARD_RANGES[range]
+        try:
+            access = attempt_counts(db, since)
+            alerts = db.one(f"SELECT COUNT(*) AS n FROM events WHERE created_at >= ? AND {feed.CATEGORY_SQL['alerts']}", (since,))["n"]
+            liveness = db.one("SELECT COUNT(*) AS n FROM access_decisions WHERE parent_id IS NULL AND created_at >= ? "
+                              "AND reason LIKE '%liveness not confirmed%'", (since,))["n"]
+            tokens = db.one("SELECT COUNT(*) AS n FROM events WHERE type = 'system' AND created_at >= ? "
+                            "AND message LIKE 'Too many wrong admin tokens%'", (since,))["n"]
+            mon = {r["k"]: r["n"] for r in db.query(
+                "SELECT json_extract(data_json, '$.kind') AS k, COUNT(*) AS n FROM events WHERE type = 'security_alert' AND created_at >= ? "
+                "AND json_extract(data_json, '$.source') = 'security-monitor' GROUP BY k", (since,))}
+            holds = db.one("SELECT COUNT(*) AS n, MIN(created_at) AS oldest FROM access_decisions "
+                           "WHERE hold_state = 'pending' AND created_at > ?", (now - settings.policy.hold_timeout_s,))
+            mem = db.one("SELECT COUNT(*) AS total, COALESCE(SUM(active), 0) AS active, "
+                         "COALESCE(SUM(EXISTS (SELECT 1 FROM face_embeddings f WHERE f.member_id = m.id)), 0) AS enrolled FROM members m")
+            gst = db.one("SELECT COUNT(*) AS total, COALESCE(SUM(status = 'active'), 0) AS active, "
+                         "COALESCE(SUM(EXISTS (SELECT 1 FROM guest_faces f WHERE f.guest_id = g.id)), 0) AS with_face FROM guests g")
+            gvis = db.one("SELECT COUNT(*) AS attempts, COALESCE(SUM(outcome = 'ALLOW'), 0) AS allowed, "
+                          "COALESCE(SUM(outcome = 'ALLOW' AND evidence = 'face'), 0) AS by_face, "
+                          "MAX(created_at) AS last_at FROM access_decisions WHERE guest_id IS NOT NULL AND parent_id IS NULL AND created_at >= ?", (since,))
+            greq = db.one("SELECT COALESCE(SUM(state = 'verified' AND kind = 'register'), 0) AS awaiting, "
+                          "COALESCE(SUM(kind = 'register' AND created_at >= ?), 0) AS new_requests FROM visitor_requests", (since,))
+        except Exception:
+            log.exception("dashboard summary: database query failed")
+            raise HTTPException(503, "database unavailable")
+        sessions = camera.status()["active_sessions"]
+        last_frame = max((s["last_frame_at"] or 0 for s in sessions), default=0) or None
+        analyzer, reason = vision()
+        return {
+            "generated_at": now, "range": range, "since": since,
+            "access": access,  # total, authorized, denied (registered member), suspicious (unknown face), hold (undecided)
+            "alerts": alerts,
+            "tamper": {"total": liveness + tokens + sum(mon.values()), "liveness_failed": liveness, "wrong_admin_tokens": tokens,
+                       "camera": sum(v for k, v in mon.items() if str(k).startswith("tamper_")), "untrusted_context": mon.get("untrusted_context", 0)},
+            "pending_holds": {"count": holds["n"], "oldest_at": holds["oldest"]},
+            "members": {"total": mem["total"], "active": mem["active"], "enrolled": mem["enrolled"]},
+            # guests: registered, with face data, entries in the range (automatic by face), waiting for approval
+            "guests": {"total": gst["total"], "active": gst["active"], "with_face": gst["with_face"], "attempts": gvis["attempts"],
+                       "allowed": gvis["allowed"], "by_face": gvis["by_face"], "last_at": gvis["last_at"],
+                       "awaiting_approval": greq["awaiting"], "new_requests": greq["new_requests"]},
+            "camera": {"connected": bool(sessions), "sessions": len(sessions),
+                       "streaming": bool(last_frame and now - last_frame < LIVE_FRAME_S), "last_frame_at": last_frame,
+                       "label": sessions[0]["label"] if sessions else None},
+            "recognition": {"ready": analyzer is not None, "reason": reason, "test_double": bool(getattr(analyzer, "is_test_double", False)),
+                            "enrolled_faces": len(gallery)},
+            "door": door.snapshot(),
+            # alert service for the homeowner: connected yes/no per channel and the last recorded result (no numbers or keys)
+            "notifications": {**_notify_status(), "last": _last_delivery_public()},
+        }
+
+    def _last_delivery_public() -> Optional[dict]:
+        d = notifier.last_delivery()
+        return {"created_at": d["created_at"], "channel": d["channel"], "status": d["status"]} if d else None
 
     # ------------------------------------------------------------ door
     @app.get("/api/door", dependencies=[Depends(require_reader)])
@@ -873,29 +1627,251 @@ def create_app(
         door.lock(f"manual lock by homeowner{': ' + body.reason if body and body.reason else ''}")
         return door.snapshot()
 
-    # ------------------------------------------------------------ notifications
-    @app.post("/api/notifications/twilio-status")
-    async def twilio_status(request: Request):
-        """Twilio delivery-status callback. Accepted only with a valid X-Twilio-Signature for the exact public URL.
-
-        Needs SHS_PUBLIC_BASE_URL (https, reachable by Twilio) and the Twilio auth token. Never logs the form
-        (it holds phone numbers). Returns 403 for a bad signature, 404 when callbacks are not configured.
-        """
-        url = notifier.callback_url()
-        if not url or not settings.twilio_auth_token:
+    # ------------------------------------------------------------ notifications (WhatsApp linked device + MSG91 SMS backup)
+    @app.post("/api/notifications/msg91-dlr/{token}")
+    async def msg91_dlr(token: str, request: Request):
+        """MSG91 delivery reports. MSG91 does not sign webhooks, so the URL carries a long random secret (MSG91_WEBHOOK_TOKEN);
+        any other request is refused. Set this URL in MSG91 panel > Webhook. The body is never logged."""
+        if not settings.msg91_webhook_token or not hmac.compare_digest(token.encode(), settings.msg91_webhook_token.encode()):
             raise HTTPException(404, "not found")
-        form = {k: str(v) for k, v in (await request.form()).items()}
-        sig = request.headers.get("x-twilio-signature", "")
-        if not sig or not hmac.compare_digest(sig, notify_signature(settings.twilio_auth_token, url, form)):
-            log.warning("rejected a Twilio status callback with a missing or invalid signature from %s", _client(request))
-            raise HTTPException(403, "invalid signature")
-        result = await run_in_threadpool(notifier.handle_status_callback, form)
-        return {"ok": True, "result": result}
+        raw = await request.body()
+        if len(raw) > 200_000:
+            raise HTTPException(413, "too large")
+        payload: object = raw.decode(errors="replace")
+        if "application/x-www-form-urlencoded" in (request.headers.get("content-type") or ""):
+            from urllib.parse import parse_qs
+
+            payload = (parse_qs(payload).get("data") or [""])[0]  # type: ignore[arg-type]
+        await run_in_threadpool(notifier.handle_dlr, payload)
+        return {"ok": True}
+
+    # ---- provider set-up (administrator). Secrets are write-only: never returned, logged or put in an event.
+    _TOKENISH = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
+
+    def _provider_state(ch: str) -> str:
+        """not_connected | ready (set up, not tried yet) | ok (last message submitted) | error (last message refused)."""
+        ready = {"sms": notifier.sms_provider_ready, "whatsapp": notifier.whatsapp_provider_ready}[ch]
+        if not ready:
+            return "not_connected"
+        r = db.one("SELECT status FROM notifications WHERE channel = ? AND status IN ('submitted','delivered','failed') ORDER BY id DESC LIMIT 1", (ch,))
+        return "ready" if r is None else ("error" if r["status"] == "failed" else "ok")
+
+    def _notify_status() -> dict:
+        who = notifier._who()
+        wa = whatsapp.status()
+        return {"phone": bool(who["phone"]), "method": notifier.method(), "ready": notifier.ready(),
+                "sms_service": notifier.sms_provider_ready, "sms": notifier.sms_configured, "sms_on": notifier.sms_on(),
+                "sms_state": _provider_state("sms"),
+                "whatsapp_service": notifier.whatsapp_provider_ready, "whatsapp_ready": notifier.whatsapp_configured,
+                "whatsapp_on": notifier.whatsapp_on(), "whatsapp_state": _provider_state("whatsapp"), "whatsapp_link": wa.get("state")}
+
+    def public_url() -> str | None:
+        """The https address for approval links: SHS_PUBLIC_BASE_URL, else the quick tunnel's address while it runs."""
+        if settings.public_base_url:
+            return settings.public_base_url
+        return tunnel.url if tunnel is not None else None
+
+    notifier.public_url = public_url
+
+    def _tunnel_view() -> dict:
+        if settings.public_base_url:
+            return {"mode": "fixed", "url": settings.public_base_url, "problem": None, "running": True}
+        if tunnel is None:
+            return {"mode": "off", "url": None, "problem": None, "running": False}
+        return tunnel.status()
+
+    def _whatsapp_view() -> dict:
+        st = whatsapp.status()
+        me = st.get("me") or None
+        return {"state": st.get("state"), "qr": st.get("qr") if st.get("state") == "qr" else None,
+                # the linked account's number, partly hidden (it is shown to the administrator only)
+                "linked_number": mask_phone("+" + str(me)) if me else None, "error": st.get("error"), "since": st.get("since"),
+                "session": bool(st.get("session")), "test_double": bool(st.get("test_double")), "enabled": settings.whatsapp_enabled}
+
+    def _notify_view() -> dict:
+        s = settings
+        return {
+            "status": _notify_status(), "missing": notifier.missing(),
+            "whatsapp": _whatsapp_view(),
+            "msg91": {"authkey_set": bool(s.msg91_authkey), "template_id": s.msg91_template_id, "sender": s.msg91_sender},
+            "webhook": {"url_ready": bool(notifier.callback_url()), "public_base_url_set": bool(public_url()),
+                        # the URL holds the secret token: only the administrator's view shows it, never a log or event
+                        "url": notifier.callback_url()},
+            "public": _tunnel_view(),
+            "hold_timeout_s": s.policy.hold_timeout_s,
+            "persisted_to": ".env" if s.env_file else None,
+            "latest_error": notifier.latest_error(), "last_delivery": notifier.last_delivery(),
+        }
+
+    @app.get("/api/notifications/config", dependencies=[Depends(require_admin)])
+    def get_notify_config():
+        return _notify_view()
+
+    ENV_NAMES = {"msg91_authkey": "MSG91_AUTHKEY", "msg91_template_id": "MSG91_TEMPLATE_ID",
+                 "msg91_sender": "MSG91_SENDER", "msg91_webhook_token": "MSG91_WEBHOOK_TOKEN"}
+
+    @app.put("/api/notifications/config", dependencies=[Depends(require_admin)])
+    def set_notify_config(body: dict):
+        """SMS backup: MSG91 values, saved to backend/.env (git-ignored) and applied at once.
+        Omitted or null = keep, "" = clear. Each value must be one line (no .env injection)."""
+        nonlocal settings
+        if not isinstance(body, dict) or set(body) - set(ENV_NAMES) - {"generate_webhook_token"} or "msg91_webhook_token" in body:
+            raise HTTPException(422, "unknown field")
+        new: dict = {}
+        for k, v in body.items():
+            if k == "generate_webhook_token" or v is None:
+                continue
+            if not isinstance(v, str) or len(v) > 200 or any(c in v for c in "\r\n\0"):
+                raise HTTPException(422, f"{k} must be one line of text")
+            v = v.strip()
+            bad = {"msg91_authkey": lambda x: not _TOKENISH.match(x), "msg91_template_id": lambda x: not re.fullmatch(r"[A-Za-z0-9]{6,40}", x),
+                   "msg91_sender": lambda x: not re.fullmatch(r"[A-Za-z]{6}", x)}
+            if v and bad[k](v):
+                raise HTTPException(422, {"msg91_authkey": "The MSG91 auth key looks wrong (copy it from MSG91 panel > Authkey)",
+                                          "msg91_template_id": "The template ID looks wrong (MSG91 panel > SMS > Templates)",
+                                          "msg91_sender": "The sender ID must be 6 letters"}[k])
+            new[k] = v or None
+        if new.get("msg91_authkey") and not settings.msg91_webhook_token or body.get("generate_webhook_token"):
+            import secrets as _secrets
+
+            new["msg91_webhook_token"] = _secrets.token_urlsafe(24)
+        updated = replace(settings, **new)
+        if settings.env_file and new:
+            values = {ENV_NAMES[f]: ("" if getattr(updated, f) is None else str(getattr(updated, f))) for f in new}
+            try:
+                update_env_file(settings.env_file, values)
+                from .config import parse_dotenv
+
+                back = parse_dotenv(settings.env_file.read_text(encoding="utf-8"))  # read back: "connected" only if it was saved
+            except OSError as e:
+                raise HTTPException(500, f"could not save the settings ({type(e).__name__}); nothing was changed")
+            if any(back.get(k, "") != v for k, v in values.items()):
+                raise HTTPException(500, "the settings file did not keep the new values (is it read-only?); nothing was changed")
+        settings = updated
+        app.state.settings = updated
+        notifier.s = updated
+        visitors.s = updated
+        events.emit("settings", "info", "Notification service settings changed: "
+                    + ", ".join(sorted(k for k in new if k != "msg91_webhook_token")),
+                    data={"key": "notifications", "fields": sorted(new)})  # names only, never values
+        return _notify_view()
+
+    # ---- WhatsApp: your own account as a linked device (Settings > WhatsApp). The QR code is shown to the administrator only.
+    @app.get("/api/notifications/whatsapp", dependencies=[Depends(require_admin)])
+    def whatsapp_state():
+        return _whatsapp_view()
+
+    @app.post("/api/notifications/whatsapp/connect", dependencies=[Depends(require_admin)])
+    async def whatsapp_connect():
+        """Start WhatsApp Web; when no session is saved it shows a QR code to scan (WhatsApp > Linked devices > Link a device)."""
+        if not settings.whatsapp_enabled:
+            raise HTTPException(409, "WhatsApp is turned off (SHS_WHATSAPP=0 in backend/.env)")
+        await run_in_threadpool(whatsapp.start)
+        events.emit("settings", "info", "WhatsApp: connecting (linked device)", data={"key": "whatsapp", "action": "connect"})
+        return _whatsapp_view()
+
+    @app.post("/api/notifications/whatsapp/reconnect", dependencies=[Depends(require_admin)])
+    async def whatsapp_reconnect():
+        """Restart WhatsApp Web with the saved session (no new QR code unless WhatsApp ended the link)."""
+        if not settings.whatsapp_enabled:
+            raise HTTPException(409, "WhatsApp is turned off (SHS_WHATSAPP=0 in backend/.env)")
+        await run_in_threadpool(whatsapp.restart)
+        events.emit("settings", "info", "WhatsApp: reconnecting", data={"key": "whatsapp", "action": "reconnect"})
+        return _whatsapp_view()
+
+    @app.post("/api/notifications/whatsapp/disconnect", dependencies=[Depends(require_admin)])
+    async def whatsapp_disconnect():
+        """Unlink this computer from your WhatsApp and delete the saved session. Alerts then go by SMS only."""
+        await run_in_threadpool(whatsapp.logout)
+        events.emit("settings", "warning", "WhatsApp disconnected: this computer was unlinked and its session deleted",
+                    data={"key": "whatsapp", "action": "disconnect"})
+        return _whatsapp_view()
 
     @app.post("/api/notifications/test", dependencies=[Depends(require_admin)])
-    def notification_test(body: Optional[TestNotification] = None):
-        text = (body.message if body and body.message else None) or "Smart Home Security: test notification."
-        return {**notifier.send_now(None, text), "channels": notifier.channels()}
+    def notification_test(channel: Optional[str] = Query(None, pattern="^(whatsapp|sms)$")):
+        """Send test: one message on each chosen channel (or `channel`). Reports only what the provider confirmed."""
+        return {**notifier.send_test(channel), "status": _notify_status()}
+
+    @app.get("/api/notifications/history", dependencies=[Depends(require_admin)])
+    def notification_history(limit: int = Query(30, ge=1, le=200)):
+        return {"items": notifier.history(limit), "latest_error": notifier.latest_error()}
+
+    # ---- approval links (from the WhatsApp alert). The link only opens this page; the administrator token is still
+    # required (require_admin), and AccessEngine makes the decision exactly as for Live Monitoring's Approve / Reject.
+    def _approval(token: str) -> tuple[dict, dict]:
+        try:
+            link = approvals.check(token)
+        except ApprovalError as e:
+            raise HTTPException(e.status, e.message)
+        hold = db.one("SELECT * FROM access_decisions WHERE id = ?", (link["hold_id"],))
+        if hold is None:
+            raise HTTPException(404, "this visitor request no longer exists")
+        return link, hold
+
+    def _hold_event(hold_id: int) -> dict | None:
+        r = db.one("SELECT id FROM events WHERE type = 'access_decision' AND decision_id = ? ORDER BY id LIMIT 1", (hold_id,))
+        return notifier._event(r["id"]) if r else None
+
+    def _approval_view(hold: dict) -> dict:
+        remaining = max(0.0, hold["created_at"] + settings.policy.hold_timeout_s - clock())
+        state = hold["hold_state"]
+        final = db.one("SELECT outcome, actor, created_at FROM access_decisions WHERE parent_id = ? ORDER BY id DESC LIMIT 1", (hold["id"],))
+        if state == "pending" and remaining <= 0:
+            state = "expired"
+        return {"hold_id": hold["id"], "created_at": hold["created_at"], "camera_id": hold["camera_id"], "visitor": "Unknown",
+                "state": state, "remaining_s": round(remaining), "timeout_s": settings.policy.hold_timeout_s,
+                "result": dict(final) if final else None, "has_photo": True, "door": door.snapshot()}
+
+    @app.get("/api/approvals/{token}", dependencies=[Depends(require_admin)])
+    def approval_get(token: str = Path(max_length=200)):
+        try:
+            _link, hold = _approval(token)
+        except HTTPException as e:
+            if e.status_code == 409:  # already used: still show what happened
+                parts = token.split(".")
+                hold = db.one("SELECT * FROM access_decisions WHERE id = ?", (int(parts[0]),)) if parts[0].isdigit() else None
+                if hold is not None:
+                    return {**_approval_view(hold), "used": True, "detail": e.detail}
+            raise
+        ev = _hold_event(hold["id"])
+        return {**_approval_view(hold), "used": False, "has_photo": bool(ev and notifier.visitor_photo(ev))}
+
+    @app.get("/api/approvals/{token}/photo", dependencies=[Depends(require_admin)])
+    def approval_photo(token: str = Path(max_length=200)):
+        try:
+            _link, hold = _approval(token)
+        except HTTPException as e:
+            if e.status_code != 409:
+                raise
+            parts = token.split(".")
+            hold = db.one("SELECT * FROM access_decisions WHERE id = ?", (int(parts[0]),)) if parts[0].isdigit() else None
+            if hold is None:
+                raise
+        ev = _hold_event(hold["id"])
+        data = notifier.visitor_photo(ev) if ev else None
+        if not data:
+            raise HTTPException(404, "no photo was saved for this visitor")
+        return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/approvals/{token}", dependencies=[Depends(require_admin)])
+    def approval_decide(body: ApprovalAction, request: Request, token: str = Path(max_length=200)):
+        """Approve or reject the waiting visitor. The link is used up by the first decision; AccessEngine decides."""
+        link, hold = _approval(token)
+        actor = "admin (WhatsApp link)"
+        if not approvals.claim(hold["id"], body.action, f"{actor}@{_client(request)}"):
+            raise HTTPException(409, "this approval link was already used")
+        try:
+            decision = engine.resolve_hold(hold["id"], Outcome.ALLOW if body.action == "approve" else Outcome.DENY, actor=actor,
+                                           note="from the WhatsApp approval link")
+        except HoldError as e:
+            msg = str(e)
+            if "expired" in msg or "already" in msg:
+                pass  # the request is over either way: the link stays used
+            else:
+                approvals.unclaim(hold["id"])  # nothing was decided (e.g. manual override off): the link still works for Reject
+            raise HTTPException(409, msg)
+        return {**_approval_view(db.one("SELECT * FROM access_decisions WHERE id = ?", (hold["id"],))), "used": True,
+                "decision": decision.to_dict()}
 
     # ------------------------------------------------------------ websockets
     register_intel(app, intel, require_admin, require_reader, lambda r: f"admin@{_client(r)}")
@@ -933,24 +1909,6 @@ def create_app(
         return StreamingResponse(mjpeg(lambda: camera.latest_frame(camera_id), fps, viewers, limit=frames, lease=lease),
                                  media_type=f"multipart/x-mixed-replace; boundary={BOUNDARY}",
                                  headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
-
-    @app.get("/api/media/snapshot/{event_id}.jpg")
-    def media_snapshot(event_id: int, request: Request, exp: int = Query(...), sig: str = Query(..., min_length=64, max_length=64)):
-        """Signed 15-minute link to one alert snapshot, for Twilio WhatsApp media (see app/media.py)."""
-        from . import media
-
-        host = _client(request)
-        if throttle.blocked(host):
-            raise HTTPException(429, "too many attempts")
-        if not settings.public_base_url or not media.check(settings.admin_token, event_id, exp, sig, clock()):
-            _bad_token(host)
-            raise HTTPException(404, "not found")
-        row = db.one("SELECT snapshot FROM events WHERE id = ?", (event_id,))
-        path = (settings.snapshots_dir / row["snapshot"]) if row and row["snapshot"] else None
-        if path is None or path.parent != settings.snapshots_dir or not path.is_file():
-            raise HTTPException(404, "not found")
-        audit(db, f"media@{host}", "snapshot_link_fetched", target=f"event #{event_id}", clock=clock)
-        return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
     @app.get("/api/system/health", dependencies=[Depends(require_reader)])
     def system_health(request: Request):
@@ -1006,14 +1964,29 @@ def create_app(
             return
         await ws.accept()
         q = events.subscribe()
+        # wait for the next event OR the browser going away: waiting only on the queue never noticed a closed tab while no
+        # events came, which left the handler (and a backend shutdown) waiting forever
+        recv = asyncio.ensure_future(ws.receive())
+        get: Optional[asyncio.Future] = None
         try:
             await ws.send_json({"type": "hello", "version": API_VERSION})
             while True:
-                ev = await q.get()
-                await ws.send_json({"type": "event", "event": ev})
+                get = asyncio.ensure_future(q.get())
+                done, _ = await asyncio.wait({get, recv}, return_when=asyncio.FIRST_COMPLETED)
+                if recv in done:
+                    if recv.result().get("type") == "websocket.disconnect":
+                        break
+                    recv = asyncio.ensure_future(ws.receive())  # the client sent something: ignored
+                if get in done:
+                    await ws.send_json({"type": "event", "event": get.result()})
+                else:
+                    get.cancel()
         except (WebSocketDisconnect, RuntimeError):
             pass
         finally:
+            for t in (recv, get):
+                if t is not None and not t.done():
+                    t.cancel()
             events.unsubscribe(q)
 
     @app.websocket("/ws/camera")
@@ -1025,14 +1998,21 @@ def create_app(
         await ws.accept()
         session = None
         try:
-            hello = await asyncio.wait_for(ws.receive_json(), timeout=10)
-            if not isinstance(hello, dict) or hello.get("type") != "hello":
-                await ws.send_json({"type": "error", "error": "first message must be hello"})
+            try:
+                hello = await asyncio.wait_for(ws.receive_json(), timeout=10)
+            except (KeyError, ValueError):  # binary or non-JSON first message
+                hello = None
+            camera_id = str(hello.get("camera_id") or "front-door") if isinstance(hello, dict) else ""
+            if not isinstance(hello, dict) or hello.get("type") != "hello" or not _CAM_ID.match(camera_id):
+                await ws.send_json({"type": "error", "error": "first message must be a JSON hello; camera_id: letters, digits, - or _"})
                 await ws.close(code=1002)
                 return
-            info = {k: hello.get(k) for k in ("label", "width", "height", "fps")}
-            camera_id = str(hello.get("camera_id") or "front-door")[:40]
+            # browser-supplied description: plain text and plain numbers only (it goes into events and logs)
+            info = {"label": re.sub(r"[\x00-\x1f\x7f]", " ", str(hello.get("label") or ""))[:80] or None,
+                    **{k: int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 10000 else None
+                       for k, v in ((k, hello.get(k)) for k in ("width", "height", "fps"))}}
             session = await run_in_threadpool(camera.open, camera_id, info)
+            monitor.check_hello(camera_id, hello)  # untrusted client text: recorded as evidence, never used
             analyzer, reason = vision()
             await ws.send_json({"type": "ready", "session": session.session_id, "camera_id": camera_id,
                                 "vision": {"ready": analyzer is not None, "reason": reason,
@@ -1065,7 +2045,7 @@ def create_app(
 
     # ------------------------------------------------------------ frontend (optional, same origin)
     if settings.frontend_dist.is_dir() and (settings.frontend_dist / "index.html").is_file():
-        app.mount("/", StaticFiles(directory=str(settings.frontend_dist), html=True), name="frontend")
+        app.mount("/", FrontendFiles(directory=str(settings.frontend_dist), html=True), name="frontend")
     else:
         @app.get("/")
         def root():

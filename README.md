@@ -13,12 +13,12 @@ says so, and with the backend down it says "Backend offline". Nothing shows inve
 
 | Page | What it does |
 |---|---|
-| 1. Dashboard | Security status (secure / active threats), events, recent activity and access overview for the last 24 hours, quick actions |
-| 2. Live Monitoring | Webcam stream to the backend, face boxes, recognition results, door state, live activity and alerts |
-| 3. Access Management | Family members: register, photo upload or webcam capture, face enrolment, edit, remove |
-| 4. Security Events | Event history with tabs, member and time filters, CSV export, HOLD resolution, advisory rule-based analysis, notification history. The header bell shows real alerts on every page |
-| 5. Analytics | Activity trend, ALLOW/DENY/HOLD distribution, suspicious activity, time of day, per-member statistics, 24 h / 7 d / 30 d / all, CSV export |
-| 6. Settings | Face Recognition and Manual Override, automatic relock, camera status and frame rate, WhatsApp/SMS status and test, alert preferences, admin token status, theme |
+| 1. Dashboard | Security status, backend / database / camera / recognition / door / alert-service status, today's counts, recent activity (time and age), access overview (today / 7 / 30 days), live camera picture (or a clear "not streaming" state), door control (Lock now, Unlock through Manual Override), quick actions |
+| 2. Live Monitoring | Webcam stream to the backend, face boxes (name only when confirmed, Unknown, Uncertain, or why a face is not analysed yet: move closer, too dark, hold still…), similarity, door state, live activity and alerts; reconnects the camera by itself after a disconnect |
+| 3. Access Management | Family members: register, guided five-angle face scan, photo upload or webcam capture, edit, access schedule, deactivate, remove (with confirmation); guests: requests, approval, permissions and validity, revoke / deactivate / delete face data (with confirmation), visit history; HOLD approvals |
+| 4. Security Events | Event history with tabs, member, event type (granted, denied, unknown, guest, manual override, door, camera, system, notification failures) and severity filters, Today / 24 h / 7 / 30 / 90 days / all / custom range, search, pages, details with the decision chain, CSV export, HOLD resolution, advisory analysis. The header bell shows real alerts on every page |
+| 5. Analytics | Success / denial rate (defined denominator), attempts, unknown faces (visits), guest entries, alerts and repeated failures, manual overrides, notification results, camera connected / not connected time; trend per hour / day / week / month, decision distribution, time of day, busiest hour and weekday (only with enough data), per-person statistics; Today / 24 h / 7 / 30 / 90 days / all / custom; filters; CSV and PDF that match the page |
+| 6. Settings | Six sections: Access Control (face recognition, manual override, automatic relock 5/10/30/60 s), Camera (choice, connected status), Notifications (WhatsApp with the visitor photo and approval links, SMS backup by MSG91: your phone, two switches, Send Test Message), Alert Preferences, Admin & Security (profile, admin access), System (theme, status). Advanced Settings (collapsed): thresholds, HOLD timeout, snapshot retention, backup/restore, WhatsApp QR link, MSG91 connection and webhook, more alert types, AI model |
 
 Documents: [`docs/windows-setup.md`](docs/windows-setup.md) (install and test on Windows),
 [`docs/architecture.md`](docs/architecture.md), [`docs/api.md`](docs/api.md), `backend/.env.example`.
@@ -71,6 +71,13 @@ Unknown faces are **never enrolled automatically**. Members are enrolled only th
 * A webcam and Chrome or Edge. The built frontend (`frontend/dist`) is included and served by the backend;
   [Bun](https://bun.sh) is only needed to rebuild it.
 
+**Start on Windows:** double-click **`start-windows.bat`** in the project folder. It finds Python 3.11,
+creates `backend\.venv` once, installs the packages only when they are missing, creates `backend\.env` once,
+checks and (if needed) downloads the face models, checks the configuration, starts the backend and opens the app in
+the browser only when the backend answers. If the app is already running it just opens it (no second copy); if
+another program holds the port it says so. **Stop:** `stop-windows.bat` (stops only this app's server), Ctrl+C in
+the backend window, or close that window. If something is missing the window says what and how to fix it.
+
 Step-by-step Windows instructions, including how to test the webcam and recognition:
 **[`docs/windows-setup.md`](docs/windows-setup.md)**. In short, from `backend/` in Command Prompt:
 
@@ -80,7 +87,7 @@ py -3.11 -m venv .venv
 pip install --no-cache-dir -r requirements.txt
 python scripts\download_models.py
 copy .env.example .env
-rem set SHS_ADMIN_TOKEN in .env (see the file), then:
+rem SHS_ADMIN_TOKEN is optional (only phones/other computers need it), then:
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
@@ -91,8 +98,16 @@ origins, and the backend only answers to the host names in `SHS_ALLOWED_HOSTS`. 
 ## Enrol a family member
 
 Open **http://127.0.0.1:8000/#/access-management**, click **Add Member**, enter the name and relationship,
-then **Upload Photo** or **Capture Photo** (webcam), and **Register Member**. The first change asks for the
-admin token (`SHS_ADMIN_TOKEN` from `backend\.env`). The card shows **Enrolled** only after the backend found
+then **Scan Face (5 angles)** (recommended), **Upload Photo** or **Capture Photo** (webcam), and **Register Member**.
+
+**Scan Face** works like setting up face unlock on a phone. The camera opens with an oval; on-screen text and an
+arrow ask the person to look straight ahead, then turn left, turn right, tilt up and tilt down. The backend reads
+the head direction from the face's landmarks about three times a second. Each angle is captured automatically once it
+has been held for a moment, and the step turns green. When all five are captured, **Register Member** checks them
+again (one clear face each, turned the right way, the same person in all five, not already enrolled as someone else)
+and enrols all five; the front view becomes the profile photo. The scan needs face recognition running; without it the
+dialog says so and Upload/Capture still work. A rescan from the card's **Update photo** replaces the earlier scan. On this laptop no admin token is
+needed; a phone or another computer is asked for `SHS_ADMIN_TOKEN` from `backend\.env`. The card shows **Enrolled** only after the backend found
 exactly one usable face in the photo and stored its ArcFace embedding. The illustrated default avatars are
 placeholders and are never used for recognition.
 
@@ -109,17 +124,25 @@ curl -X POST http://127.0.0.1:8000/api/members/1/faces -H "Authorization: Bearer
 
 HOLD decisions are approved or denied in **Security Events** (approving needs Manual Override on).
 
-The full API is in [`docs/api.md`](docs/api.md).
+The full API is in [`docs/api.md`](docs/api.md). How recognition works, what was fixed and how it was measured: [`docs/recognition.md`](docs/recognition.md).
 
 ## Notifications
 
-Set the `TWILIO_*` variables and `HOMEOWNER_PHONE` in `backend/.env` and restart. WhatsApp is tried first, then SMS.
-Which events send a message is chosen on the Settings page; every event is recorded either way. Without Twilio values
-alerts are recorded as "not configured" and nothing is sent. The app never calls a message delivered unless Twilio
-confirms it: *queued*, then *delivered*, *sent (not confirmed)* or *failed*. Every alert is saved as a
-notification job first, so queued alerts, timed retries and delivery checks survive a backend restart, and one alert
-is never sent twice. With `SHS_PUBLIC_BASE_URL` set, Twilio also pushes signed delivery updates. Check your settings
-with `python scripts/check_config.py` (prints names and problems, never values).
+Alerts go out by **WhatsApp from your own WhatsApp account** (linked to the laptop like WhatsApp Web, by scanning a QR
+code in Settings; no Facebook / Meta account) and, as a backup, as a short **SMS through MSG91**. There is no email.
+For an unknown visitor the WhatsApp message carries the camera's photo and two links, **APPROVE ACCESS** and **REJECT
+ACCESS**. A link only opens a phone-sized approval page: it asks for the admin token, shows the photo, and asks to
+confirm; AccessEngine then decides as for Approve / Reject in the app. Links are signed, work once, and expire with
+the request (2 minutes). To use them away from home, `SHS_TUNNEL=quick` starts a Cloudflare quick tunnel
+(cloudflared, no account; its address changes on every start). The WhatsApp link is **unofficial** (whatsapp-web.js):
+WhatsApp may unlink it or restrict an automated number, so a second WhatsApp number is the safer sender.
+
+The two channels are independent: each alert is one job per channel, and one failing never stops the other. Statuses
+never claim more than the provider confirmed: *Submitted* (accepted), *Sent* (WhatsApp's server has it),
+*Delivered* (WhatsApp's ticks, or an MSG91 delivery report), *Failed* (with the reason) or *Pending* (retrying because
+the provider could not be reached). Jobs survive a restart and an alert is never sent twice. The MSG91 key is saved
+only in `backend/.env`; the WhatsApp login only in `backend/data/whatsapp-session`. Step-by-step:
+[`docs/windows-setup.md`](docs/windows-setup.md) sections K–M. Check your settings with `python scripts/check_config.py`.
 
 ## Tests
 
@@ -136,12 +159,12 @@ ONNX Runtime or the models are missing.
 
 | Verified in the development sandbox (Linux, no camera, no PyPI) | Needs your Windows laptop |
 |---|---|
-| Backend: 232 passed, 1 skipped (the skip is the real-model vision test) | Installing numpy, OpenCV and ONNX Runtime; loading the real models (`test_vision_runtime.py`) |
-| Frontend: type check, 82 unit tests, production build | Real face detection, recognition, unknown and uncertain faces with your webcam |
-| Browser: Dashboard 22/22, Security Events 38/38, AI 26/26, search 15/15, strict token mode 8/8, Analytics 77/77, Settings 51/51, Access Management 31/31, structure 17/17, offline, navigation (0 errors) | Similarity thresholds and the liveness threshold for your camera |
-| HTTPS with a generated certificate, 12/12 live checks; other-device token rules (simulated LAN client address) | A real phone on your Wi-Fi |
-| Live Monitoring with Chromium's fake camera (real backend and scripted test server) | Twilio WhatsApp/SMS delivery (tested against a fake Twilio only) |
-| AI with MOCK OpenAI-compatible servers (Ollama- and OpenAI-shaped) | A real language model and neural embeddings |
+| Backend: 495 passed, 1 skipped (the skip is the real-model test, which needs numpy / OpenCV / ONNX Runtime) | Installing numpy, OpenCV and ONNX Runtime; `test_vision_runtime.py` |
+| Frontend: type check, 104 unit tests, production build | Real face detection, registration and recognition with your webcam |
+| Browser (headless Chromium, real backend): Dashboard 59/59, Live Monitoring, Access Management 31/31, face scan 20/20, Security Events 42/42, Analytics 97/97, Settings 88/88, persistence and restart 37/37 + 7/7, connectivity 50/50, guests 28/28, notifications 16/16 + 12/12, integration 22/22, features 29/29, AI 26/26, LAN 12/12, strict 8/8, audit 11/11, search 15/15, structure 17/17 | Similarity thresholds and the liveness threshold on your camera |
+| The real SCRFD + ArcFace model files run with ONNX Runtime (Node) on sample photos: see [`docs/recognition.md`](docs/recognition.md) | Recognition accuracy with real people, light and distance |
+| Layout at 1920×1080, 1366×768, 1280×720 and 390 px, dark and light | A real phone on your Wi-Fi |
+| WhatsApp bridge process with its test double (QR, send with photo, ticks, logout), approval links (approve, reject, expired, reused, forged, token through the tunnel), MSG91 against local fakes and the real code without internet | Linking your real WhatsApp, real WhatsApp and SMS delivery, the Cloudflare tunnel |
 
 ## Known limits
 

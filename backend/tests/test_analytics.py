@@ -81,7 +81,8 @@ def test_time_of_day_members_and_hold_outcomes(settings):
     assert rows[f"m{sneha['id']}"]["denied"] == 3
     assert rows["unknown"]["suspicious"] == 3
     assert rows["uncertain"]["total"] == 2 and rows["uncertain"]["authorized"] == 1  # the approved HOLD
-    assert rep["hold_outcomes"] == {"raised": 2, "approved": 1, "denied": 0, "expired": 0, "superseded": 0, "pending": 1}
+    # HOLDs now include the three unknown visitors' approval requests (never answered here, housekeeping is not run)
+    assert rep["hold_outcomes"] == {"raised": 5, "approved": 1, "denied": 0, "expired": 0, "superseded": 0, "pending": 4}
 
 
 def test_suspicious_trend_counts_security_alerts(settings):

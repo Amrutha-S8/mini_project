@@ -79,6 +79,9 @@ def test_faces_are_enrolled_only_by_explicit_admin_upload_endpoints():
     """Faces are stored only from homeowner-uploaded photos, through admin-token routes. Camera frames never are."""
     callers = sorted(p.relative_to(APP).as_posix() for p, s in _sources().items() if "add_face(" in s and "def add_face" not in s)
     assert callers == ["main.py"]
+    scan = sorted(p.relative_to(APP).as_posix() for p, s in _sources().items()
+                  if "replace_scan_faces(" in s and "def replace_scan_faces" not in s)
+    assert scan == ["main.py"]
     main = (APP / "main.py").read_text()
     tree = ast.parse(main)
 
@@ -92,7 +95,7 @@ def test_faces_are_enrolled_only_by_explicit_admin_upload_endpoints():
 
     funcs = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
     # helpers that store faces, and everything that calls them
-    storing = {"add_face"}
+    storing = {"add_face", "replace_scan_faces"}
     changed = True
     while changed:
         changed = False
@@ -100,12 +103,17 @@ def test_faces_are_enrolled_only_by_explicit_admin_upload_endpoints():
             if fn.name not in storing and calls(fn, storing):
                 storing.add(fn.name)
                 changed = True
-    routes = [fn for fn in funcs if fn.name in storing and fn.decorator_list]
-    assert {fn.name for fn in routes} == {"enroll_faces", "register_member", "set_member_photo", "retry_enrollment"}
+    # start-up: photos the homeowner uploaded through those routes while recognition was down are enrolled once it
+    # runs (enroll_pending <- load_vision <- lifespan). It reads only stored member photos, never camera frames.
+    pending = next(fn for fn in funcs if fn.name == "enroll_pending")
+    psrc = ast.get_source_segment(main, pending)
+    assert "photos.resolve(settings.photos_dir, member_photo_file(" in psrc and "camera" not in psrc and "frame" not in psrc
+    routes = [fn for fn in funcs if fn.name in storing and fn.decorator_list and fn.name != "lifespan"]
+    assert {fn.name for fn in routes} == {"enroll_faces", "register_member", "set_member_photo", "retry_enrollment", "set_face_scan"}
     for fn in routes:
         src = ast.get_source_segment(main, fn.decorator_list[0])
         assert "require_admin" in src, fn.name
-    assert "add_face" not in (APP / "camera.py").read_text()
+    assert "add_face" not in (APP / "camera.py").read_text() and "replace_scan_faces" not in (APP / "camera.py").read_text()
 
 
 def test_frontend_contains_no_access_decision_logic():

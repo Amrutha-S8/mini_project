@@ -20,6 +20,8 @@ export function useCamera(videoRef: { current: HTMLVideoElement | null }) {
   const [state, setState] = useState<CameraState>(initial);
   const streamRef = useRef<MediaStream | null>(null);
   const frames = useRef(0);
+  const gen = useRef(0); // each start()/stop() call; a slower, older start() must not keep a stream
+  const retries = useRef(0); // automatic reconnect attempts since the camera was last live (back-off)
 
   const release = () => {
     streamRef.current?.getTracks().forEach((t) => t.stop());
@@ -28,6 +30,7 @@ export function useCamera(videoRef: { current: HTMLVideoElement | null }) {
   };
 
   const start = useCallback(async () => {
+    const my = ++gen.current;
     release();
     setState((s) => ({ ...s, status: "starting", error: null }));
     try {
@@ -38,15 +41,22 @@ export function useCamera(videoRef: { current: HTMLVideoElement | null }) {
         // camera chosen on the Settings page (falls back to the default camera if it is not connected)
         video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 }, ...(getCameraDevice() ? { deviceId: { ideal: getCameraDevice() } } : {}) },
       });
+      if (my !== gen.current) {
+        stream.getTracks().forEach((t) => t.stop()); // superseded by a newer Start/Refresh/Stop or unmount: turn the camera off
+        return;
+      }
       streamRef.current = stream;
       const track = stream.getVideoTracks()[0];
-      track.addEventListener("ended", () =>
-        setState((s) => ({ ...s, status: "error", fps: 0, error: { kind: "busy", message: "The camera was disconnected or turned off." } })),
-      );
+      track.addEventListener("ended", () => {
+        if (my !== gen.current) return; // this stream was replaced or stopped on purpose
+        release();
+        setState((s) => ({ ...s, status: "error", fps: 0, error: { kind: "disconnected", message: "The camera was disconnected. Reconnecting when it is back…" } }));
+      });
       const v = videoRef.current!;
       v.srcObject = stream;
       await v.play();
       const st = track.getSettings();
+      retries.current = 0;
       setState({
         status: "live",
         error: null,
@@ -56,12 +66,14 @@ export function useCamera(videoRef: { current: HTMLVideoElement | null }) {
         label: track.label || "Camera",
       });
     } catch (e) {
+      if (my !== gen.current) return; // an older attempt failing must not stop the newer stream
       release();
       setState((s) => ({ ...s, status: "error", fps: 0, error: describeCameraError(e) }));
     }
   }, []);
 
   const stop = useCallback(() => {
+    gen.current++;
     release();
     setState((s) => ({ ...s, status: "stopped", fps: 0 }));
   }, []);
@@ -100,7 +112,21 @@ export function useCamera(videoRef: { current: HTMLVideoElement | null }) {
     };
   }, [state.status]);
 
-  useEffect(() => release, []);
+  // Reconnect by itself after a disconnect: when a camera is plugged in again (devicechange) and on a slow timer
+  // (2, 4, 8 … 30 s). A permission refusal or an insecure page is not retried: the user has to act on those.
+  useEffect(() => {
+    if (state.status !== "error" || !state.error || !["disconnected", "notfound", "busy"].includes(state.error.kind)) return;
+    const retry = () => { if (!document.hidden) void start(); };
+    const t = window.setTimeout(() => { retries.current++; retry(); }, Math.min(30000, 2000 * 2 ** retries.current));
+    const md = navigator.mediaDevices;
+    md?.addEventListener?.("devicechange", retry);
+    return () => { window.clearTimeout(t); md?.removeEventListener?.("devicechange", retry); };
+  }, [state.status, state.error?.kind]);
+
+  useEffect(() => () => {
+    gen.current++;
+    release();
+  }, []);
 
   return { state, start, stop };
 }
