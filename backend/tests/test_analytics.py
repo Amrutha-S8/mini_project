@@ -8,7 +8,7 @@ import io
 from fastapi.testclient import TestClient
 
 from app.access.decision import Outcome
-from conftest import Clock
+from conftest import whatsapp_answer, Clock
 from test_security_events import ADMIN, Driver, app, build, client, clock, local_ts, member  # noqa: F401 (fixtures)
 
 KEYS = ("total", "authorized", "denied", "suspicious", "hold")
@@ -42,7 +42,7 @@ def history(settings):
         clock.advance(40)
     hold = d.uncertain(rohan["id"])
     clock.advance(10)
-    client.post(f"/api/access/holds/{hold.id}/resolve", json={"action": "ALLOW"}, headers=ADMIN)
+    whatsapp_answer(client, hold.id, "ALLOW", headers=ADMIN)
     d.uncertain(rohan["id"])  # left pending
     clock.t = local_ts(2026, 11, 21, 9, 0)
     return app, client, clock, rohan, sneha

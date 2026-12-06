@@ -54,7 +54,8 @@ def fake_textbee(method, url, body, headers):
 
 settings = Settings(data_dir=data, db_path=data / "door.db", frontend_dist=ROOT.parent / "frontend" / "dist", unlock_seconds=5.0,
                     policy=AccessPolicy(hold_timeout_s=20.0), textbee_api_key="tbk_test_421337testAuthKey0000001",
-                    homeowner_phone="+919800000001", whatsapp_enabled=False)
+                    homeowner_phone="+919800000001", whatsapp_enabled=False,
+                    admin_token=__import__("os").environ.get("SHS_TEST_ADMIN_TOKEN") or None)
 app = create_app(settings, analyzer_factory=lambda s: (ControlledAnalyzer(), None), notifier_transport=fake_textbee)
 db = app.state.db
 asha = db.create_member("Asha", "family", None)

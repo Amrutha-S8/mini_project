@@ -211,7 +211,7 @@ function ApproveForm({ req, onCancel, onDone }: { req: VisitorRequestDto; onCanc
     setErr(null);
     try {
       // no 'let them in now' here: entry is decided by AccessEngine at the camera (face) or with the WhatsApp approval link
-      const r = await api.approveVisitor(req.id, { ...perm, admit_now: false });
+      const r = await api.approveVisitor(req.id, perm);
       const entry = r.entry ? " AccessEngine recorded the entry and unlocked the virtual door." : r.entry_error ? ` Not let in now: ${r.entry_error}.` : "";
       onDone(`${req.name} is now a guest (${r.guest.describe}).${entry}`, r.entry_error ? "warn" : "ok");
     } catch (e) {

@@ -13,7 +13,8 @@ import { AuthedImg } from "../components/AuthedImg";
 import { errText } from "../access/shared";
 import { useClock } from "../lib/hooks";
 
-/** "#/approval/<token>?a=approve" -> { token, action }; null for any other hash. */
+/** "#/approval/<token>" -> { token, action }; null for any other hash. The action shown is the one signed into the
+ * token (from the backend); a "?a=" left in an old link is only read here for the tests and never decides anything. */
 export function parseApprovalHash(hash: string): { token: string; action: "approve" | "reject" | null } | null {
   const m = /^#\/?approval\/([^?/#]{1,200})(?:\?(.*))?$/.exec(hash);
   if (!m) return null;
@@ -23,10 +24,12 @@ export function parseApprovalHash(hash: string): { token: string; action: "appro
 
 type Phase = { kind: "loading" } | { kind: "error"; status: number; text: string } | { kind: "ready"; data: ApprovalDto; at: number };
 
-export function ApprovalPage({ token, action }: { token: string; action: "approve" | "reject" | null }) {
+/** The page of ONE link: an Approve link can only approve and a Reject link only reject (the action is signed into the
+ * link; the backend refuses anything else). Opening the page changes nothing: the decision is a POST sent only when
+ * the administrator presses the confirm button. */
+export function ApprovalPage({ token }: { token: string }) {
   const now = useClock().getTime();
   const [phase, setPhase] = useState<Phase>({ kind: "loading" });
-  const [confirm, setConfirm] = useState<"approve" | "reject" | null>(action);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
   const load = () => api.approval(token).then(
@@ -46,7 +49,6 @@ export function ApprovalPage({ token, action }: { token: string; action: "approv
       void load();
     }
     setBusy(false);
-    setConfirm(null);
   };
 
   const d = phase.kind === "ready" ? phase.data : null;
@@ -93,21 +95,13 @@ export function ApprovalPage({ token, action }: { token: string; action: "approv
             {d.result && <p class="m-0 text-11 text-(color:--text-muted)" data-testid="approval-result">
               {d.result.actor} · {new Date(d.result.created_at * 1000).toLocaleTimeString()}</p>}
             {failure && <p class="am-error m-0 rounded-8 px-10 py-6 text-12" role="alert" data-testid="approval-failure">{failure}</p>}
-            {open && !confirm && (
-              <div class="grid grid-cols-2 gap-10">
-                <button type="button" class="am-btn am-btn-primary py-10 text-14" data-testid="approval-approve" disabled={busy} onClick={() => setConfirm("approve")}>Approve access</button>
-                <button type="button" class="am-btn am-btn-danger py-10 text-14" data-testid="approval-reject" disabled={busy} onClick={() => setConfirm("reject")}>Reject access</button>
-              </div>
-            )}
-            {open && confirm && (
-              <div class="grid gap-8 rounded-8 p-10" data-testid="approval-confirm" data-action={confirm}>
-                <p class="m-0 text-13 font-semibold">{confirm === "approve" ? "Open the door for this visitor?" : "Reject this visitor? The door stays closed."}</p>
-                <div class="grid grid-cols-2 gap-10">
-                  <button type="button" class={`am-btn py-10 text-14 ${confirm === "approve" ? "am-btn-primary" : "am-btn-danger"}`} disabled={busy}
-                    data-testid="approval-confirm-yes" onClick={() => decide(confirm)}>
-                    {busy ? "Sending…" : confirm === "approve" ? "Yes, approve" : "Yes, reject"}</button>
-                  <button type="button" class="am-btn py-10 text-14" disabled={busy} data-testid="approval-confirm-no" onClick={() => setConfirm(null)}>Back</button>
-                </div>
+            {open && d.action && (
+              <div class="grid gap-8 rounded-8 p-10" data-testid="approval-confirm" data-action={d.action}>
+                <p class="m-0 text-13 font-semibold">{d.action === "approve" ? "Open the door for this visitor?" : "Reject this visitor? The door stays closed."}</p>
+                <button type="button" class={`am-btn py-10 text-14 ${d.action === "approve" ? "am-btn-primary" : "am-btn-danger"}`} disabled={busy}
+                  data-testid="approval-confirm-yes" onClick={() => decide(d.action!)}>
+                  {busy ? "Sending…" : d.action === "approve" ? "Yes, approve access" : "Yes, reject access"}</button>
+                <p class="m-0 text-10 text-(color:--text-muted)">To {d.action === "approve" ? "reject" : "approve"} instead, use the other link in the WhatsApp message.</p>
               </div>
             )}
           </>}

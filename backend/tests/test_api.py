@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
-from conftest import FakeAnalyzer, frame, photo, remote
+from conftest import whatsapp_answer, FakeAnalyzer, frame, photo, remote
 
 ADMIN = {"Authorization": "Bearer test-admin-token"}
 ORIGIN = {"origin": "http://127.0.0.1:5173"}
@@ -160,11 +160,11 @@ def test_uncertain_goes_to_hold_and_homeowner_resolves(client):
     assert f["status"] == "uncertain" and f["member"] is None and f["decision"]["outcome"] == "HOLD"
     holds = client.get("/api/access/decisions?pending_holds=true").json()["items"]
     assert [h["id"] for h in holds] == [f["decision"]["id"]]
-    assert remote(client).post(f"/api/access/holds/{holds[0]['id']}/resolve", json={"action": "ALLOW"}).status_code == 401
-    r = client.post(f"/api/access/holds/{holds[0]['id']}/resolve", json={"action": "ALLOW", "note": "it's me"}, headers=ADMIN)
+    assert whatsapp_answer(remote(client), holds[0]['id'], "ALLOW").status_code == 401
+    r = whatsapp_answer(client, holds[0]['id'], "ALLOW", headers=ADMIN)
     assert r.status_code == 200 and r.json()["kind"] == "MANUAL" and r.json()["parent_id"] == holds[0]["id"]
     assert client.get("/api/door").json()["state"] == "UNLOCKED"
-    assert client.post(f"/api/access/holds/{holds[0]['id']}/resolve", json={"action": "DENY"}, headers=ADMIN).status_code == 409
+    assert whatsapp_answer(client, holds[0]['id'], "DENY", headers=ADMIN).status_code == 409
 
 
 def test_nobody_enrolled_means_unknown(client):

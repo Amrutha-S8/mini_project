@@ -216,8 +216,9 @@ def test_unknown_visitor_whatsapp_has_the_photo_the_text_and_two_signed_links(se
         assert line in text
     approve = [x for x in text.splitlines() if x.startswith("APPROVE ACCESS: ")][0].split(": ", 1)[1]
     reject = [x for x in text.splitlines() if x.startswith("REJECT ACCESS: ")][0].split(": ", 1)[1]
-    assert approve.startswith(PUBLIC + "/#/approval/") and approve.endswith("?a=approve") and reject.endswith("?a=reject")
-    token = approve.split("/#/approval/")[1].split("?")[0]
+    assert approve.startswith(PUBLIC + "/#/approval/") and reject.startswith(PUBLIC + "/#/approval/") and approve != reject
+    token = approve.split("/#/approval/")[1]
+    assert n.approvals.check(token)["action"] == "approve" and n.approvals.check(reject.split("/#/approval/")[1])["action"] == "reject"
     assert n.approvals.check(token)["hold_id"] == e["decision_id"]
     assert "2 minute" in text
     assert [j["channel"] for j in jobs(db)] == ["whatsapp"] and jobs(db)[0]["state"] == "awaiting"
@@ -551,8 +552,8 @@ def test_sms_fallback_carries_one_link_while_the_request_waits(settings, clock):
     e = visitor(db, ev, clock)
     n.drain()
     text = t.sms[0]["text"]
-    assert f"Approve or reject: {PUBLIC}/#/approval/" in text and "needs your admin token" in text
-    token = text.split("/#/approval/")[1].split(" ")[0]
+    assert f"APPROVE: {PUBLIC}/#/approval/" in text and f"REJECT: {PUBLIC}/#/approval/" in text and "needs your admin token" in text
+    token = text.split("APPROVE: ")[1].split("/#/approval/")[1].split(" ")[0]
     assert n.approvals.check(token)["hold_id"] == e["decision_id"]
 
 

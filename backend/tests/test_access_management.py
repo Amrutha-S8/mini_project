@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 
 from app.db import SCHEMA_VERSION
 from app.main import create_app
-from conftest import FakeAnalyzer, frame, photo, remote
+from conftest import whatsapp_answer, FakeAnalyzer, frame, photo, remote
 from test_api import ADMIN, stream
 
 
@@ -181,8 +181,8 @@ def test_manual_override_switch(client):
     assert r.status_code == 409 and "turned off" in r.json()["detail"]
     _, res = stream(client, [frame("amrutha_uncertain")] * 3)
     hold = res[2]["faces"][0]["decision"]
-    assert client.post(f"/api/access/holds/{hold['id']}/resolve", json={"action": "ALLOW"}, headers=ADMIN).status_code == 409
-    assert client.post(f"/api/access/holds/{hold['id']}/resolve", json={"action": "DENY"}, headers=ADMIN).status_code == 200
+    assert whatsapp_answer(client, hold['id'], "ALLOW", headers=ADMIN).status_code == 409
+    assert whatsapp_answer(client, hold['id'], "DENY", headers=ADMIN).status_code == 200
     assert client.get("/api/door").json()["state"] == "LOCKED"
 
 
@@ -226,7 +226,7 @@ def test_stats_count_attempts_by_final_outcome(client):
     client.clock.advance(1)
     s = client.get("/api/access/stats?range=today").json()
     assert (s["total"], s["authorized"], s["suspicious"], s["denied"], s["hold"]) == (3, 1, 1, 0, 1)
-    client.post(f"/api/access/holds/{hold['id']}/resolve", json={"action": "DENY"}, headers=ADMIN)  # ... resolved
+    whatsapp_answer(client, hold['id'], "DENY", headers=ADMIN)  # ... resolved
     s = client.get("/api/access/stats?range=today").json()
     assert (s["total"], s["authorized"], s["suspicious"], s["denied"], s["hold"]) == (3, 1, 1, 1, 0)
     assert client.get("/api/access/stats?range=year").status_code == 422

@@ -8,6 +8,7 @@
  * empty:   backend with a fresh database: every card must show its empty state, all counts 0.
  * offline: frontend only, no backend: every card must say the backend is offline, no figures shown.
  */
+import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { mkdirSync, readFileSync } from "node:fs";
 
@@ -119,9 +120,19 @@ if (mode === "offline") {
   check("CSV report: has time-of-day, member and HOLD sections", rows.filter((r) => r[0] === "time_of_day").length === 24 &&
     rows.filter((r) => r[0] === "member").length === rep.members.length && rows.some((r) => r[0] === "hold_outcomes"));
 
-  // live update: a new recorded decision appears without reloading
-  const before = rep.totals.total;
+  // live update: a new recorded decision appears without reloading. Manual unlock is refused while a visitor waits for
+  // WhatsApp approval, so the seeded waiting requests are rejected first with their signed links (as from WhatsApp).
   const token = process.env.SHS_TEST_TOKEN;
+  const dataDir = process.env.SHS_TEST_DATA_DIR;
+  const beDir = new URL("../../backend/", import.meta.url).pathname;
+  const refusedWhileWaiting = await page.request.post(`${base}/api/access/manual-unlock`, { headers: { Authorization: `Bearer ${token}` }, data: { note: "while a visitor waits" } });
+  check("Manual unlock is refused while a visitor waits for WhatsApp approval", !dataDir || refusedWhileWaiting.status() === 409, refusedWhileWaiting.status());
+  for (const h of (await (await page.request.get(`${base}/api/access/decisions?pending_holds=true&limit=50`)).json()).items ?? []) {
+    const links = JSON.parse(execFileSync("python3", ["tests/issue_approval_links.py", dataDir, `${dataDir}/shs.db`, String(h.id), "600"], { cwd: beDir }).toString());
+    await page.request.post(`${base}/api/approvals/${links.reject}`, { headers: { Authorization: `Bearer ${token}` }, data: { action: "reject" } });
+  }
+  await settle(2500);
+  const before = Number(await text('[data-testid="an-kpi-total"]'));
   const res = await page.request.post(`${base}/api/access/manual-unlock`, { headers: { Authorization: `Bearer ${token}` }, data: { note: "analytics live update test" } });
   await settle(2500);
   check("New attempts appear without reloading", res.ok() && (await text('[data-testid="an-kpi-total"]')) === String(before + 1));

@@ -717,6 +717,8 @@ export interface ApprovalDto {
   result: { outcome: "ALLOW" | "DENY"; actor: string; created_at: number } | null;
   has_photo: boolean;
   used: boolean;
+  /** the one action this link can take (signed into the link) */
+  action: "approve" | "reject";
   detail?: string;
   decision?: DecisionDto;
 }

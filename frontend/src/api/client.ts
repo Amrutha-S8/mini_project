@@ -274,7 +274,6 @@ export const api = {
   updateAccessSettings: (changes: Partial<Omit<AccessSettingsDto, "relock_seconds_range">>) => admin<AccessSettingsDto>("PATCH", "/api/access/settings", changes),
   /** Manual override: the backend's AccessEngine records the decision and decides; this only asks. */
   manualOverride: (note: string) => admin<{ door: DoorDto }>("POST", "/api/access/manual-unlock", { note }),
-  resolveHold: (id: number, action: "ALLOW" | "DENY") => admin<unknown>("POST", `/api/access/holds/${id}/resolve`, { action }),
   events: (params: { limit?: number; types?: string[] } = {}, signal?: AbortSignal) => {
     const q = new URLSearchParams({ limit: String(params.limit ?? 30) });
     for (const t of params.types ?? []) q.append("type", t);
@@ -282,7 +281,7 @@ export const api = {
   },
   snapshotUrl: (eventId: number) => `${apiBase()}/api/events/${eventId}/snapshot`,
 
-  // Page 4: Security Events (all read-only; HOLD resolution uses resolveHold above)
+  // Page 4: Security Events (all read-only; a HOLD is answered only with the WhatsApp link)
   securityEvents: (q: SecurityQuery & { page?: number; pageSize?: number }, signal?: AbortSignal) =>
     get<SecurityEventsPage>(`/api/security/events?${securityParams(q, { page: String(q.page ?? 1), page_size: String(q.pageSize ?? 7) })}`, signal),
   securitySummary: (range: SecurityRange, signal?: AbortSignal, w?: TimeWindow | null) => get<SecuritySummaryDto>(`/api/security/summary?${windowParams(range, w)}`, signal),
@@ -375,7 +374,7 @@ export const api = {
   guest: (id: number, signal?: AbortSignal) => get<GuestDto>(`/api/guests/${id}`, signal),
   visitorRequests: (state: "pending" | "open" | "all" = "pending", signal?: AbortSignal) =>
     get<{ items: VisitorRequestDto[] }>(`/api/guests/requests?state=${state}`, signal).then((r) => r.items),
-  approveVisitor: (id: number, p: GuestPermissionInput & { admit_now: boolean; note?: string }) => admin<ApproveResult>("POST", `/api/guests/requests/${id}/approve`, p),
+  approveVisitor: (id: number, p: GuestPermissionInput & { note?: string }) => admin<ApproveResult>("POST", `/api/guests/requests/${id}/approve`, p),
   rejectVisitor: (id: number, note?: string) => admin<VisitorRequestDto>("POST", `/api/guests/requests/${id}/reject`, { note: note ?? "" }),
   updateGuest: (id: number, p: Partial<GuestPermissionInput> & { name?: string; purpose?: string }) => admin<GuestDto>("PATCH", `/api/guests/${id}`, p),
   guestAction: (id: number, action: "deactivate" | "reactivate" | "revoke", reason?: string) => admin<GuestDto>("POST", `/api/guests/${id}/${action}`, { reason: reason ?? "" }),

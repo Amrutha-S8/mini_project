@@ -22,7 +22,7 @@ from fastapi.testclient import TestClient
 
 from app.access import engine as engine_mod
 from app.main import create_app
-from conftest import FakeAnalyzer, frame, photo, scan_photo
+from conftest import whatsapp_answer, FakeAnalyzer, frame, photo, scan_photo
 
 ADMIN = {"Authorization": "Bearer test-admin-token"}
 ORIGIN = {"origin": "http://127.0.0.1:5173"}
@@ -170,7 +170,7 @@ def test_request_expires_after_the_approval_timeout_and_cannot_be_approved(clien
     r = start(client)
     rid = r.json()["request"]["id"]
     client.clock.advance(client.app_state.settings.visitor_approval_timeout_s + 1)
-    a = client.post(f"/api/guests/requests/{rid}/approve", json={"admit_now": True}, headers=ADMIN)
+    a = client.post(f"/api/guests/requests/{rid}/approve", json={}, headers=ADMIN)
     assert a.status_code == 409 and "expired" in msg(a)
     assert client.get("/api/guests/requests?state=all", headers=ADMIN).json()["items"][0]["state"] == "expired"
     assert door(client) == "LOCKED" and client.get("/api/guests", headers=ADMIN).json()["items"] == []
@@ -224,25 +224,17 @@ def test_cancelled_request_cannot_be_approved(client, tw):
     assert client.post(f"/api/guests/requests/{rid}/approve", json={}, headers=ADMIN).status_code == 409
 
 
-# ---------------------------------------------------------------- 9. homeowner approves (and lets them in now)
-def test_homeowner_approves_and_admits_through_access_engine(client, tw):
+# ---------------------------------------------------------------- 9. approving a guest never opens the door
+def test_approving_a_guest_registers_them_and_never_opens_the_door(client, tw):
     r = start(client)
-    rid, token = r.json()["request"]["id"], r.json()["token"]
-    a = client.post(f"/api/guests/requests/{rid}/approve", json={"access_mode": "recurring", "admit_now": True}, headers=ADMIN).json()
-    assert a["guest"]["status"] == "active" and a["guest"]["permission"] == "active"
-    assert a["entry"]["outcome"] == "ALLOW" and a["entry"]["kind"] == "MANUAL" and a["entry"]["evidence"] == "homeowner"
-    assert a["request"]["state"] == "admitted" and door(client) == "UNLOCKED"
-    row = client.app_state.db.one("SELECT * FROM access_decisions WHERE id = ?", (a["entry"]["id"],))
-    assert row["guest_id"] == a["guest"]["id"] and row["actor"] == "homeowner"
-
-
-def test_admit_now_refused_when_manual_override_is_off(client, tw):
-    client.patch("/api/access/settings", json={"manual_override_enabled": False}, headers=ADMIN)
-    r = start(client)
-    rid, token = r.json()["request"]["id"], r.json()["token"]
-    a = client.post(f"/api/guests/requests/{rid}/approve", json={"admit_now": True}, headers=ADMIN).json()
-    assert a["guest"]["status"] == "active" and a["entry"] is None and "manual override is turned off" in a["entry_error"]
-    assert door(client) == "LOCKED"
+    rid = r.json()["request"]["id"]
+    refused = client.post(f"/api/guests/requests/{rid}/approve", json={"access_mode": "recurring", "admit_now": True}, headers=ADMIN)
+    assert refused.status_code == 422 and "admit_now is not available" in msg(refused) and door(client) == "LOCKED"
+    assert client.get("/api/guests", headers=ADMIN).json()["items"] == []  # nothing was created by the refused call
+    a = client.post(f"/api/guests/requests/{rid}/approve", json={"access_mode": "recurring"}, headers=ADMIN).json()
+    assert a["guest"]["status"] == "active" and a["guest"]["permission"] == "active" and a["entry"] is None
+    assert a["request"]["state"] == "approved" and door(client) == "LOCKED"
+    assert not client.app_state.db.query("SELECT 1 FROM access_decisions WHERE outcome = 'ALLOW'")
 
 
 def test_permission_validation(client, tw):
@@ -350,7 +342,7 @@ def test_returning_guest_without_face_is_approved_at_the_camera(client, tw):
     res = stream(client, [frame("guest_close")] * 4)
     hold = decisions(res)[0]
     assert hold["outcome"] == "HOLD" and door(client) == "LOCKED"
-    d = client.post(f"/api/access/holds/{hold['id']}/resolve", json={"action": "ALLOW"}, headers=ADMIN)
+    d = whatsapp_answer(client, hold['id'], "ALLOW", headers=ADMIN)
     assert d.status_code == 200 and d.json()["outcome"] == "ALLOW" and door(client) == "UNLOCKED"
 
 
@@ -427,7 +419,7 @@ def test_uncertain_guest_face_is_held_then_the_homeowner_approves(client, tw):
     res = stream(client, [frame("guest_uncertain")] * 4)
     d = decisions(res)[0]
     assert res[-1]["faces"][0]["status"] == "uncertain" and d["outcome"] == "HOLD" and door(client) == "LOCKED"
-    a = client.post(f"/api/access/holds/{d['id']}/resolve", json={"action": "ALLOW"}, headers=ADMIN)
+    a = whatsapp_answer(client, d['id'], "ALLOW", headers=ADMIN)
     assert a.status_code == 200 and a.json()["outcome"] == "ALLOW" and door(client) == "UNLOCKED"
 
 
@@ -437,7 +429,7 @@ def test_approving_a_guests_hold_still_checks_the_permission(client, tw):
     client.clock.advance(60)
     d = decisions(stream(client, [frame("guest_uncertain")] * 4))[0]
     assert d["outcome"] == "HOLD"
-    a = client.post(f"/api/access/holds/{d['id']}/resolve", json={"action": "ALLOW"}, headers=ADMIN)
+    a = whatsapp_answer(client, d['id'], "ALLOW", headers=ADMIN)
     assert a.status_code == 409 and "not started" in msg(a) and door(client) == "LOCKED"
 
 

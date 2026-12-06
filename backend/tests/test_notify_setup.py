@@ -14,7 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
-from conftest import FakeAnalyzer, frame, photo, remote
+from conftest import whatsapp_answer, FakeAnalyzer, frame, photo, remote
 from fake_whatsapp import FakeWhatsApp
 from fake_textbee import API_KEY as KEY, DEVICE, FakeTextBee
 
@@ -313,7 +313,7 @@ def test_both_providers_down_access_engine_and_local_approval_still_work(client,
     hold = unknown_visitor(client)
     assert client.get("/api/door").json()["state"] == "LOCKED"  # nothing is let in because a notification is pending
     assert client.st.notifier.queued() == 2
-    r = client.post(f"/api/access/holds/{hold['id']}/resolve", json={"action": "ALLOW"}, headers=ADMIN)  # approved on this laptop
+    r = whatsapp_answer(client, hold['id'], "ALLOW", headers=ADMIN)  # approved on this laptop
     assert r.status_code == 200 and client.get("/api/door").json()["state"] == "UNLOCKED"
     # a registered member is still recognised and let in while both services are down
     m = client.post("/api/members", json={"name": "Asha"}, headers=ADMIN).json()
@@ -349,10 +349,16 @@ def test_door_and_access_engine_work_without_any_provider(make_settings, clock, 
 
 
 # ---------------------------------------------------------------- approval links (WhatsApp) -> AccessEngine
-def link(wa, n=-1):
+def link(wa, act="approve", n=-1):
+    """The signed token of the APPROVE (or REJECT) link in the WhatsApp alert."""
     text = wa.sent[n]["text"]
-    url = [x for x in text.splitlines() if x.startswith("APPROVE ACCESS: ")][0].split(": ", 1)[1]
+    key = "APPROVE ACCESS: " if act == "approve" else "REJECT ACCESS: "
+    url = [x for x in text.splitlines() if x.startswith(key)][0].split(": ", 1)[1]
     return url.split("/#/approval/")[1].split("?")[0]
+
+
+def decisions_for(c, hold_id):
+    return c.st.db.query("SELECT outcome, kind, actor FROM access_decisions WHERE parent_id = ?", (hold_id,))
 
 
 def test_approval_link_approve_opens_the_door_through_access_engine(client, wa):
@@ -360,43 +366,81 @@ def test_approval_link_approve_opens_the_door_through_access_engine(client, wa):
     token = link(wa)
     v = client.get(f"/api/approvals/{token}", headers=ADMIN).json()
     assert v["hold_id"] == hold["id"] and v["state"] == "pending" and v["visitor"] == "Unknown" and v["has_photo"] and 0 < v["remaining_s"] <= 120
+    assert v["action"] == "approve" and client.get("/api/door").json()["state"] == "LOCKED"  # opening the link decides nothing
     p = client.get(f"/api/approvals/{token}/photo", headers=ADMIN)
     assert p.status_code == 200 and p.headers["content-type"] == "image/jpeg" and p.content.startswith(b"\xff\xd8")
     r = client.post(f"/api/approvals/{token}", json={"action": "approve"}, headers=ADMIN)
     assert r.status_code == 200 and r.json()["decision"]["outcome"] == "ALLOW" and r.json()["decision"]["parent_id"] == hold["id"]
     assert client.get("/api/door").json()["state"] == "UNLOCKED"
-    d = client.st.db.one("SELECT * FROM access_decisions WHERE parent_id = ?", (hold["id"],))
-    assert d["kind"] == "MANUAL" and d["actor"] == "admin (WhatsApp link)"
-    # used: a second press (or the Reject link of the same message) does nothing
-    again = client.post(f"/api/approvals/{token}", json={"action": "reject"}, headers=ADMIN)
-    assert again.status_code == 409 and "already used" in again.json()["detail"]
+    assert [dict(d) for d in decisions_for(client, hold["id"])] == [{"outcome": "ALLOW", "kind": "MANUAL", "actor": "admin (WhatsApp link)"}]
+    # used: pressing it again, or the Reject link of the same message afterwards, does nothing
+    for act in ("approve", "reject"):
+        again = client.post(f"/api/approvals/{link(wa, act)}", json={"action": act}, headers=ADMIN)
+        assert again.status_code == 409 and "already used" in again.json()["detail"]
     v = client.get(f"/api/approvals/{token}", headers=ADMIN).json()
     assert v["used"] is True and v["state"] == "resolved" and v["result"]["outcome"] == "ALLOW"
+    assert len(decisions_for(client, hold["id"])) == 1
 
 
-def test_approval_link_reject_keeps_the_door_closed(client, wa):
+def test_approval_link_reject_keeps_the_door_closed_and_cannot_be_approved_later(client, wa):
     hold = unknown_visitor(client)
-    r = client.post(f"/api/approvals/{link(wa)}", json={"action": "reject"}, headers=ADMIN)
+    r = client.post(f"/api/approvals/{link(wa, 'reject')}", json={"action": "reject"}, headers=ADMIN)
     assert r.status_code == 200 and r.json()["decision"]["outcome"] == "DENY"
     assert client.get("/api/door").json()["state"] == "LOCKED"
     assert client.st.db.one("SELECT hold_state FROM access_decisions WHERE id = ?", (hold["id"],))["hold_state"] == "resolved"
+    for act in ("reject", "approve"):  # the old links of the message: neither works again
+        assert client.post(f"/api/approvals/{link(wa, act)}", json={"action": act}, headers=ADMIN).status_code == 409
+    assert client.get("/api/door").json()["state"] == "LOCKED" and len(decisions_for(client, hold["id"])) == 1
 
 
-def test_expired_forged_and_replaced_links_are_refused(client, wa):
+def test_each_link_is_bound_to_its_action(client, wa):
+    hold = unknown_visitor(client)
+    approve, reject = link(wa, "approve"), link(wa, "reject")
+    assert approve != reject and approve.split(".")[3] == "a" and reject.split(".")[3] == "r"
+    assert client.post(f"/api/approvals/{reject}", json={"action": "approve"}, headers=ADMIN).status_code == 403  # Reject link cannot approve
+    assert client.post(f"/api/approvals/{approve}", json={"action": "reject"}, headers=ADMIN).status_code == 403
+    hid, exp, nonce, act, sig = reject.split(".")
+    flipped = f"{hid}.{exp}.{nonce}.a.{sig}"  # turn the Reject link into an Approve link: the signature no longer fits
+    assert client.post(f"/api/approvals/{flipped}", json={"action": "approve"}, headers=ADMIN).status_code == 404
+    assert client.get("/api/door").json()["state"] == "LOCKED" and decisions_for(client, hold["id"]) == []
+    assert client.post(f"/api/approvals/{reject}", json={"action": "reject"}, headers=ADMIN).status_code == 200  # still usable
+
+
+def test_expired_forged_modified_and_replaced_links_are_refused(client, wa):
     unknown_visitor(client)
     token = link(wa)
-    hid, exp, nonce, sig = token.split(".")
-    forged = f"{hid}.{int(exp) + 3600}.{nonce}.{sig}"
-    assert client.get(f"/api/approvals/{forged}", headers=ADMIN).status_code == 404
-    assert client.post(f"/api/approvals/{hid}.{exp}.{nonce}.{'0' * 40}", json={"action": "approve"}, headers=ADMIN).status_code == 404
-    assert client.get("/api/approvals/not-a-token", headers=ADMIN).status_code == 404
+    hid, exp, nonce, act, sig = token.split(".")
+    assert client.get(f"/api/approvals/{hid}.{int(exp) + 3600}.{nonce}.{act}.{sig}", headers=ADMIN).status_code == 404  # longer expiry
+    assert client.post(f"/api/approvals/{hid}.{exp}.{nonce}.{act}.{'0' * 40}", json={"action": "approve"}, headers=ADMIN).status_code == 404
+    assert client.post(f"/api/approvals/{hid}.{exp}.{nonce[:-1]}x.{act}.{sig}", json={"action": "approve"}, headers=ADMIN).status_code == 404
+    assert client.post(f"/api/approvals/{hid}.{exp}.{nonce}.{sig}", json={"action": "approve"}, headers=ADMIN).status_code == 404  # old format
+    for bad in ("not-a-token", "", "1.2.3.a.4"):
+        assert client.post(f"/api/approvals/{bad}", json={"action": "approve"}, headers=ADMIN).status_code in (404, 405)
     client.clock.advance(121)  # the request (and its links) last 2 minutes
     r = client.post(f"/api/approvals/{token}", json={"action": "approve"}, headers=ADMIN)
     assert r.status_code == 410 and "expired" in r.json()["detail"] and client.get("/api/door").json()["state"] == "LOCKED"
     assert client.post(f"/api/approvals/{token}", json={"action": "open"}, headers=ADMIN).status_code == 422
 
 
-def test_approval_needs_the_admin_token_from_other_devices_and_through_the_tunnel(client, wa):
+def test_a_link_cannot_answer_another_visitors_request(client, wa):
+    first = unknown_visitor(client)
+    t1 = link(wa)
+    assert client.post(f"/api/approvals/{link(wa, 'reject')}", json={"action": "reject"}, headers=ADMIN).status_code == 200
+    client.clock.advance(60)
+    stream(client, "stranger")  # a second visitor (new request)
+    client.st.notifier.drain()
+    client.clock.advance(1.0)
+    client.st.notifier.run_due_retries()
+    second = client.st.db.one("SELECT id FROM access_decisions WHERE hold_state = 'pending'")
+    assert second and second["id"] != first["id"]
+    hid, exp, nonce, act, sig = t1.split(".")
+    swapped = f"{second['id']}.{exp}.{nonce}.{act}.{sig}"  # the first visitor's link pointed at the second request
+    assert client.post(f"/api/approvals/{swapped}", json={"action": "approve"}, headers=ADMIN).status_code == 404
+    assert client.post(f"/api/approvals/{t1}", json={"action": "approve"}, headers=ADMIN).status_code == 409  # its own request is over
+    assert client.get("/api/door").json()["state"] == "LOCKED" and decisions_for(client, second["id"]) == []
+
+
+def test_approval_needs_the_admin_token_always(client, wa):
     unknown_visitor(client)
     token = link(wa)
     other = remote(client)
@@ -407,27 +451,88 @@ def test_approval_needs_the_admin_token_from_other_devices_and_through_the_tunne
     tunnel = {"cf-connecting-ip": "203.0.113.9", "x-forwarded-for": "203.0.113.9"}
     assert client.post(f"/api/approvals/{token}", json={"action": "approve"}, headers=tunnel).status_code == 401
     assert client.post(f"/api/approvals/{token}", json={"action": "approve"}, headers={**tunnel, "Authorization": "Bearer wrong"}).status_code == 401
+    # also on this laptop itself: a decision needs the token (a local program with a link cannot answer)
+    assert client.post(f"/api/approvals/{token}", json={"action": "approve"}, headers={"origin": "http://127.0.0.1:5173"}).status_code == 401
     assert client.get("/api/door").json()["state"] == "LOCKED"
     r = other.post(f"/api/approvals/{token}", json={"action": "approve"}, headers=ADMIN)
     assert r.status_code == 200 and client.get("/api/door").json()["state"] == "UNLOCKED"
 
 
-def test_approve_refused_by_access_engine_leaves_the_link_usable_for_reject(client, wa):
-    unknown_visitor(client)
-    token = link(wa)
-    assert client.patch("/api/access/settings", json={"manual_override_enabled": False}, headers=ADMIN).status_code == 200
-    r = client.post(f"/api/approvals/{token}", json={"action": "approve"}, headers=ADMIN)
-    assert r.status_code == 409 and "manual override is turned off" in r.json()["detail"]
-    assert client.get("/api/door").json()["state"] == "LOCKED"
-    assert client.post(f"/api/approvals/{token}", json={"action": "reject"}, headers=ADMIN).status_code == 200
+def test_simultaneous_approve_and_reject_record_one_decision(client, wa):
+    import threading
+
+    hold = unknown_visitor(client)
+    approve, reject = link(wa, "approve"), link(wa, "reject")
+    codes: list[int] = []
+    start = threading.Barrier(6)
+
+    def press(token, act):
+        start.wait()
+        codes.append(client.post(f"/api/approvals/{token}", json={"action": act}, headers=ADMIN).status_code)
+
+    ts = [threading.Thread(target=press, args=(approve if i % 2 else reject, "approve" if i % 2 else "reject")) for i in range(6)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert sorted(codes) == [200, 409, 409, 409, 409, 409], codes
+    assert len(decisions_for(client, hold["id"])) == 1
 
 
-def test_answered_in_the_app_first_makes_the_link_say_so(client, wa):
+def test_get_never_decides(client, wa):
+    hold = unknown_visitor(client)
+    for act in ("approve", "reject"):
+        for _ in range(3):  # WhatsApp's link preview and repeated opening of the page
+            assert client.get(f"/api/approvals/{link(wa, act)}", headers=ADMIN).status_code == 200
+            client.get(f"/api/approvals/{link(wa, act)}/photo", headers=ADMIN)
+            client.get(f"/#/approval/{link(wa, act)}")
+    assert decisions_for(client, hold["id"]) == [] and client.get("/api/door").json()["state"] == "LOCKED"
+    assert client.st.db.one("SELECT hold_state FROM access_decisions WHERE id = ?", (hold["id"],))["hold_state"] == "pending"
+
+
+def test_the_old_resolve_route_is_closed_for_everyone(client, wa):
+    hold = unknown_visitor(client)
+    for c, h in ((client, ADMIN), (client, {}), (remote(client), ADMIN), (remote(client), {})):
+        for body in ({"action": "ALLOW"}, {"action": "DENY"}, {}):
+            r = c.post(f"/api/access/holds/{hold['id']}/resolve", json=body, headers=h)
+            assert r.status_code == 410 and "WhatsApp" in r.json()["detail"]
+    assert decisions_for(client, hold["id"]) == [] and client.get("/api/door").json()["state"] == "LOCKED"
+
+
+def test_manual_unlock_cannot_let_a_waiting_visitor_in(client, wa):
+    hold = unknown_visitor(client)
+    r = client.post("/api/access/manual-unlock", json={"note": "let the visitor in"}, headers=ADMIN)
+    assert r.status_code == 409 and "WhatsApp" in r.json()["detail"] and client.get("/api/door").json()["state"] == "LOCKED"
+    client.post(f"/api/approvals/{link(wa, 'reject')}", json={"action": "reject"}, headers=ADMIN)
+    assert client.post("/api/access/manual-unlock", json={"note": "the plumber"}, headers=ADMIN).status_code == 200  # nobody waits now
+    assert decisions_for(client, hold["id"])[0]["outcome"] == "DENY"
+
+
+def test_whatsapp_disconnected_the_visitor_waits_and_the_request_expires_closed(client, sms, wa):
+    wa.state, sms.offline = "disconnected", True
+    hold = unknown_visitor(client)
+    client.clock.advance(60)
+    assert client.get("/api/door").json()["state"] == "LOCKED" and client.st.notifier.queued() >= 1
+    assert client.st.db.one("SELECT hold_state FROM access_decisions WHERE id = ?", (hold["id"],))["hold_state"] == "pending"
+    client.clock.advance(61)
+    client.st.engine.expire_holds()  # what housekeeping does every second
+    row = client.st.db.one("SELECT outcome, kind FROM access_decisions WHERE parent_id = ?", (hold["id"],))
+    assert dict(row) == {"outcome": "DENY", "kind": "TIMEOUT"} and client.get("/api/door").json()["state"] == "LOCKED"
+
+
+def test_answered_first_makes_the_link_say_so(client, wa):
     hold = unknown_visitor(client)
     token = link(wa)
-    assert client.post(f"/api/access/holds/{hold['id']}/resolve", json={"action": "DENY"}, headers=ADMIN).status_code == 200
+    assert whatsapp_answer(client, hold['id'], "DENY", headers=ADMIN).status_code == 200
     r = client.post(f"/api/approvals/{token}", json={"action": "approve"}, headers=ADMIN)
     assert r.status_code == 409 and "already" in r.json()["detail"] and client.get("/api/door").json()["state"] == "LOCKED"
+
+
+def test_approve_refused_by_access_engine_leaves_the_reject_link_usable(client, wa):
+    unknown_visitor(client)
+    assert client.patch("/api/access/settings", json={"manual_override_enabled": False}, headers=ADMIN).status_code == 200
+    r = client.post(f"/api/approvals/{link(wa)}", json={"action": "approve"}, headers=ADMIN)
+    assert r.status_code == 409 and "manual override is turned off" in r.json()["detail"]
+    assert client.get("/api/door").json()["state"] == "LOCKED"
+    assert client.post(f"/api/approvals/{link(wa, 'reject')}", json={"action": "reject"}, headers=ADMIN).status_code == 200
 
 
 # ---------------------------------------------------------------- visitor at the door (no one-time codes)
@@ -462,7 +567,7 @@ def test_a_visitor_after_a_restart_gets_a_new_request(make_settings, clock, tmp_
         c.clock, c.st = clock, app.state
         c.patch("/api/profile", json=DETAILS, headers=ADMIN)
         hold = unknown_visitor(c)
-        assert c.post(f"/api/access/holds/{hold['id']}/resolve", json={"action": "DENY"}, headers=ADMIN).status_code == 200
+        assert whatsapp_answer(c, hold['id'], "DENY", headers=ADMIN).status_code == 200
     tracker._track_ids = __import__("itertools").count(1)  # a new backend process starts counting again
     clock.advance(3600)
     app2 = make(make_settings, clock, tmp_path, sms, FakeWhatsApp())

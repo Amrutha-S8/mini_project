@@ -16,12 +16,24 @@ rmSync(DATA, { recursive: true, force: true });
 const base = "http://127.0.0.1:8000";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const env = { ...process.env, SHS_DATA_DIR: DATA, SHS_HOLD_TIMEOUT_S: "600" };
-delete env.SHS_ADMIN_TOKEN;
+const ADMIN_TOKEN = "features-test-admin-" + Math.random().toString(36).slice(2, 14);
+env.SHS_ADMIN_TOKEN = ADMIN_TOKEN; // visitor decisions need it, also on this laptop
 execFileSync("python3", ["tests/seed_security_events.py"], { cwd: BE, env, stdio: "ignore" });
 const fd = openSync(`${out}/backend.log`, "a");
 const be = spawn("python3", ["-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000"], { cwd: BE, env, stdio: ["ignore", fd, fd] });
 for (let i = 0; i < 60; i++) { try { if ((await fetch(base + "/api/health")).ok) break; } catch { /* starting */ } await sleep(250); }
 const api = async (p) => (await fetch(base + p)).json();
+const BE_DIR = BE;
+// a decision as the administrator makes it from WhatsApp: the signed link the alert carries (read from the backend's
+// database by tests/issue_approval_links.py instead of from a phone) and the explicit POST with the admin token
+const linksFor = (holdId, dataDir, dbFile, timeoutS) => JSON.parse(execFileSync("python3", ["tests/issue_approval_links.py", dataDir, dbFile, String(holdId), String(timeoutS)],
+  { cwd: BE_DIR, env: process.env }).toString());
+const answerByLink = (holdId, action, dataDir, dbFile, timeoutS, token) => {
+  const act = action === "ALLOW" ? "approve" : "reject";
+  return fetch(`${base}/api/approvals/${linksFor(holdId, dataDir, dbFile, timeoutS)[act]}`, { method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify({ action: act }) });
+};
+
 // a change from this laptop (no admin token here); stands in for the WhatsApp link, which calls the same AccessEngine resolve
 const apiAdmin = (method, p, data) => fetch(base + p, { method, headers: { "content-type": "application/json", origin: base }, body: JSON.stringify(data) });
 const results = [];
@@ -84,7 +96,7 @@ try {
   check("Pending approvals are read-only: WAITING FOR ADMIN APPROVAL VIA WHATSAPP, no Approve / Reject",
     (await page.locator(`[data-hold-id="${h.id}"]`).getByRole("button").count()) === 0
     && /WAITING FOR ADMIN APPROVAL VIA WHATSAPP/.test(await page.locator(`[data-hold-id="${h.id}"]`).innerText()));
-  await apiAdmin("POST", `/api/access/holds/${h.id}/resolve`, { action: "DENY" }); // what the WhatsApp Reject link does
+  await answerByLink(h.id, "DENY", DATA, `${DATA}/shs.db`, 600, ADMIN_TOKEN);
   await sleep(1500);
   const after = (await api("/api/access/decisions?pending_holds=true")).items;
   check("Deny resolves the HOLD through AccessEngine (recorded, no longer pending)", !after.some((x) => x.id === h.id)

@@ -178,3 +178,28 @@ def _fake_photos_skip_reencoding(monkeypatch):
         return real(data, kind)
 
     monkeypatch.setattr(photos, "clean", clean)
+
+
+class _Answer:
+    """A response whose .json() is the AccessEngine decision (as the closed /resolve route used to return)."""
+
+    def __init__(self, r):
+        self.r, self.status_code = r, r.status_code
+
+    def json(self):
+        body = self.r.json()
+        return body.get("decision", body) if self.status_code == 200 else body
+
+    @property
+    def text(self):
+        return self.r.text
+
+
+def whatsapp_answer(c, hold_id: int, action: str, headers: dict | None = None, note: str | None = None):
+    """Answer a HOLD exactly as the administrator does from WhatsApp: the signed link the alert carries (issued here as
+    the notifier would issue it), then the explicit POST with the admin token. action: "ALLOW" / "DENY"."""
+    st = c.app.state
+    hold = st.db.one("SELECT created_at FROM access_decisions WHERE id = ?", (hold_id,))
+    links = st.approvals.issue(hold_id, (hold["created_at"] if hold else 0) + st.settings.policy.hold_timeout_s)
+    act = "approve" if action == "ALLOW" else "reject"
+    return _Answer(c.post(f"/api/approvals/{links[act]}", json={"action": act}, headers=headers or {}))

@@ -12,7 +12,7 @@ function Root() {
     return () => window.removeEventListener("hashchange", on);
   }, []);
   const approval = parseApprovalHash(hash);
-  return approval ? <ApprovalPage key={approval.token} token={approval.token} action={approval.action} /> : <App />;
+  return approval ? <ApprovalPage key={approval.token} token={approval.token} /> : <App />;
 }
 
 render(<Root />, document.getElementById("app")!);

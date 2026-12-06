@@ -14,7 +14,7 @@
  * L backend restart: still linked, no new QR code      K Disconnect: unlinked; the alert goes by the SMS backup instead
  */
 import { createRequire } from "node:module";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -161,7 +161,7 @@ try {
   check("C: WhatsApp text: alert, visitor, date, time, status and both links",
     ["SMART HOME SECURITY ALERT", "An unknown visitor has been detected.", "Please review the attached photograph.", "Visitor: Unknown", "Date: ", "Time: ",
       "Status: Waiting for administrator approval."].every((x) => cap.includes(x)) && /Request ID: #\d+/.test(cap)
-    && linksOf(m1).approve?.startsWith(`${PUBLIC}/#/approval/`) && linksOf(m1).reject?.endsWith("?a=reject"), cap);
+    && linksOf(m1).approve?.startsWith(`${PUBLIC}/#/approval/`) && /\.r\.[0-9a-f]{40}$/.test(linksOf(m1).reject ?? "") && /\.a\.[0-9a-f]{40}$/.test(linksOf(m1).approve ?? ""), cap);
   check("C: the laptop says the visitor must wait; the door shows WAITING FOR APPROVAL", !!(await waitFor(async () => (await spoken()).includes(SAY.waiting), 6000))
     && /WAITING FOR APPROVAL/.test(await doorTitle()), JSON.stringify(await spoken()));
   await sleep(5000); // the visitor stays in front of the camera
@@ -185,7 +185,8 @@ try {
   const img = await waitFor(() => phone.locator('[data-testid="approval-page"] img').evaluate((e) => e.complete && e.naturalWidth > 0), 8000);
   const det = await tid(phone, "approval-details").innerText().catch(() => "");
   check("D: approval page shows the photo, Visitor Unknown, date, time and waiting status", !!img && /Visitor\s+Unknown/.test(det) && /Waiting for administrator approval/.test(det), det);
-  check("D: the Approve link asks to confirm (nothing happens by opening it)", (await tid(phone, "approval-confirm").getAttribute("data-action")) === "approve" && (await api("/api/door")).state === "LOCKED");
+  check("D: the Approve link asks to confirm (nothing happens by opening it); it offers no Reject", (await tid(phone, "approval-confirm").getAttribute("data-action")) === "approve"
+    && (await api("/api/door")).state === "LOCKED" && (await phone.getByRole("button", { name: /reject/i }).count()) === 0);
   await phone.screenshot({ path: `${out}/D-approval-page.png` });
   await tid(phone, "approval-confirm-yes").click();
   const opened = await waitFor(async () => (await status()) === "ALLOW", 8000);
@@ -251,7 +252,7 @@ try {
   await phone.screenshot({ path: `${out}/G-used.png` });
 
   // ---------------- H: forged link
-  const forged = local(linksOf(m2).approve).replace(/\.[0-9a-f]{40}\?/, `.${"0".repeat(40)}?`);
+  const forged = local(linksOf(m2).approve).replace(/\.[0-9a-f]{40}$/, `.${"0".repeat(40)}`);
   await phone.goto(forged, { waitUntil: "load" });
   const bad = await waitFor(async () => (await tid(phone, "approval-error").getAttribute("data-status")) === "404", 8000);
   check("H: a forged link is refused", !!bad && /cannot be used/.test(await tid(phone, "approval-error").innerText()));
@@ -276,7 +277,10 @@ try {
   // m4 is answered in the app (Live Monitoring), so a later press on its link says so
   await who(null);
   const holds = (await api("/api/access/decisions?pending_holds=true&limit=10")).items;
-  for (const h of holds) await fetch(`${base}/api/access/holds/${h.id}/resolve`, { method: "POST", headers: H, body: JSON.stringify({ action: "DENY" }) });
+  for (const h of holds) {
+    const t = JSON.parse(execFileSync("python3", ["tests/issue_approval_links.py", DATA, join(DATA, "wa.db"), String(h.id), "25"], { cwd: BE }).toString()).reject;
+    await fetch(`${base}/api/approvals/${t}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${TOKEN}` }, body: JSON.stringify({ action: "reject" }) });
+  }
   await sleep(3000);
 
   // ---------------- L: restart keeps the link

@@ -61,6 +61,9 @@ def test_default_mode_this_laptop_needs_no_token_other_devices_need_it_for_every
                 continue
             url = path.replace("{member_id}", "1").replace("{face_id}", "1").replace("{hold_id}", "1").replace("{inv_id}", "1")
             r = c.request(method, url)
+            if path == "/api/access/holds/{hold_id}/resolve":  # closed for everyone: answering is only by WhatsApp link
+                assert r.status_code == 410, (method, path, r.status_code)
+                continue
             assert r.status_code == 401, (method, path, r.status_code)
 
 

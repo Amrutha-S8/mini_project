@@ -259,8 +259,9 @@ class Notifier:
             if out == "HOLD":
                 if not prefs.notify_hold:
                     return None
-                return (f"hold:{event.get('decision_id')}", f"{hi}Smart Home Security: access ON HOLD for {who or 'a person'} ({at}). "
-                        "Review it in the app.", f"On hold: {who or 'visitor'}")
+                return (f"hold:{event.get('decision_id')}", f"{hi}Smart Home Security: access ON HOLD for {who or 'a person'} ({at}): "
+                        "the face was not recognised clearly. The door stays closed; the request expires and they can try again "
+                        "at the camera.", f"On hold: {who or 'visitor'}")
             if out == "ALLOW" and kind == "MANUAL" and not d.get("parent_id") and not d.get("guest_id"):
                 if not prefs.notify_manual_override:
                     return None
@@ -446,8 +447,8 @@ class Notifier:
             return "rejected"
         return "closed"
 
-    def _links(self, ev: dict) -> str | None:
-        """The signed approval token for this request, or None (no public address, or the request is over)."""
+    def _links(self, ev: dict) -> dict[str, str] | None:
+        """{"approve": token, "reject": token} signed for this request (each for one action), or None (no public address)."""
         base, hid = (self.public_url() or "").rstrip("/"), self._hold_id(ev)
         if not base or self.approvals is None or not hid:
             return None
@@ -468,7 +469,7 @@ class Notifier:
         date, when = time.strftime('%d %b %Y', lt), time.strftime('%H:%M:%S', lt)
         wait = round(self.s.policy.hold_timeout_s)
         span = f"{wait // 60} minute(s)" if wait % 60 == 0 else f"{wait} seconds"
-        token = self._links(ev) if outcome == "pending" else None
+        links = self._links(ev) if outcome == "pending" else None
         rid = f"#{self._hold_id(ev)}" if self._hold_id(ev) else "-"
         if channel == "sms":
             cam = ev.get("camera_id") or "the door"
@@ -478,8 +479,9 @@ class Notifier:
             text = (f"Smart Home Security Alert: Unknown visitor detected at {cam} on {date} at {when} (request {rid}). The door is closed and "
                     "waits for administrator approval.")
             base = (self.public_url() or "").rstrip("/")
-            if token:
-                return text + f" Approve or reject: {base}/#/approval/{token} (works once, for {span}, needs your admin token)."
+            if links:
+                return text + (f" APPROVE: {base}/#/approval/{links['approve']} REJECT: {base}/#/approval/{links['reject']} "
+                               f"(works once, for {span}, needs your admin token).")
             return text + f" No approval link (no public address is set up): the request expires after {span} and the door stays closed."
         lines = ["*SMART HOME SECURITY ALERT*", "", "An unknown visitor has been detected.", "Please review the attached photograph.", "",
                  "Visitor: Unknown", f"Request ID: {rid}", f"Date: {date}", f"Time: {when}"]
@@ -488,8 +490,8 @@ class Notifier:
                                       "carries no approval link. No action is needed."])
         lines += ["Status: Waiting for administrator approval.", ""]
         base = (self.public_url() or "").rstrip("/")
-        if token:
-            lines += [f"APPROVE ACCESS: {base}/#/approval/{token}?a=approve", "", f"REJECT ACCESS: {base}/#/approval/{token}?a=reject", "",
+        if links:
+            lines += [f"APPROVE ACCESS: {base}/#/approval/{links['approve']}", "", f"REJECT ACCESS: {base}/#/approval/{links['reject']}", "",
                       f"The links work once, for {span}, and ask for your admin token. If nobody answers, the door stays closed."]
         else:
             lines += ["This alert has no APPROVE / REJECT links because no public address is set up (SHS_TUNNEL=quick or "

@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
-from conftest import FakeAnalyzer, frame, photo, remote
+from conftest import whatsapp_answer, FakeAnalyzer, frame, photo, remote
 from test_api import stream
 
 TOKEN = "test-admin-token"
@@ -43,12 +43,15 @@ def test_the_app_on_this_laptop_changes_things_without_a_token(client):
     assert members(client) == ["Amrutha S"]
 
 
-def test_hold_approval_and_manual_unlock_work_on_this_laptop_without_a_token(client):
+def test_hold_approval_needs_the_admin_token_even_here_manual_unlock_does_not(client):
     client.post("/api/members/register", data={"name": "Amrutha S"}, files={"photo": ("me.jpg", photo("amrutha"), "image/jpeg")})
     _, res = stream(client, [frame("amrutha_uncertain")] * 3)
     hold = res[2]["faces"][0]["decision"]
     assert hold["outcome"] == "HOLD"
-    r = client.post(f"/api/access/holds/{hold['id']}/resolve", json={"action": "ALLOW"}, headers=APP_ORIGIN)
+    # a visitor decision needs the admin token also on this laptop (any local program could otherwise answer it)
+    assert whatsapp_answer(client, hold['id'], "ALLOW", headers=APP_ORIGIN).status_code == 401
+    assert client.post("/api/access/manual-unlock", json={"note": "letting the plumber in"}, headers=APP_ORIGIN).status_code == 409  # waits
+    r = whatsapp_answer(client, hold['id'], "ALLOW", headers={**APP_ORIGIN, "Authorization": "Bearer test-admin-token"})
     assert r.status_code == 200 and r.json()["kind"] == "MANUAL"  # AccessEngine still records the ALLOW first
     assert client.get("/api/door").json()["state"] == "UNLOCKED"
     r = client.post("/api/access/manual-unlock", json={"note": "letting the plumber in"}, headers=APP_ORIGIN)

@@ -359,6 +359,11 @@ class AccessEngine:
             raise OverrideError("a reason is required for a manual unlock")
         proposal = Proposal(Outcome.ALLOW, f"manual override by {actor}: {note}", None, None)
         with self._lock:
+            # not a way around the visitor's approval: while a request waits, only its WhatsApp link can open the door
+            if self.db.one("SELECT 1 FROM access_decisions WHERE hold_state = 'pending' AND created_at > ? LIMIT 1",
+                           (self.clock() - self.policy.hold_timeout_s,)):
+                raise OverrideError("a visitor is waiting for approval: answer with the WhatsApp APPROVE / REJECT link "
+                                    "(manual unlock is available again once the request is answered or expired)")
             return self._record(proposal, Kind.MANUAL, None, None, None, actor, None)
 
     def expire_holds(self) -> list[Decision]:

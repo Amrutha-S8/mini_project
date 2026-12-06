@@ -3,10 +3,12 @@
 A link only opens the app's approval page. It never opens the door: the administrator, signed in with the admin
 token, presses Approve or Reject there, and AccessEngine decides (resolve_hold) as for any other HOLD.
 
-Token: "<hold id>.<expiry>.<nonce>.<signature>", signature = HMAC-SHA256(server key, "<hold id>.<expiry>.<nonce>"),
-server key in <data_dir>/approval.key (created on first use, never sent anywhere). Only a hash of the nonce is
-stored, one link per HOLD: issuing a new link for the same HOLD makes the earlier one invalid. A link works until the
-HOLD's own timeout, and once: the first decision made with it uses it up.
+Token: "<hold id>.<expiry>.<nonce>.<a|r>.<signature>", signature = HMAC-SHA256(server key,
+"<hold id>.<expiry>.<nonce>.<a|r>"): each link is bound to ONE request and ONE action (a = approve, r = reject); an
+Approve link cannot reject and a Reject link cannot approve. The server key is in <data_dir>/approval.key (created on
+first use, never sent anywhere). Only a hash of the nonce is stored, one row per HOLD shared by its two links: issuing
+new links for the same HOLD makes the earlier ones invalid, and the first decision made with either link uses both up
+(claim() is one atomic UPDATE, so two simultaneous presses cannot both decide). Links work until the HOLD's timeout.
 """
 
 from __future__ import annotations
@@ -21,6 +23,9 @@ from typing import Callable
 
 from .db import Database
 
+
+
+ACTIONS = {"a": "approve", "r": "reject"}
 
 
 class ApprovalError(Exception):
@@ -46,10 +51,11 @@ class ApprovalLinks:
         self.db, self.clock = db, clock
         self.key = _key(data_dir)  # the approval_links table is part of the database schema (db.py)
 
-    def _sig(self, hold_id: int, exp: int, nonce: str) -> str:
-        return hmac.new(self.key, f"{hold_id}.{exp}.{nonce}".encode(), hashlib.sha256).hexdigest()[:40]
+    def _sig(self, hold_id: int, exp: int, nonce: str, act: str) -> str:
+        return hmac.new(self.key, f"{hold_id}.{exp}.{nonce}.{act}".encode(), hashlib.sha256).hexdigest()[:40]
 
-    def issue(self, hold_id: int, expires_at: float) -> str:
+    def issue(self, hold_id: int, expires_at: float) -> dict[str, str]:
+        """{"approve": token, "reject": token} for one HOLD."""
         exp = int(expires_at)
         nonce = secrets.token_urlsafe(18)
         with self.db.tx() as c:
@@ -57,24 +63,34 @@ class ApprovalLinks:
                       "ON CONFLICT(hold_id) DO UPDATE SET nonce_hash = excluded.nonce_hash, created_at = excluded.created_at, "
                       "expires_at = excluded.expires_at WHERE used_at IS NULL",
                       (hold_id, hashlib.sha256(nonce.encode()).hexdigest(), self.clock(), exp))
-        return f"{hold_id}.{exp}.{nonce}.{self._sig(hold_id, exp, nonce)}"
+        return {action: f"{hold_id}.{exp}.{nonce}.{act}.{self._sig(hold_id, exp, nonce, act)}" for act, action in ACTIONS.items()}
+
+    @staticmethod
+    def parse(token: str) -> tuple[int, int, str, str, str] | None:
+        parts = (token or "").split(".")
+        if len(token or "") > 200 or len(parts) != 5 or not parts[0].isdigit() or not parts[1].isdigit() or parts[3] not in ACTIONS:
+            return None
+        return int(parts[0]), int(parts[1]), parts[2], parts[3], parts[4]
 
     def check(self, token: str) -> dict:
-        """The link's row when the token is genuine. Raises ApprovalError: 404 unknown / forged, 410 expired, 409 used."""
-        parts = (token or "").split(".")
-        if len(parts) != 4 or not parts[0].isdigit() or not parts[1].isdigit() or len(token) > 200:
+        """The link's row plus its signed "action" when the token is genuine.
+        Raises ApprovalError: 404 unknown / forged / modified, 409 already used, 410 expired."""
+        p = self.parse(token)
+        if p is None:
             raise ApprovalError(404, "this approval link is not valid")
-        hold_id, exp, nonce, sig = int(parts[0]), int(parts[1]), parts[2], parts[3]
-        if not hmac.compare_digest(sig, self._sig(hold_id, exp, nonce)):
+        hold_id, exp, nonce, act, sig = p
+        if not hmac.compare_digest(sig, self._sig(hold_id, exp, nonce, act)):
             raise ApprovalError(404, "this approval link is not valid")
         row = self.db.one("SELECT * FROM approval_links WHERE hold_id = ?", (hold_id,))
-        if row is None or not hmac.compare_digest(row["nonce_hash"], hashlib.sha256(nonce.encode()).hexdigest()) or int(row["expires_at"]) != exp:
+        if row is None:
             raise ApprovalError(404, "this approval link was replaced or is not valid")
-        if row["used_at"] is not None:
+        if row["used_at"] is not None:  # the signature is ours: say what happened to this request
             raise ApprovalError(409, f"this approval link was already used ({row['used_action']})")
+        if not hmac.compare_digest(row["nonce_hash"], hashlib.sha256(nonce.encode()).hexdigest()) or int(row["expires_at"]) != exp:
+            raise ApprovalError(404, "this approval link was replaced or is not valid")
         if self.clock() > exp:
             raise ApprovalError(410, "this approval link has expired; the door stays closed")
-        return row
+        return {**row, "action": ACTIONS[act]}
 
     def claim(self, hold_id: int, action: str, actor: str) -> bool:
         """Mark the link used, once (False when another request used it first)."""

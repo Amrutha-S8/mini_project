@@ -8,14 +8,14 @@
  * A registered + allowed -> DOOR OPEN, welcome, relock -> DOOR CLOSED, "now closed"
  * B registered, deactivated -> DOOR CLOSED – ACCESS DENIED, denial voice, no unlock
  * C unknown -> UNKNOWN PERSON DETECTED, DOOR CLOSED – WAITING FOR APPROVAL, request + homeowner alert, one announcement
- * D the decision arrives (as the WhatsApp link would send it: AccessEngine's resolve) -> MANUAL ALLOW -> DOOR OPEN, approval voice
+ * D the decision arrives by the signed WhatsApp link (POST /api/approvals with the admin token) -> MANUAL ALLOW -> DOOR OPEN, approval voice
  * E rejection arrives the same way -> DOOR CLOSED – ACCESS DENIED, rejection voice. No local Approve / Reject buttons anywhere
  * F no answer -> expired after the HOLD timeout (20 s here), expiry voice, cannot be approved later
  * H mute / unmute, voice only after a click (Chrome autoplay rule); the Dashboard shows no door panel
  * G backend stopped -> DOOR CLOSED (never open)
  */
 import { createRequire } from "node:module";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -41,7 +41,21 @@ const api = async (p, init) => (await fetch(base + p, init)).json();
 const who = (w) => fetch(`${base}/__test__/who`, { method: "POST", headers: H, body: JSON.stringify({ who: w }) });
 const outbox = () => (existsSync(join(DATA, "outbox.jsonl")) ? readFileSync(join(DATA, "outbox.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
 
-const server = spawn("python3", ["tests/ui_door_server.py", DATA, port], { cwd: BE, stdio: ["ignore", "inherit", "inherit"] });
+const ADMIN_TOKEN = "door-test-admin-" + Math.random().toString(36).slice(2, 14);
+const BE_DIR = BE;
+const server = spawn("python3", ["tests/ui_door_server.py", DATA, port], { cwd: BE, stdio: ["ignore", "inherit", "inherit"], env: { ...process.env, SHS_TEST_ADMIN_TOKEN: ADMIN_TOKEN } });
+// a decision as the administrator makes it from WhatsApp: the signed link the alert carries (read from the backend's
+// database by tests/issue_approval_links.py instead of from a phone) and the explicit POST with the admin token
+const linksFor = (holdId, dataDir, dbFile, timeoutS) => JSON.parse(execFileSync("python3", ["tests/issue_approval_links.py", dataDir, dbFile, String(holdId), String(timeoutS)],
+  { cwd: BE_DIR, env: process.env }).toString());
+const answerByLink = (holdId, action, dataDir, dbFile, timeoutS, token) => {
+  const act = action === "ALLOW" ? "approve" : "reject";
+  return fetch(`${base}/api/approvals/${linksFor(holdId, dataDir, dbFile, timeoutS)[act]}`, { method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify({ action: act }) });
+};
+const answer = (id, action) => answerByLink(id, action, DATA, join(DATA, "door.db"), HOLD_TIMEOUT(), ADMIN_TOKEN);
+let HOLD_S_SET = 20;
+const HOLD_TIMEOUT = () => HOLD_S_SET;
 for (let i = 0; i < 60; i++) {
   try { if ((await fetch(base + "/api/health")).ok) break; } catch { /* starting */ }
   await sleep(250);
@@ -49,6 +63,7 @@ for (let i = 0; i < 60; i++) {
 await fetch(base + "/api/settings/alerts", { method: "PATCH", headers: H, body: JSON.stringify({ method: "both" }) });
 // the HOLD timeout the homeowner set in Settings (shortened here so the expiry can be watched)
 const HOLD_S = (await (await fetch(base + "/api/settings/system", { method: "PATCH", headers: H, body: JSON.stringify({ hold_timeout_s: 20 }) })).json()).hold_timeout_s;
+HOLD_S_SET = HOLD_S;
 
 const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH, args: ["--no-zygote", "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"] });
 const ctx = await browser.newContext({ viewport: { width: 1366, height: 768 }, permissions: ["camera"] });
@@ -150,14 +165,15 @@ try {
   check("C: notification history is honest (Submitted, never Delivered without a report)", hist.length === 1 && hist.every((h) => h.status === "submitted"), JSON.stringify(hist.map((h) => h.status)));
   await live.screenshot({ path: `${out}/C-waiting.png` });
 
-  // ---------------- D (WhatsApp is off in this test server: the decision is sent to AccessEngine's resolve, which the link also uses)
-  await fetch(`${base}/api/access/holds/${holdsC[0].id}/resolve`, { method: "POST", headers: H, body: JSON.stringify({ action: "ALLOW" }) });
+  // ---------------- D (WhatsApp is off in this test server: the signed link is read from the database instead of a phone)
+  check("D: the old direct route is closed", (await fetch(`${base}/api/access/holds/${holdsC[0].id}/resolve`, { method: "POST", headers: H, body: JSON.stringify({ action: "ALLOW" }) })).status === 410);
+  await answer(holdsC[0].id, "ALLOW");
   const openD = await waitFor(async () => (await title(live)) === OPEN, 8000);
   const dD = await lastDecision();
   check("D: Approve -> AccessEngine records a MANUAL ALLOW for the request, then DOOR OPEN", openD && dD.outcome === "ALLOW" && dD.kind === "MANUAL" && dD.parent_id === holdsC[0].id
     && (await api("/api/door")).state === "UNLOCKED", JSON.stringify(dD).slice(0, 160));
   check("D: approval announcement", await waitFor(async () => (await spoken()).includes(P.approved), 4000), JSON.stringify(await spoken()));
-  const again = await fetch(`${base}/api/access/holds/${holdsC[0].id}/resolve`, { method: "POST", headers: H, body: JSON.stringify({ action: "ALLOW" }) });
+  const again = await answer(holdsC[0].id, "ALLOW");
   check("D: the same request cannot be approved twice", again.status === 409);
   await live.screenshot({ path: `${out}/D-approved.png` });
   await leave();
@@ -167,7 +183,7 @@ try {
   await who("stranger");
   await waitFor(async () => (await title(live)) === WAITING, 15000);
   const holdE = (await pending())[0];
-  await fetch(`${base}/api/access/holds/${holdE.id}/resolve`, { method: "POST", headers: H, body: JSON.stringify({ action: "DENY" }) });
+  await answer(holdE.id, "DENY");
   const deniedE = await waitFor(async () => (await title(live)) === DENIED, 8000);
   const dE = await lastDecision();
   check("E: Reject -> DOOR CLOSED – ACCESS DENIED, recorded", deniedE && dE.outcome === "DENY" && dE.kind === "MANUAL" && (await api("/api/door")).state === "LOCKED",
@@ -184,8 +200,8 @@ try {
   check("F: no answer -> the backend expires the request (TIMEOUT DENY), door stays closed", expired && (await api("/api/door")).state === "LOCKED"
     && (await waitFor(async () => (await title(live)) === DENIED && /expired/i.test(await detail(live)), 5000)), `${await title(live)} ${await detail(live)}`);
   check("F: expiry announcement", await waitFor(async () => (await spoken()).includes(P.expired), 4000), JSON.stringify(await spoken()));
-  const late = await fetch(`${base}/api/access/holds/${holdF.id}/resolve`, { method: "POST", headers: H, body: JSON.stringify({ action: "ALLOW" }) });
-  check("F: an expired request cannot be approved", late.status === 409 && (await api("/api/door")).state === "LOCKED", late.status);
+  const late = await answer(holdF.id, "ALLOW");
+  check("F: an expired request cannot be approved", [409, 410].includes(late.status) && (await api("/api/door")).state === "LOCKED", late.status);
   await live.screenshot({ path: `${out}/F-expired.png` });
   await leave();
 

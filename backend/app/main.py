@@ -49,13 +49,13 @@ from .intel.routes import register as register_intel
 from .intel.service import IntelService
 from .events import EventLog
 from .notify import Notifier
-from .approvals import ApprovalError, ApprovalLinks
+from .approvals import ACTIONS, ApprovalError, ApprovalLinks
 from .providers import Transport, http_transport
 from .tunnel import QuickTunnel, backend_port
 from .whatsapp import NoWhatsApp, WhatsAppBridge
 from .prefs import (ALERT_LEVELS, COOLDOWN_MAX_S, COOLDOWN_MIN_S, FRAME_RATE_MAX, FRAME_RATE_MIN, AlertPrefs, CameraPrefs,
                     PrefsStore, mask_phone)
-from .schemas import (AccessSettingsUpdate, AlertPrefsUpdate, CameraPrefsUpdate, ApprovalAction, HoldResolve, LockRequest, ManualUnlock, MemberCreate,
+from .schemas import (AccessSettingsUpdate, AlertPrefsUpdate, CameraPrefsUpdate, ApprovalAction, LockRequest, ManualUnlock, MemberCreate,
                       MemberUpdate, Schedule, TestNotification)
 from .vision.matcher import Gallery
 from .guests.service import VisitorError, VisitorService
@@ -501,6 +501,19 @@ def create_app(
             raise HTTPException(401, "admin token required", headers={"WWW-Authenticate": "Bearer"})
         if request.method != "GET":  # audit trail of every authorised admin change (no bodies, no tokens)
             audit(db, f"admin@{host}", f"{request.method} {request.url.path}", clock=clock)
+
+    def require_admin_token(request: Request):
+        """The admin token, always: also on this laptop (a visitor decision must not come from any local program or page)."""
+        if not settings.admin_token:
+            raise HTTPException(503, "visitor approval needs SHS_ADMIN_TOKEN in backend/.env")
+        host, header = _client(request), request.headers.get("authorization")
+        if throttle.blocked(host):
+            raise HTTPException(429, "too many wrong admin tokens; try again in a few minutes")
+        if not _token_ok(header):
+            if header:
+                _bad_token(host)
+            raise HTTPException(401, "admin token required", headers={"WWW-Authenticate": "Bearer"})
+        audit(db, f"admin@{host}", f"{request.method} {request.url.path.rsplit('/', 1)[0]}/<link>", clock=clock)  # never the token itself
 
     public_host = urlparse(settings.public_base_url).hostname if settings.public_base_url else None
 
@@ -1008,6 +1021,8 @@ def create_app(
         records a MANUAL ALLOW (needs Manual Override on) and opens the door through the normal path."""
         if not isinstance(body, dict) or set(body) - {"access_mode", "valid_from", "valid_until", "schedule", "admit_now", "note"}:
             raise HTTPException(422, "fields: access_mode, valid_from, valid_until, schedule, admit_now, note")
+        if body.get("admit_now"):  # approving a guest never opens the door: entry is by face or by the WhatsApp approval link
+            raise HTTPException(422, "admit_now is not available: the guest enters by face, or an unknown visitor by WhatsApp approval")
         return _visitor_call(visitors.approve, rid, "homeowner", body)
 
     @app.post("/api/guests/requests/{rid}/reject", dependencies=[Depends(require_admin)])
@@ -1083,13 +1098,11 @@ def create_app(
         since = _range_start(range)
         return {"range": range, "since": since, "until": clock(), **attempt_counts(db, since)}
 
-    @app.post("/api/access/holds/{hold_id}/resolve", dependencies=[Depends(require_admin)])
-    def resolve_hold(hold_id: int, body: HoldResolve):
-        try:
-            decision = engine.resolve_hold(hold_id, Outcome(body.action), actor="homeowner", note=body.note)
-        except HoldError as e:
-            raise HTTPException(409, str(e))
-        return decision.to_dict()
+    @app.post("/api/access/holds/{hold_id}/resolve")
+    def resolve_hold(hold_id: int):
+        """Closed: a waiting request is answered only with the signed APPROVE / REJECT link from the WhatsApp alert
+        (POST /api/approvals/{token}, admin token required). Nothing is read or changed here, whoever calls it."""
+        raise HTTPException(410, "visitor requests are approved or rejected only with the APPROVE / REJECT link in the WhatsApp alert")
 
     @app.post("/api/access/manual-unlock", dependencies=[Depends(require_admin)])
     def manual_unlock(body: ManualUnlock):
@@ -1807,7 +1820,7 @@ def create_app(
         r = db.one("SELECT id FROM events WHERE type = 'access_decision' AND decision_id = ? ORDER BY id LIMIT 1", (hold_id,))
         return notifier._event(r["id"]) if r else None
 
-    def _approval_view(hold: dict) -> dict:
+    def _approval_view(hold: dict, action: str | None = None) -> dict:
         remaining = max(0.0, hold["created_at"] + settings.policy.hold_timeout_s - clock())
         state = hold["hold_state"]
         final = db.one("SELECT outcome, actor, created_at FROM access_decisions WHERE parent_id = ? ORDER BY id DESC LIMIT 1", (hold["id"],))
@@ -1815,7 +1828,7 @@ def create_app(
             state = "expired"
         return {"hold_id": hold["id"], "created_at": hold["created_at"], "camera_id": hold["camera_id"], "visitor": "Unknown",
                 "state": state, "remaining_s": round(remaining), "timeout_s": settings.policy.hold_timeout_s,
-                "result": dict(final) if final else None, "has_photo": True, "door": door.snapshot()}
+                "result": dict(final) if final else None, "has_photo": True, "door": door.snapshot(), "action": action}
 
     @app.get("/api/approvals/{token}", dependencies=[Depends(require_admin)])
     def approval_get(token: str = Path(max_length=200)):
@@ -1823,13 +1836,13 @@ def create_app(
             _link, hold = _approval(token)
         except HTTPException as e:
             if e.status_code == 409:  # already used: still show what happened
-                parts = token.split(".")
-                hold = db.one("SELECT * FROM access_decisions WHERE id = ?", (int(parts[0]),)) if parts[0].isdigit() else None
+                p = ApprovalLinks.parse(token)  # the signature was verified before a 409 is possible
+                hold = db.one("SELECT * FROM access_decisions WHERE id = ?", (p[0],)) if p else None
                 if hold is not None:
-                    return {**_approval_view(hold), "used": True, "detail": e.detail}
+                    return {**_approval_view(hold, ACTIONS[p[3]]), "used": True, "detail": e.detail}
             raise
         ev = _hold_event(hold["id"])
-        return {**_approval_view(hold), "used": False, "has_photo": bool(ev and notifier.visitor_photo(ev))}
+        return {**_approval_view(hold, _link["action"]), "used": False, "has_photo": bool(ev and notifier.visitor_photo(ev))}
 
     @app.get("/api/approvals/{token}/photo", dependencies=[Depends(require_admin)])
     def approval_photo(token: str = Path(max_length=200)):
@@ -1838,8 +1851,8 @@ def create_app(
         except HTTPException as e:
             if e.status_code != 409:
                 raise
-            parts = token.split(".")
-            hold = db.one("SELECT * FROM access_decisions WHERE id = ?", (int(parts[0]),)) if parts[0].isdigit() else None
+            p = ApprovalLinks.parse(token)
+            hold = db.one("SELECT * FROM access_decisions WHERE id = ?", (p[0],)) if p else None
             if hold is None:
                 raise
         ev = _hold_event(hold["id"])
@@ -1848,10 +1861,14 @@ def create_app(
             raise HTTPException(404, "no photo was saved for this visitor")
         return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
-    @app.post("/api/approvals/{token}", dependencies=[Depends(require_admin)])
+    @app.post("/api/approvals/{token}", dependencies=[Depends(require_admin_token)])
     def approval_decide(body: ApprovalAction, request: Request, token: str = Path(max_length=200)):
-        """Approve or reject the waiting visitor. The link is used up by the first decision; AccessEngine decides."""
+        """Approve or reject the waiting visitor: the only way to answer a request. Needs the admin token (also on this
+        laptop) and a signed link for exactly this request and this action. The first decision uses up both links of
+        the request (atomic claim); AccessEngine decides and opens the door itself."""
         link, hold = _approval(token)
+        if body.action != link["action"]:
+            raise HTTPException(403, f"this link can only {link['action']} the request")
         actor = "admin (WhatsApp link)"
         if not approvals.claim(hold["id"], body.action, f"{actor}@{_client(request)}"):
             raise HTTPException(409, "this approval link was already used")

@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 from app import photos
 from app.main import create_app
 from app.vision.runtime import FaceAnalyzer, InvalidImage
-from conftest import FakeAnalyzer, frame, jpeg_header, photo
+from conftest import whatsapp_answer, FakeAnalyzer, frame, jpeg_header, photo
 from test_api import ADMIN, stream
 
 
@@ -205,23 +205,23 @@ def _pending(client):
 def test_approving_a_hold_is_refused_after_the_member_is_deactivated(client):
     m, hold = _hold_for_amrutha(client)
     assert client.patch(f"/api/members/{m['id']}", json={"active": False}, headers=ADMIN).status_code == 200
-    r = client.post(f"/api/access/holds/{hold['id']}/resolve", json={"action": "ALLOW"}, headers=ADMIN)
+    r = whatsapp_answer(client, hold['id'], "ALLOW", headers=ADMIN)
     assert r.status_code == 409 and "deactivated" in r.json()["detail"]
     assert client.get("/api/door").json()["state"] == "LOCKED"
     assert [d["outcome"] for d in client.get("/api/access/decisions").json()["items"]] == ["HOLD"]  # no ALLOW recorded
     assert [h["id"] for h in _pending(client)] == [hold["id"]]   # the HOLD is still open, so it can be denied
-    assert client.post(f"/api/access/holds/{hold['id']}/resolve", json={"action": "DENY"}, headers=ADMIN).status_code == 200
+    assert whatsapp_answer(client, hold['id'], "DENY", headers=ADMIN).status_code == 200
     assert client.get("/api/door").json()["state"] == "LOCKED"
 
 
 def test_approving_a_hold_is_refused_after_the_member_is_deleted(client):
     m, hold = _hold_for_amrutha(client)
     assert client.delete(f"/api/members/{m['id']}", headers=ADMIN).status_code == 204
-    r = client.post(f"/api/access/holds/{hold['id']}/resolve", json={"action": "ALLOW"}, headers=ADMIN)
+    r = whatsapp_answer(client, hold['id'], "ALLOW", headers=ADMIN)
     assert r.status_code == 409 and "removed" in r.json()["detail"]
     assert client.get("/api/door").json()["state"] == "LOCKED"
     assert [d["outcome"] for d in client.get("/api/access/decisions").json()["items"]] == ["HOLD"]
-    assert client.post(f"/api/access/holds/{hold['id']}/resolve", json={"action": "DENY"}, headers=ADMIN).status_code == 200
+    assert whatsapp_answer(client, hold['id'], "DENY", headers=ADMIN).status_code == 200
 
 
 def test_deactivation_racing_the_approval_cannot_unlock(client, monkeypatch):
@@ -238,7 +238,7 @@ def test_deactivation_racing_the_approval_cannot_unlock(client, monkeypatch):
         return row
 
     monkeypatch.setattr(engine.db, "get_member", get_member_then_deactivate)
-    r = client.post(f"/api/access/holds/{hold['id']}/resolve", json={"action": "ALLOW"}, headers=ADMIN)
+    r = whatsapp_answer(client, hold['id'], "ALLOW", headers=ADMIN)
     monkeypatch.undo()
     assert r.status_code == 409 and "deactivated" in r.json()["detail"]
     assert client.get("/api/door").json()["state"] == "LOCKED"
@@ -247,6 +247,6 @@ def test_deactivation_racing_the_approval_cannot_unlock(client, monkeypatch):
 
 def test_approving_a_hold_for_an_active_member_still_unlocks(client):
     _, hold = _hold_for_amrutha(client)
-    r = client.post(f"/api/access/holds/{hold['id']}/resolve", json={"action": "ALLOW"}, headers=ADMIN)
+    r = whatsapp_answer(client, hold['id'], "ALLOW", headers=ADMIN)
     assert r.status_code == 200 and r.json()["outcome"] == "ALLOW"
     assert client.get("/api/door").json()["state"] == "UNLOCKED"

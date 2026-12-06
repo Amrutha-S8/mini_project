@@ -9,6 +9,7 @@
  *   node scripts/security-test.mjs --make-jpeg <file>          writes a labelled TEST SNAPSHOT jpeg
  *   node scripts/security-test.mjs <baseUrl> <outDir>          runs the test (env SHS_TEST_TOKEN = admin token)
  */
+import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
@@ -52,6 +53,17 @@ if (process.argv[2] === "--make-jpeg") {
 
 const [base = "http://127.0.0.1:8000", out = "screenshots"] = process.argv.slice(2);
 const TOKEN = process.env.SHS_TEST_TOKEN;
+const BE_DIR = new URL("../../backend/", import.meta.url).pathname;
+// a decision as the administrator makes it from WhatsApp: the signed link the alert carries (read from the backend's
+// database by tests/issue_approval_links.py instead of from a phone) and the explicit POST with the admin token
+const linksFor = (holdId, dataDir, dbFile, timeoutS) => JSON.parse(execFileSync("python3", ["tests/issue_approval_links.py", dataDir, dbFile, String(holdId), String(timeoutS)],
+  { cwd: BE_DIR, env: process.env }).toString());
+const answerByLink = (holdId, action, dataDir, dbFile, timeoutS, token) => {
+  const act = action === "ALLOW" ? "approve" : "reject";
+  return fetch(`${base}/api/approvals/${linksFor(holdId, dataDir, dbFile, timeoutS)[act]}`, { method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify({ action: act }) });
+};
+
 if (!TOKEN) throw new Error("set SHS_TEST_TOKEN");
 mkdirSync(out, { recursive: true });
 const context = await browser.newContext({ viewport: { width: 1920, height: 1080 }, acceptDownloads: true });
@@ -190,7 +202,8 @@ await settle();
 await snap("hold-detail");
 check("HOLD detail: WAITING FOR ADMIN APPROVAL VIA WHATSAPP, no Allow / Deny buttons", (await dialog().getByRole("button", { name: /^(Allow|Deny)$/ }).count()) === 0
   && /WAITING FOR ADMIN APPROVAL VIA WHATSAPP/.test(await text('[data-testid="se-waiting"]')));
-await apiAdmin("POST", `/api/access/holds/${approve.data.id}/resolve`, { action: "ALLOW" }); // what the WhatsApp Approve link does
+check("The old direct route is closed, also with the admin token", (await apiAdmin("POST", `/api/access/holds/${approve.data.id}/resolve`, { action: "ALLOW" })).status() === 410);
+await answerByLink(approve.data.id, "ALLOW", process.env.SHS_DATA_DIR, `${process.env.SHS_DATA_DIR}/shs.db`, 600, TOKEN);
 await settle(1500);
 const ch = await apiGet(`/api/security/events/${approve.id}`);
 check("Approval recorded by AccessEngine (HOLD -> MANUAL ALLOW)", ch.decision.hold_state === "resolved" && ch.chain.at(-1).outcome === "ALLOW" && ch.chain.at(-1).kind === "MANUAL",
@@ -206,9 +219,9 @@ await settle(1200);
 const deny = holds.find((e) => e.id !== approve.id);
 await page.locator(`tr[data-event-id="${deny.id}"]`).click();
 await settle();
-const refused = await apiAdmin("POST", `/api/access/holds/${deny.data.id}/resolve`, { action: "ALLOW" });
-check("Manual Override off: backend refuses ALLOW", refused.status() === 409, `HTTP ${refused.status()}`);
-await apiAdmin("POST", `/api/access/holds/${deny.data.id}/resolve`, { action: "DENY" });
+const refused = await answerByLink(deny.data.id, "ALLOW", process.env.SHS_DATA_DIR, `${process.env.SHS_DATA_DIR}/shs.db`, 600, TOKEN);
+check("Manual Override off: backend refuses ALLOW", refused.status === 409, `HTTP ${refused.status}`);
+await answerByLink(deny.data.id, "DENY", process.env.SHS_DATA_DIR, `${process.env.SHS_DATA_DIR}/shs.db`, 600, TOKEN);
 await settle(1500);
 const ch2 = await apiGet(`/api/security/events/${deny.id}`);
 check("Deny recorded by AccessEngine", ch2.chain.at(-1).outcome === "DENY" && ch2.chain.at(-1).kind === "MANUAL");
