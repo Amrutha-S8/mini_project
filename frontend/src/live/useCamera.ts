@@ -11,9 +11,41 @@ export interface CameraState {
   height: number;
   fps: number; // measured frames actually rendered by the video element
   label: string;
+  /** what the browser reports this camera can do in low light (it differs per camera; nothing is assumed) */
+  lowLight: LowLightInfo | null;
 }
 
-const initial: CameraState = { status: "idle", error: null, width: 0, height: 0, fps: 0, label: "" };
+export interface LowLightInfo {
+  /** "auto": continuous automatic exposure is on (we turn it on when the camera offers it); "fixed"; "not reported" */
+  exposure: "auto" | "fixed" | "not reported";
+  /** further controls the camera reports (exposure compensation, exposure time, ISO, brightness, torch): left as they are */
+  controls: string[];
+  /** an infrared camera is not available to the browser as a normal camera, so this is only a hint from the device name */
+  irName: boolean;
+}
+
+const initial: CameraState = { status: "idle", error: null, width: 0, height: 0, fps: 0, label: "", lowLight: null };
+
+/** Read the camera's low-light capabilities and switch on continuous automatic exposure when it is offered and off.
+ * Gain, exposure time and ISO are not changed: a longer exposure makes faces blurry, and the camera's own automatic
+ * exposure already balances them. Cameras that report nothing are left untouched. */
+async function lowLightSetup(track: MediaStreamTrack): Promise<LowLightInfo> {
+  type Caps = Record<string, unknown> & { exposureMode?: string[] };
+  const caps = ((track as MediaStreamTrack & { getCapabilities?: () => Caps }).getCapabilities?.() ?? {}) as Caps;
+  const settings = track.getSettings() as MediaTrackSettings & { exposureMode?: string };
+  const modes = Array.isArray(caps.exposureMode) ? caps.exposureMode : [];
+  let exposure: LowLightInfo["exposure"] = modes.length ? "fixed" : "not reported";
+  if (modes.includes("continuous")) {
+    if (settings.exposureMode !== "continuous") {
+      try {
+        await track.applyConstraints({ advanced: [{ exposureMode: "continuous" } as MediaTrackConstraintSet] });
+      } catch { /* the camera refused: keep its own setting */ }
+    }
+    exposure = (track.getSettings() as { exposureMode?: string }).exposureMode === "continuous" || settings.exposureMode === "continuous" ? "auto" : "fixed";
+  }
+  const names: Record<string, string> = { exposureCompensation: "exposure compensation", exposureTime: "exposure time", iso: "ISO", brightness: "brightness", torch: "torch" };
+  return { exposure, controls: Object.keys(names).filter((k) => k in caps).map((k) => names[k]), irName: /\b(ir|infra ?red)\b/i.test(track.label) };
+}
 
 /** Real laptop webcam via getUserMedia. Never substitutes an image or file. */
 export function useCamera(videoRef: { current: HTMLVideoElement | null }) {
@@ -55,6 +87,7 @@ export function useCamera(videoRef: { current: HTMLVideoElement | null }) {
       const v = videoRef.current!;
       v.srcObject = stream;
       await v.play();
+      const lowLight = await lowLightSetup(track).catch(() => null);
       const st = track.getSettings();
       retries.current = 0;
       setState({
@@ -64,6 +97,7 @@ export function useCamera(videoRef: { current: HTMLVideoElement | null }) {
         height: st.height ?? v.videoHeight,
         fps: 0,
         label: track.label || "Camera",
+        lowLight,
       });
     } catch (e) {
       if (my !== gen.current) return; // an older attempt failing must not stop the newer stream

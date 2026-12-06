@@ -113,7 +113,7 @@ def check(s: Settings, env: dict | None = None) -> list[Item]:
             "Cloudflare quick tunnel: a new https://*.trycloudflare.com address on every start (links sent before a restart stop working)"
             if found else "cloudflared not found: on Windows run  winget install --id Cloudflare.cloudflared")
     else:
-        add("Public https", "SHS_TUNNEL", "INFO", "not set: WhatsApp alerts carry no approval links (approve in the app); "
+        add("Public https", "SHS_TUNNEL", "INFO", "not set: WhatsApp alerts carry no approval links, so visitor requests cannot be approved; "
             "set SHS_TUNNEL=quick to answer from anywhere")
     if s.admin_token is None and (s.public_base_url or s.tunnel == "quick"):
         add("Public https", "SHS_ADMIN_TOKEN", "ERROR", "approval links need the admin token: set SHS_ADMIN_TOKEN in backend/.env")

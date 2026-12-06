@@ -865,7 +865,7 @@ function ConnectService({ ctx, save }: { ctx: Ctx; save: Save }) {
             Each link asks for the admin token and works once, for {durationText(cfg.hold_timeout_s)}.</>
             : cfg.public.problem ? <span class="am-warn-text">{cfg.public.problem}</span>
             : cfg.public.mode === "quick" ? "starting the Cloudflare tunnel…"
-            : <>off. Set <code>SHS_TUNNEL=quick</code> in backend\.env (and install cloudflared) to approve visitors from anywhere; until then approve in Live Monitoring.</>}
+            : <>off. Set <code>SHS_TUNNEL=quick</code> in backend\.env (and install cloudflared) to approve visitors from anywhere. Until then the alerts have no links and visitor requests cannot be approved (they expire, door closed).</>}
         </p>
         {cfg.latest_error && <p class="m-0 mt-4 text-10 text-(color:--text-muted)" data-testid="st-c-error">Latest problem ({CHANNEL_NAME[cfg.latest_error.channel] ?? cfg.latest_error.channel}): {cfg.latest_error.detail ?? cfg.latest_error.status}</p>}
         {hist && hist.length > 0 && (

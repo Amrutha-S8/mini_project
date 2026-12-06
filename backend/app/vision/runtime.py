@@ -19,6 +19,7 @@ from typing import Any
 
 from ..photos import PhotoError, check_dimensions, sniff
 from . import models as model_files
+from .lowlight import LOW_LIGHT_HINT, LOW_LIGHT_MIN_BRIGHTNESS, enhance_face
 
 log = logging.getLogger("shs.vision")
 
@@ -45,6 +46,7 @@ class DetectedFace:
     kps: list[tuple[float, float]] | None = None  # SCRFD 5 points: right eye, left eye, nose, mouth corners (image coords)
     brightness: float = 0.0  # mean grey level of the aligned face
     side_px: int = 0  # shorter side of the detected face box, in frame pixels
+    low_light: bool = False  # the face was dark and recognised after the low-light step (lowlight.py)
 
 
 @dataclass
@@ -71,7 +73,7 @@ class FrameAnalysis:
 
 # All quality values are measured on the ALIGNED 112x112 face, i.e. exactly the pixels ArcFace sees, not on the
 # detection box (which also holds hair and background).
-MIN_FACE_BRIGHTNESS = 35.0  # mean grey 0-255 of the aligned face
+MIN_FACE_BRIGHTNESS = 35.0  # mean grey 0-255 of the aligned face; darker faces get the low-light step (lowlight.py)
 MAX_FACE_BRIGHTNESS = 230.0
 MIN_FACE_CONTRAST = 10.0  # grey standard deviation: lower = covered, washed out or not a face
 # Sharpness = variance of the Laplacian divided by the variance of the grey levels. Dividing by the contrast makes it
@@ -98,11 +100,12 @@ def face_quality(score: float, side_px: int, sharpness: float, brightness: float
         return f"face too small ({side_px} px): move closer"
     if yaw is not None and abs(yaw) > MAX_YAW:
         return "head turned too far: look towards the camera"
-    if brightness < MIN_FACE_BRIGHTNESS:
-        return f"face too dark ({brightness:.0f}/255): add light in front of the face"
+    if brightness < LOW_LIGHT_MIN_BRIGHTNESS:
+        return f"face too dark ({brightness:.0f}/255): {LOW_LIGHT_HINT}"
     if brightness > MAX_FACE_BRIGHTNESS:
         return f"face overexposed ({brightness:.0f}/255): avoid strong light behind or on the face"
-    if contrast < MIN_FACE_CONTRAST:
+    # a dark face has proportionally less contrast; below MIN_FACE_BRIGHTNESS the floor scales with the brightness
+    if contrast < (MIN_FACE_CONTRAST if brightness >= MIN_FACE_BRIGHTNESS else 0.2 * brightness):
         return f"face area too flat ({contrast:.0f}): partly covered or out of focus"
     if sharpness < min_sharpness:
         return f"image too blurry ({sharpness:.3f}): hold still"
@@ -113,6 +116,8 @@ def enrol_quality(face: "DetectedFace", min_sharpness: float = DEFAULT_MIN_SHARP
     """Extra checks for a face that will be SAVED for registration (on top of the recognition checks)."""
     if not face.quality_ok or face.embedding is None:
         return face.quality_reason or "face not clear enough"
+    if face.low_light or (face.brightness and face.brightness < MIN_FACE_BRIGHTNESS):
+        return "too dark for registration: register the face in normal light (saved faces are what every visit is compared with)"
     side = face.side_px or min(face.box[2], face.box[3])
     if side < ENROL_MIN_FACE_PX:
         return f"face too small for registration ({side} px): move closer to the camera"
@@ -244,6 +249,12 @@ class FaceAnalyzer:
             kps = [(float(p[0]), float(p[1])) for p in kpss[i]]
             aligned = self._align(img, kpss[i])
             sharp, bright, contrast = self._aligned_stats(aligned) if aligned is not None else (0.0, 0.0, 0.0)
+            low = aligned is not None and LOW_LIGHT_MIN_BRIGHTNESS <= bright < MIN_FACE_BRIGHTNESS
+            if low:
+                # dark face: recognise a corrected copy (the frame and the saved snapshot stay unchanged). Brightness and
+                # contrast stay those of the camera's pixels; sharpness is measured on what ArcFace sees.
+                aligned = np.frombuffer(enhance_face(aligned.tobytes(), bgr=True), dtype=np.uint8).reshape(112, 112, 3)
+                sharp = self._aligned_stats(aligned)[0]
             p = estimate_pose(kps)
             reason = "face alignment failed" if aligned is None else face_quality(
                 float(score), int(min(bw, bh)), sharp, bright, contrast, self.min_det_score, self.min_face_px, self.min_sharpness,
@@ -254,7 +265,7 @@ class FaceAnalyzer:
                     emb = self._embed_aligned(aligned)
                 if emb is None:
                     reason = "face could not be encoded"
-            faces.append(DetectedFace((x1, y1, bw, bh), float(score), emb, reason is None, reason, sharp, kps, bright, int(min(bw, bh))))
+            faces.append(DetectedFace((x1, y1, bw, bh), float(score), emb, reason is None, reason, sharp, kps, bright, int(min(bw, bh)), low))
         return FrameAnalysis(w, h, faces, img)
 
     # ---------------------------------------------------------------- SCRFD

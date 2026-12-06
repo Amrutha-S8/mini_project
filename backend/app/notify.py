@@ -241,7 +241,7 @@ class Notifier:
                 wait = round(self.s.policy.hold_timeout_s)
                 return (f"unknown-hold:{d.get('id') or event.get('decision_id')}",
                         f"{hi}Smart Home Security: an UNKNOWN PERSON is at {event.get('camera_id') or 'the door'} ({at}). The door is closed and "
-                        f"waits for your approval: approve or reject it in the app within {wait} s, otherwise it expires and stays closed.",
+                        f"waits for your approval: approve or reject it with the WhatsApp link within {wait} s, otherwise it expires and stays closed.",
                         "Unknown visitor detected")
             if out == "DENY" and kind == "AUTO" and unknown:  # older records (unknown faces were denied before approvals existed)
                 if not prefs.notify_unknown_person:
@@ -480,7 +480,7 @@ class Notifier:
             base = (self.public_url() or "").rstrip("/")
             if token:
                 return text + f" Approve or reject: {base}/#/approval/{token} (works once, for {span}, needs your admin token)."
-            return text + f" Approve or reject it in the app within {span}, otherwise the door stays closed."
+            return text + f" No approval link (no public address is set up): the request expires after {span} and the door stays closed."
         lines = ["*SMART HOME SECURITY ALERT*", "", "An unknown visitor has been detected.", "Please review the attached photograph.", "",
                  "Visitor: Unknown", f"Request ID: {rid}", f"Date: {date}", f"Time: {when}"]
         if outcome != "pending":
@@ -492,8 +492,8 @@ class Notifier:
             lines += [f"APPROVE ACCESS: {base}/#/approval/{token}?a=approve", "", f"REJECT ACCESS: {base}/#/approval/{token}?a=reject", "",
                       f"The links work once, for {span}, and ask for your admin token. If nobody answers, the door stays closed."]
         else:
-            lines += ["Approve or reject it in the app (Live Monitoring). Approval links need the public address "
-                      "(SHS_TUNNEL=quick or SHS_PUBLIC_BASE_URL).", f"If nobody answers within {span}, the door stays closed."]
+            lines += ["This alert has no APPROVE / REJECT links because no public address is set up (SHS_TUNNEL=quick or "
+                      "SHS_PUBLIC_BASE_URL), so it cannot be answered.", f"The request expires after {span} and the door stays closed."]
         return "\n".join(lines)
 
     # --- sending

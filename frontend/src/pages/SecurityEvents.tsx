@@ -212,8 +212,7 @@ export function SecurityEvents() {
           latest={intel.latest} onChanged={intel.load} onError={aiError} />
       )}
       {detail !== null && (
-        <EventDetailDialog id={detail} tick={d.tick} settings={d.settings} latest={intel.latest} onAiChanged={intel.load} onAiError={aiError} onClose={() => { setDetail(null); clearRouteQuery(); }} onOpen={setDetail}
-          onResolved={(msg, tone) => { toasts.push(tone, msg, 8000); d.loadAll(); }} />
+        <EventDetailDialog id={detail} tick={d.tick} latest={intel.latest} onAiChanged={intel.load} onAiError={aiError} onClose={() => { setDetail(null); clearRouteQuery(); }} onOpen={setDetail} />
       )}
       {pickWindow && <WindowDialog initial={win} onClose={() => setPickWindow(false)}
         onApply={(w) => { setWin(w); setPage(1); setPickWindow(false); }} />}
@@ -632,20 +631,18 @@ function decisionLine(d: AccessDecisionRow) {
   return `${d.outcome} · ${d.kind.toLowerCase()} · ${who}`;
 }
 
-function EventDetailDialog({ id, tick, settings, onClose, onOpen, onResolved, latest, onAiChanged, onAiError }: {
+function EventDetailDialog({ id, tick, onClose, onOpen, latest, onAiChanged, onAiError }: {
   latest: (fingerprint: string) => AiInvestigation | null;
   onAiChanged: () => void;
   onAiError: (msg: string) => void;
   id: number;
   tick: number;
-  settings: AccessSettingsDto | null;
   onClose: () => void;
   onOpen: (id: number) => void;
-  onResolved: (msg: string, tone: "ok" | "warn" | "bad") => void;
 }) {
   const [det, setDet] = useState<SecurityEventDetail | null>(null);
   const [err, setErr] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const busy = false;
   const [imgOk, setImgOk] = useState(true);
 
   const current = useRef(id);
@@ -660,21 +657,7 @@ function EventDetailDialog({ id, tick, settings, onClose, onOpen, onResolved, la
   const row = ev ? eventRow(ev) : null;
   const dec = det?.decision ?? null;
   const pendingHold = dec?.outcome === "HOLD" && dec.hold_state === "pending";
-  const overrideOff = settings?.manual_override_enabled === false;
   const snapshotId = ev?.has_snapshot ? ev.id : det?.evidence?.event_id ?? null;
-
-  const resolve = async (action: "ALLOW" | "DENY") => {
-    if (!dec) return;
-    setBusy(true);
-    try {
-      await api.resolveHold(dec.id, action);
-      onResolved(action === "ALLOW" ? `HOLD #${dec.id} approved. AccessEngine recorded the ALLOW and unlocked the virtual door.` : `HOLD #${dec.id} denied and recorded.`, action === "ALLOW" ? "warn" : "ok");
-      await load();
-    } catch (e) {
-      setErr((e as Error).message);
-    }
-    setBusy(false);
-  };
 
   return (
     <Modal title={row ? row.title : `Event #${id}`} icon={row?.icon ?? "shieldCheck"} onClose={onClose} wide busy={busy}>
@@ -716,16 +699,12 @@ function EventDetailDialog({ id, tick, settings, onClose, onOpen, onResolved, la
           </div>
 
           {pendingHold && (
-            <section class="se-hold rounded-8 px-12 py-10" aria-label="Resolve HOLD">
-              <div class="text-12 font-semibold">This attempt is ON HOLD and waits for you</div>
+            <section class="se-hold rounded-8 px-12 py-10" aria-label="Waiting for approval" data-testid="se-waiting">
+              <div class="text-12 font-semibold">WAITING FOR ADMIN APPROVAL VIA WHATSAPP</div>
               <p class="m-0 mt-2 text-11 text-(color:--text-muted)">
-                Your choice goes to AccessEngine, which records it. Approving unlocks the virtual door. It expires {det.hold_timeout_s.toFixed(0)} s after it was created and is then denied.
+                The administrator answers with the APPROVE / REJECT link in the WhatsApp alert; AccessEngine records the decision. The door stays closed
+                until then, and the request expires {det.hold_timeout_s.toFixed(0)} s after it was created.
               </p>
-              <div class="mt-8 flex flex-wrap items-center gap-8">
-                <button type="button" class="am-btn am-btn-primary" disabled={busy || overrideOff} title={overrideOff ? "Manual Override is off in Settings" : undefined} onClick={() => resolve("ALLOW")}>Allow</button>
-                <button type="button" class="am-btn am-btn-danger" disabled={busy} onClick={() => resolve("DENY")}>Deny</button>
-                {overrideOff && <span class="text-10 text-(color:--text-muted)">Manual Override is off in Settings, so this HOLD can only be denied.</span>}
-              </div>
             </section>
           )}
 

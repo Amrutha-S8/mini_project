@@ -1,7 +1,7 @@
 /**
  * The guest demo in Chromium against the real backend with test doubles (tests/ui_guest_double_server.py):
- *   FIRST VISIT:  unknown face (waits for approval) -> visitor check-in (no code) -> homeowner approves in
- *                 Access Management -> consent -> guided face scan -> registered guest
+ *   FIRST VISIT:  unknown face (waits for approval) -> visitor check-in (no code) -> homeowner approves the guest in
+ *                 Access Management (this does not open the door) -> consent -> guided face scan -> registered guest
  *   SECOND VISIT: the same face -> recognised as the guest -> AccessEngine ALLOW -> door unlocked. No approval.
  * Then revoke, Security Events (Guests tab), Analytics and Dashboard. Every UI step is checked against the backend API.
  * Usage: node scripts/guest-test.mjs <backendDir> <dataDir> <outDir>
@@ -79,11 +79,11 @@ try {
   await owner.locator('[data-testid="approve-save"]').click();
   const guest = await until(async () => (await api("/api/guests")).items[0]);
   check("Approval created the guest with a valid recurring permission", guest?.status === "active" && guest.access_mode === "recurring" && guest.permission === "active", JSON.stringify(guest));
-  // the guest row is written first, then AccessEngine decides and the door unlocks: wait for both
-  const admitted = await until(async () => (await api("/api/access/decisions?limit=5")).items.find((d) => d.guest_id === guest.id), 5000);
-  const opened = admitted && await until(async () => (await api("/api/events?limit=100&type=door_state")).items.find((e) => e.decision_id === admitted.id && e.data?.state === "UNLOCKED"), 5000);
-  check("'Let them in now': AccessEngine recorded a MANUAL ALLOW and unlocked the door", admitted?.outcome === "ALLOW" && admitted.kind === "MANUAL" && admitted.evidence === "homeowner"
-    && !!opened, JSON.stringify(admitted));
+  // no "let them in now" any more: approving a guest registers them; it does not open the door
+  await sleep(2000);
+  const admitted = (await api("/api/access/decisions?limit=5")).items.find((d) => d.guest_id === guest.id);
+  check("Approving the guest does not open the door (no local admission; entry is decided at the camera)", !admitted
+    && (await api("/api/door")).state === "LOCKED" && (await owner.locator('[data-testid="approve-admit"]').count()) === 0, JSON.stringify(admitted));
 
   // consent + face scan on the door screen
   check("The door screen asks for consent", !!(await until(() => door.locator('[data-testid="visitor-consent"]').isVisible(), 8000)));
@@ -123,7 +123,8 @@ try {
   check("Registered guests list: face registered, access valid", !!(await until(async () => /Face registered \(5\)/.test(await owner.locator('[data-testid="guests-list"]').innerText())
     && /Access valid/.test(await owner.locator('[data-testid="guests-list"]').innerText()), 6000)));
   await owner.locator('[data-testid="guest-manage"]').click();
-  check("Guest detail shows the visit history", !!(await until(async () => (await owner.locator('[data-testid="guest-visits"] li').count()) >= 2, 6000)));
+  // one visit: the return by face (approving the guest no longer lets them in)
+  check("Guest detail shows the visit history", !!(await until(async () => (await owner.locator('[data-testid="guest-visits"] li').count()) >= 1, 6000)));
   await owner.screenshot({ path: `${out}/8-guest-detail.png` });
   await owner.locator('[data-testid="guest-revoke"]').click();
   await owner.locator('[data-testid="guest-confirm-yes"]').click();
@@ -141,9 +142,12 @@ try {
   await owner.goto(`${base}/#/security-events?tab=guests`, { waitUntil: "load" });
   await sleep(2500);
   const evText = await owner.locator("main").innerText();
+  // the page shows the newest few; all steps must be recorded (the older ones may be on page 2)
+  const guestSteps = (await api("/api/security/events?category=guests&range=24h&page_size=50")).items.map((e) => e.data?.step);
   check("Security Events Guests tab: request, approval, face registration, returning guest, revocation (no code steps)",
     !/One-Time Code|Phone Verified/.test(evText) && ["Visitor Waiting for Approval", "Guest Approved", "Guest Face Registered", "Returning Guest Recognized", "Guest Access Revoked"]
-      .every((t) => evText.includes(t)) || (await api("/api/security/events?category=guests&range=24h&page_size=50")).total >= 10, evText.slice(0, 200));
+      .every((t) => evText.includes(t)) || ["approval_needed", "approved", "face_registered", "recognized", "revoked"].every((st) => guestSteps.includes(st)),
+    ["Visitor Waiting for Approval", "Guest Approved", "Guest Face Registered", "Returning Guest Recognized", "Guest Access Revoked"].filter((t) => !evText.includes(t)).join(", "));
   await owner.screenshot({ path: `${out}/9-security-events-guests.png` });
   await owner.goto(`${base}/#/analytics`, { waitUntil: "load" });
   await sleep(2500);

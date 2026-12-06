@@ -8,8 +8,8 @@
  * A registered + allowed -> DOOR OPEN, welcome, relock -> DOOR CLOSED, "now closed"
  * B registered, deactivated -> DOOR CLOSED – ACCESS DENIED, denial voice, no unlock
  * C unknown -> UNKNOWN PERSON DETECTED, DOOR CLOSED – WAITING FOR APPROVAL, request + homeowner alert, one announcement
- * D Approve -> AccessEngine MANUAL ALLOW -> DOOR OPEN, approval voice
- * E Reject -> DOOR CLOSED – ACCESS DENIED, rejection voice
+ * D the decision arrives (as the WhatsApp link would send it: AccessEngine's resolve) -> MANUAL ALLOW -> DOOR OPEN, approval voice
+ * E rejection arrives the same way -> DOOR CLOSED – ACCESS DENIED, rejection voice. No local Approve / Reject buttons anywhere
  * F no answer -> expired after the HOLD timeout (20 s here), expiry voice, cannot be approved later
  * H mute / unmute, voice only after a click (Chrome autoplay rule); the Dashboard shows no door panel
  * G backend stopped -> DOOR CLOSED (never open)
@@ -135,8 +135,12 @@ try {
     && (await detail(live)) === "UNKNOWN PERSON DETECTED" && (await api("/api/door")).state === "LOCKED", `${await title(live)} / ${await detail(live)}`);
   const holdsC = await pending();
   check("C: one approval request recorded by AccessEngine", holdsC.length === 1 && holdsC[0].member_id === null && holdsC[0].outcome === "HOLD", JSON.stringify(holdsC).slice(0, 160));
-  check("C: the Dashboard still shows no door panel (Approve / Reject are on Live Monitoring)", (await dash.locator('[data-testid="door-title"]').count()) === 0
-    && (await dash.locator('[data-testid="door-approve"]').count()) === 0);
+  check("C: the Dashboard shows no door panel; nowhere a local Approve / Reject", (await dash.locator('[data-testid="door-title"]').count()) === 0
+    && (await dash.locator('[data-testid="door-approve"]').count()) === 0 && (await live.locator('[data-testid="door-approve"], [data-testid="door-reject"]').count()) === 0
+    && (await live.getByRole("button", { name: /^(Approve|Reject)$/ }).count()) === 0);
+  check("C: Live Monitoring shows the request and WAITING FOR ADMIN APPROVAL VIA WHATSAPP",
+    new RegExp(`Request #${holdsC[0].id} · .* · WAITING FOR ADMIN APPROVAL VIA WHATSAPP`).test(await live.locator('[data-testid="door-waiting"]').innerText().catch(() => "")),
+    await live.locator('[data-testid="door-waiting"]').innerText().catch(() => ""));
   await sleep(6000); // the visitor stays in front of the camera
   check("C: still one request and one announcement after more frames", (await pending()).length === 1 && count(await spoken(), P.unknown) === 1, JSON.stringify(await spoken()));
   const alerts = outbox().slice(sentBefore);
@@ -146,8 +150,8 @@ try {
   check("C: notification history is honest (Submitted, never Delivered without a report)", hist.length === 1 && hist.every((h) => h.status === "submitted"), JSON.stringify(hist.map((h) => h.status)));
   await live.screenshot({ path: `${out}/C-waiting.png` });
 
-  // ---------------- D
-  await live.locator('[data-testid="door-approve"]').click();
+  // ---------------- D (WhatsApp is off in this test server: the decision is sent to AccessEngine's resolve, which the link also uses)
+  await fetch(`${base}/api/access/holds/${holdsC[0].id}/resolve`, { method: "POST", headers: H, body: JSON.stringify({ action: "ALLOW" }) });
   const openD = await waitFor(async () => (await title(live)) === OPEN, 8000);
   const dD = await lastDecision();
   check("D: Approve -> AccessEngine records a MANUAL ALLOW for the request, then DOOR OPEN", openD && dD.outcome === "ALLOW" && dD.kind === "MANUAL" && dD.parent_id === holdsC[0].id
@@ -162,7 +166,8 @@ try {
   // ---------------- E
   await who("stranger");
   await waitFor(async () => (await title(live)) === WAITING, 15000);
-  await live.locator('[data-testid="door-reject"]').click();
+  const holdE = (await pending())[0];
+  await fetch(`${base}/api/access/holds/${holdE.id}/resolve`, { method: "POST", headers: H, body: JSON.stringify({ action: "DENY" }) });
   const deniedE = await waitFor(async () => (await title(live)) === DENIED, 8000);
   const dE = await lastDecision();
   check("E: Reject -> DOOR CLOSED – ACCESS DENIED, recorded", deniedE && dE.outcome === "DENY" && dE.kind === "MANUAL" && (await api("/api/door")).state === "LOCKED",

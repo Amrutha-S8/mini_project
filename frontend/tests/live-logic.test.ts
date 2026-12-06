@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { EventDto } from "../src/api/types";
-import { describeCameraError, eventToActivity, faceStyle, mapBoxToView, packFrame } from "../src/live/logic";
+import { describeCameraError, eventToActivity, faceStyle, mapBoxToView, packFrame, lowLightText } from "../src/live/logic";
 
 const ev = (type: string, data: Record<string, unknown> = {}): EventDto =>
   ({ id: 1, type, created_at: 1_700_000_000, data } as unknown as EventDto);
@@ -91,7 +91,9 @@ describe("quality labels on the face box", () => {
   test("the backend's reason becomes a short instruction", async () => {
     const { qualityLabel } = await import("../src/live/logic");
     expect(qualityLabel("face too small (30 px): move closer")).toBe("Move closer");
-    expect(qualityLabel("face too dark (20/255): add light in front of the face")).toBe("Too dark: add light");
+    expect(qualityLabel("face too dark (20/255): LOW LIGHT – FACE NOT CLEARLY VISIBLE. Please improve lighting")).toBe("LOW LIGHT");
+    expect(lowLightText({ exposure: "auto", controls: [], irName: false })).toBe("Auto · no infrared");
+    expect(lowLightText({ exposure: "not reported", controls: [], irName: true })).toBe("Not reported · IR camera?");
     expect(qualityLabel("image too blurry (0.004): hold still")).toBe("Hold still");
     expect(qualityLabel("face partly outside the picture: step into the middle of the camera view")).toBe("Step into the view");
     expect(qualityLabel("head turned too far: look towards the camera")).toBe("Face the camera");

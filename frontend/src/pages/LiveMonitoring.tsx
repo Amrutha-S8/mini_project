@@ -7,7 +7,7 @@ import { Portal } from "../components/Portal";
 import { api } from "../api/client";
 import type { EventDto, FaceDto } from "../api/types";
 import { navigate, useClock } from "../lib/hooks";
-import { eventToActivity, faceStyle, fmtStamp, fmtTime, mapBoxToView, ACTIVITY_TYPES } from "../live/logic";
+import { eventToActivity, faceStyle, fmtStamp, fmtTime, mapBoxToView, lowLightText, ACTIVITY_TYPES } from "../live/logic";
 import { useBackendFeed } from "../live/useBackendFeed";
 import { useCamera } from "../live/useCamera";
 import { useRecognition } from "../live/useRecognition";
@@ -159,6 +159,13 @@ function CameraCard({ cam, rec, videoRef, stageRef, now, onVisitor, door }: {
 
         {!live && <CameraPlaceholder state={cam.state} onStart={cam.start} />}
         {live && <VisionBanner rec={rec} />}
+        {live && faces.some((f) => !f.quality.ok && /too dark/i.test(f.quality.reason ?? "")) && (
+          <div class="low-light-banner pointer-events-none absolute top-36 left-1/2 max-w-[90%] -translate-x-1/2 rounded-8 bg-[rgba(0,4,16,0.82)] px-12 py-6 text-center"
+            role="status" data-testid="low-light">
+            <div class="text-12 font-bold text-hold">LOW LIGHT – FACE NOT CLEARLY VISIBLE</div>
+            <div class="text-11">Please improve lighting or move into the camera's illuminated area.</div>
+          </div>
+        )}
         {flash && <div class="absolute inset-0 bg-white/60" />}
 
         {live && (
@@ -374,6 +381,7 @@ function CameraStatusCard({ cam, rec, backend }: { cam: ReturnType<typeof useCam
         <Row icon="monitor" label="Resolution" value={live && cam.width ? `${cam.width} × ${cam.height}` : "-"} />
         <Row icon="gauge" label="FPS" value={live ? `${cam.fps} FPS` : "-"} />
         <Row icon="scanFace" label="Face detection" value={detection} />
+        <Row icon="sun" label="Exposure" value={!live || !cam.lowLight ? "-" : lowLightText(cam.lowLight)} />
       </div>
     </Card>
   );

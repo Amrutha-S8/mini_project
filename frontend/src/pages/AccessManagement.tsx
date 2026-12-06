@@ -67,7 +67,7 @@ export function AccessManagement() {
       {dialog?.kind === "add" && <MemberDialog member={null} onClose={close} onSaved={(r) => { toasts.push(r.tone, r.text, 9000); d.loadMembers(); }} />}
       {dialog?.kind === "edit" && <MemberDialog member={dialog.member} onClose={close} onSaved={(r) => { toasts.push(r.tone, r.text, 9000); d.loadMembers(); }} />}
       {dialog?.kind === "access" && <MemberAccessDialog member={dialog.member} onClose={close} onSaved={(t, tone) => { toasts.push(tone, t, 9000); d.loadMembers(); }} />}
-      {dialog?.kind === "pending" && <PendingApprovalsDialog onClose={close} onChanged={(t, tone) => toasts.push(tone, t, 9000)} />}
+      {dialog?.kind === "pending" && <PendingApprovalsDialog onClose={close} />}
       {dialog?.kind === "guests" && <GuestsDialog onClose={close} initialTab={waiting ? "requests" : "guests"} onChanged={(t, tone) => toasts.push(tone, t, 9000)} />}
       {dialog?.kind === "remove" && (
         <ConfirmDialog

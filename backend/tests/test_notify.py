@@ -230,7 +230,7 @@ def test_without_a_public_address_the_whatsapp_alert_says_to_answer_in_the_app(s
     visitor(db, ev, clock, settings=settings)
     n.drain()
     text = wa.sent[0]["text"]
-    assert "APPROVE ACCESS" not in text and "Approve or reject it in the app" in text and wa.sent[0]["image"] == PHOTO
+    assert "APPROVE ACCESS" not in text and "cannot be answered" in text and wa.sent[0]["image"] == PHOTO
 
 
 def test_whatsapp_waits_briefly_for_the_photo(settings, clock):

@@ -137,28 +137,16 @@ export function MemberAccessDialog({ member, onClose, onSaved }: { member: Membe
   );
 }
 
-/** Pending HOLD requests with Allow / Deny. Resolution goes through AccessEngine (POST /api/access/holds/{id}/resolve). */
-export function PendingApprovalsDialog({ onClose, onChanged }: { onClose: () => void; onChanged: (text: string, tone: "ok" | "warn" | "bad") => void }) {
+/** Pending HOLD requests, read-only: they are answered only with the WhatsApp APPROVE / REJECT links. */
+export function PendingApprovalsDialog({ onClose }: { onClose: () => void }) {
   const [items, setItems] = useState<AccessDecisionRow[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
-  const [busy, setBusy] = useState<number | null>(null);
   const load = () => api.decisions({ limit: 50, pendingHolds: true }).then((x) => { setItems(x); setErr(null); }, (e) => setErr(errText(e)));
   useEffect(() => { load(); }, []);
-  const act = async (h: AccessDecisionRow, action: "ALLOW" | "DENY") => {
-    setBusy(h.id);
-    try {
-      await api.resolveHold(h.id, action);
-      onChanged(action === "ALLOW" ? `HOLD #${h.id} approved. AccessEngine recorded the ALLOW and unlocked the virtual door.` : `HOLD #${h.id} denied and recorded.`, action === "ALLOW" ? "warn" : "ok");
-    } catch (e) {
-      onChanged(`HOLD #${h.id}: ${errText(e)}`, "bad");
-    }
-    setBusy(null);
-    load();
-  };
   return (
     <Modal title="Pending approvals" icon="circlePause" onClose={onClose} wide>
       <div class="grid gap-8 text-12" data-testid="pending-approvals">
-        <p class="m-0 text-11 text-(color:--text-muted)">Unknown visitors and faces AccessEngine could not decide on. Approve opens the virtual door through AccessEngine (it re-checks that a member is still active); Reject keeps it closed. An unanswered request expires and the door stays closed.</p>
+        <p class="m-0 text-11 text-(color:--text-muted)">Unknown visitors and faces AccessEngine could not decide on. The administrator approves or rejects each one with the link in the WhatsApp alert; the door stays closed until then. An unanswered request expires and the door stays closed.</p>
         {!items ? <div>{err ? `Not available: ${err}` : "Loading…"}</div>
           : items.length === 0 ? <div data-testid="pending-empty">No pending approvals.</div>
           : (
@@ -169,8 +157,7 @@ export function PendingApprovalsDialog({ onClose, onChanged }: { onClose: () => 
                     <span class="block font-semibold">{h.member_name ? `Possibly ${h.member_name}` : h.guest_name ? `Possibly ${h.guest_name} (guest)` : "Unknown person"} · #{h.id}</span>
                     <span class="block truncate text-11 text-(color:--text-muted)" title={h.reason}>{formatClock(new Date(h.created_at * 1000))} · {h.reason}</span>
                   </span>
-                  <button type="button" class="am-btn am-btn-sm" disabled={busy !== null} onClick={() => act(h, "DENY")}>Reject</button>
-                  <button type="button" class="am-btn am-btn-sm am-btn-primary" disabled={busy !== null} onClick={() => act(h, "ALLOW")}>Approve</button>
+                  <span class="shrink-0 text-10 font-semibold" data-testid="pending-whatsapp">WAITING FOR ADMIN APPROVAL VIA WHATSAPP</span>
                 </li>
               ))}
             </ul>

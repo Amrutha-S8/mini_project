@@ -57,7 +57,7 @@ export function faceStyle(face: Pick<FaceDto, "status" | "member" | "quality"> &
 export function qualityLabel(reason: string | null | undefined): string {
   const r = (reason ?? "").toLowerCase();
   if (r.includes("too small")) return "Move closer";
-  if (r.includes("too dark")) return "Too dark: add light";
+  if (r.includes("too dark")) return "LOW LIGHT";
   if (r.includes("overexposed")) return "Too bright";
   if (r.includes("blurry")) return "Hold still";
   if (r.includes("outside the picture")) return "Step into the view";
@@ -172,3 +172,9 @@ const timeFmt = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-d
 const dateFmt = new Intl.DateTimeFormat("en-GB", { day: "2-digit", month: "2-digit", year: "numeric" });
 export const fmtTime = (ms: number) => timeFmt.format(new Date(ms));
 export const fmtStamp = (ms: number) => `${timeFmt.format(new Date(ms))}  ${dateFmt.format(new Date(ms))}`;
+
+/** One short line for the Camera Status card: what the camera offers in low light (as the browser reports it). */
+export function lowLightText(l: { exposure: "auto" | "fixed" | "not reported"; controls: string[]; irName: boolean }): string {
+  const exp = { auto: "Auto", fixed: "Fixed", "not reported": "Not reported" }[l.exposure];
+  return `${exp} · ${l.irName ? "IR camera?" : "no infrared"}`;
+}

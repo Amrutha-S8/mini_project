@@ -122,7 +122,7 @@ curl -X POST http://127.0.0.1:8000/api/members/1/faces -H "Authorization: Bearer
      -F files=@me1.jpg -F files=@me2.jpg -F files=@me3.jpg
 ```
 
-HOLD decisions are approved or denied in **Security Events** (approving needs Manual Override on).
+HOLD decisions are approved or rejected only with the APPROVE / REJECT links in the WhatsApp alert (there are no local Approve / Reject buttons; approving needs Manual Override on).
 
 The full API is in [`docs/api.md`](docs/api.md). How recognition works, what was fixed and how it was measured: [`docs/recognition.md`](docs/recognition.md).
 
@@ -134,12 +134,12 @@ connected right now, or it failed), it goes as an **SMS through TextBee**: an An
 it from its own SIM. One message per alert: if both are queued, the first one that gets out wins. There is no email.
 For an unknown visitor the WhatsApp message carries the camera's photo and two links, **APPROVE ACCESS** and **REJECT
 ACCESS** (the SMS carries one link). A link only opens a phone-sized approval page: it asks for the admin token, shows
-the photo, and asks to confirm; AccessEngine then decides as for Approve / Reject in the app. Links are signed, work
+the photo, and asks to confirm; AccessEngine then decides. This is the only way to answer a request. Links are signed, work
 once, and expire with the request (2 minutes). To use them away from home, `SHS_TUNNEL=quick` starts a Cloudflare quick
 tunnel. The WhatsApp link is **unofficial** (whatsapp-web.js): WhatsApp may unlink it or restrict an automated number,
 so a second WhatsApp number is the safer sender.
 
-**Offline first:** recognition, AccessEngine, the door, voice and approving in the app work without internet. Alerts
+**Offline first:** recognition, AccessEngine, the door and voice work without internet; an unknown visitor then waits with the door closed (requests are answered only by WhatsApp link) until the request expires. Alerts
 wait in a SQLite queue (kept across restarts) and are retried with backoff (30 s up to every 15 min, for 24 hours). An
 alert sent after its request expired says what happened and carries no approval link; nothing is ever approved
 automatically. Statuses never claim more than the provider confirmed: *Submitted*, *Sent*, *Delivered* (WhatsApp's

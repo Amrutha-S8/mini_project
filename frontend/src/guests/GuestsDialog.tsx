@@ -203,7 +203,6 @@ function summary(p: GuestPermissionInput): string {
 function ApproveForm({ req, onCancel, onDone }: { req: VisitorRequestDto; onCancel: () => void; onDone: (t: string, tone: "ok" | "warn" | "bad") => void }) {
   const now = Math.floor(Date.now() / 1000);
   const [perm, setPerm] = useState<GuestPermissionInput>({ access_mode: "recurring", valid_from: now, valid_until: now + 30 * DAY_S, schedule: null });
-  const [admit, setAdmit] = useState(true);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const invalid = permissionError(perm);
@@ -211,7 +210,8 @@ function ApproveForm({ req, onCancel, onDone }: { req: VisitorRequestDto; onCanc
     setBusy(true);
     setErr(null);
     try {
-      const r = await api.approveVisitor(req.id, { ...perm, admit_now: admit });
+      // no 'let them in now' here: entry is decided by AccessEngine at the camera (face) or with the WhatsApp approval link
+      const r = await api.approveVisitor(req.id, { ...perm, admit_now: false });
       const entry = r.entry ? " AccessEngine recorded the entry and unlocked the virtual door." : r.entry_error ? ` Not let in now: ${r.entry_error}.` : "";
       onDone(`${req.name} is now a guest (${r.guest.describe}).${entry}`, r.entry_error ? "warn" : "ok");
     } catch (e) {
@@ -223,8 +223,6 @@ function ApproveForm({ req, onCancel, onDone }: { req: VisitorRequestDto; onCanc
     <div class="grid gap-10" data-testid="approve-form">
       <p class="m-0"><b>{req.name}</b> ({req.phone_masked}){req.purpose ? `, ${req.purpose}` : ""}: waiting at the door for your approval.</p>
       <PermissionEditor value={perm} onChange={setPerm} />
-      <label class="flex items-center gap-8"><input type="checkbox" checked={admit} onChange={(e) => setAdmit((e.target as HTMLInputElement).checked)} data-testid="approve-admit" />
-        Let them in now (AccessEngine records it as a manual ALLOW)</label>
       <div class="text-11" data-testid="approve-summary">{invalid ? <span class="text-bad">{invalid}</span> : summary(perm)}</div>
       <p class="m-0 text-11 text-(color:--text-muted)">After approval the visitor is asked, on the door screen, whether they agree to register their face. With it, later visits open the door
         automatically while this permission is valid. Without it, you approve each visit.</p>

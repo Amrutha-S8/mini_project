@@ -6,7 +6,7 @@ Alerts go by WhatsApp first, from the homeowner's own WhatsApp account linked to
 
 ## Without internet
 
-Recognition, AccessEngine decisions, the virtual door, voice announcements and approving or rejecting a visitor in the app work without internet. Alerts wait in the notification queue (stored in the database, kept across restarts) and are retried after 30 s, 1, 2, 5, 10 and then every 15 minutes for up to 24 hours. A visitor request that expired while its alert waited is sent as information only, without an approval link; an expired request is never approved.
+Recognition, AccessEngine decisions, the virtual door and voice announcements work without internet. Visitor requests are answered only with the WhatsApp APPROVE / REJECT links, so without internet (or with WhatsApp disconnected) an unknown visitor waits with the door closed until the request expires. Alerts wait in the notification queue (stored in the database, kept across restarts) and are retried after 30 s, 1, 2, 5, 10 and then every 15 minutes for up to 24 hours. A visitor request that expired while its alert waited is sent as information only, without an approval link; an expired request is never approved.
 
 ## Submitted is not delivered
 

@@ -308,13 +308,13 @@ try {
   check("K: WhatsApp unlinked -> the alert goes by the SMS backup, with the approval link; WhatsApp says why", !!smsK
     && /\/#\/approval\//.test(smsK.text) && hK.some((h) => h.channel === "whatsapp" && (h.status === "skipped" || /not configured/.test(h.error ?? ""))),
     JSON.stringify(hK.map((h) => [h.channel, h.status, h.error])));
-  // the dashboard's own buttons still work as the backup while WhatsApp is unlinked
+  // no local fallback: the visitor waits (door closed) for the administrator's answer by link
   await live.bringToFront();
-  const localBtn = await waitFor(async () => (await live.locator('[data-testid="door-approve"]').count()) > 0, 10000);
-  if (localBtn) await live.locator('[data-testid="door-approve"]').first().click();
-  check("K: with WhatsApp unlinked, Approve on the laptop still opens the door through AccessEngine", !!localBtn
-    && !!(await waitFor(async () => (await api("/api/door")).state === "UNLOCKED", 6000))
-    && (await api("/api/access/decisions?limit=1")).items[0].actor === "homeowner");
+  await sleep(3000);
+  check("K: with WhatsApp unlinked there is no local Approve / Reject; the request waits and the door stays closed",
+    (await live.locator('[data-testid="door-approve"], [data-testid="door-reject"]').count()) === 0
+    && /WAITING FOR ADMIN APPROVAL VIA WHATSAPP/.test(await live.locator('[data-testid="door-waiting"]').innerText().catch(() => ""))
+    && (await api("/api/door")).state === "LOCKED" && (await api("/api/access/decisions?pending_holds=true&limit=5")).items.length === 1);
   await who(null);
   check("No page errors", errors.length === 0, errors.join(" | "));
 } catch (e) {

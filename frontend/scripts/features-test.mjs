@@ -22,6 +22,8 @@ const fd = openSync(`${out}/backend.log`, "a");
 const be = spawn("python3", ["-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000"], { cwd: BE, env, stdio: ["ignore", fd, fd] });
 for (let i = 0; i < 60; i++) { try { if ((await fetch(base + "/api/health")).ok) break; } catch { /* starting */ } await sleep(250); }
 const api = async (p) => (await fetch(base + p)).json();
+// a change from this laptop (no admin token here); stands in for the WhatsApp link, which calls the same AccessEngine resolve
+const apiAdmin = (method, p, data) => fetch(base + p, { method, headers: { "content-type": "application/json", origin: base }, body: JSON.stringify(data) });
 const results = [];
 const check = (name, ok, detail = "") => {
   results.push({ test: name, result: ok ? "PASS" : "FAIL", detail: String(detail).slice(0, 240) });
@@ -79,7 +81,10 @@ try {
   check("Pending approvals lists the backend's pending HOLDs", (await page.locator("[data-hold-id]").count()) === pending.length && pending.length > 0, `${pending.length}`);
   await page.screenshot({ path: `${out}/p3-pending.png` });
   const h = pending[0];
-  await page.locator(`[data-hold-id="${h.id}"]`).getByRole("button", { name: "Reject" }).click();
+  check("Pending approvals are read-only: WAITING FOR ADMIN APPROVAL VIA WHATSAPP, no Approve / Reject",
+    (await page.locator(`[data-hold-id="${h.id}"]`).getByRole("button").count()) === 0
+    && /WAITING FOR ADMIN APPROVAL VIA WHATSAPP/.test(await page.locator(`[data-hold-id="${h.id}"]`).innerText()));
+  await apiAdmin("POST", `/api/access/holds/${h.id}/resolve`, { action: "DENY" }); // what the WhatsApp Reject link does
   await sleep(1500);
   const after = (await api("/api/access/decisions?pending_holds=true")).items;
   check("Deny resolves the HOLD through AccessEngine (recorded, no longer pending)", !after.some((x) => x.id === h.id)

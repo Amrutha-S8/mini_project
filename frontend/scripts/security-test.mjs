@@ -188,11 +188,11 @@ const approve = holds.find((e) => e.member_id === rohan.id);
 await page.locator(`tr[data-event-id="${approve.id}"]`).click();
 await settle();
 await snap("hold-detail");
-await dialog().getByRole("button", { name: "Allow" }).click();
-const asked = await enterTokenIfAsked();
+check("HOLD detail: WAITING FOR ADMIN APPROVAL VIA WHATSAPP, no Allow / Deny buttons", (await dialog().getByRole("button", { name: /^(Allow|Deny)$/ }).count()) === 0
+  && /WAITING FOR ADMIN APPROVAL VIA WHATSAPP/.test(await text('[data-testid="se-waiting"]')));
+await apiAdmin("POST", `/api/access/holds/${approve.data.id}/resolve`, { action: "ALLOW" }); // what the WhatsApp Approve link does
 await settle(1500);
 const ch = await apiGet(`/api/security/events/${approve.id}`);
-check("Allow on this laptop needs no admin token", !asked);
 check("Approval recorded by AccessEngine (HOLD -> MANUAL ALLOW)", ch.decision.hold_state === "resolved" && ch.chain.at(-1).outcome === "ALLOW" && ch.chain.at(-1).kind === "MANUAL",
   ch.chain.map((c) => `${c.outcome}/${c.kind}`).join(" -> "));
 check("Virtual door unlocked through AccessEngine", ch.door.some((e) => e.data.state === "UNLOCKED"));
@@ -206,10 +206,9 @@ await settle(1200);
 const deny = holds.find((e) => e.id !== approve.id);
 await page.locator(`tr[data-event-id="${deny.id}"]`).click();
 await settle();
-check("Manual Override off: Allow is disabled", await dialog().getByRole("button", { name: "Allow" }).isDisabled());
 const refused = await apiAdmin("POST", `/api/access/holds/${deny.data.id}/resolve`, { action: "ALLOW" });
 check("Manual Override off: backend refuses ALLOW", refused.status() === 409, `HTTP ${refused.status()}`);
-await dialog().getByRole("button", { name: "Deny" }).click();
+await apiAdmin("POST", `/api/access/holds/${deny.data.id}/resolve`, { action: "DENY" });
 await settle(1500);
 const ch2 = await apiGet(`/api/security/events/${deny.id}`);
 check("Deny recorded by AccessEngine", ch2.chain.at(-1).outcome === "DENY" && ch2.chain.at(-1).kind === "MANUAL");

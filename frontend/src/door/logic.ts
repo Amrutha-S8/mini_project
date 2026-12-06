@@ -15,8 +15,10 @@ export interface DoorView {
   title: string;
   /** who / why, or "" */
   detail: string;
-  /** the pending approval request (an AccessEngine HOLD) the homeowner can answer, if any */
+  /** the pending approval request (an AccessEngine HOLD), answered only from WhatsApp */
   holdId: number | null;
+  /** when that request was made (unix seconds) */
+  holdAt?: number | null;
 }
 
 export const DOOR_OPEN = "✓ DOOR OPEN";
@@ -26,6 +28,8 @@ export const DOOR_DENIED = "🔒 DOOR CLOSED – ACCESS DENIED";
 export const UNKNOWN_LABEL = "UNKNOWN PERSON DETECTED";
 export const APPROVED_LABEL = "APPROVED BY ADMIN – ACCESS GRANTED";
 export const REJECTED_LABEL = "REJECTED BY ADMIN – ACCESS DENIED";
+/** approval happens only with the WhatsApp links on the administrator's phone: no local Approve / Reject */
+export const WAITING_WHATSAPP = "WAITING FOR ADMIN APPROVAL VIA WHATSAPP";
 /** " · via WhatsApp" when the administrator answered with the WhatsApp approval link */
 const via = (d: Pick<DecisionDto, "actor"> | null | undefined) => (d && /whatsapp/i.test(d.actor ?? "") ? " · via WhatsApp" : "");
 
@@ -71,7 +75,7 @@ export function doorView({ reachable, door, pending, last, now }: DoorInputs): D
   const hold = pending[0];
   if (hold) {
     const who = whoOf(hold);
-    return { tone: "waiting", title: DOOR_WAITING, detail: who ? `${who}: recognition uncertain` : UNKNOWN_LABEL, holdId: hold.id };
+    return { tone: "waiting", title: DOOR_WAITING, detail: who ? `${who}: recognition uncertain` : UNKNOWN_LABEL, holdId: hold.id, holdAt: hold.created_at };
   }
   if (last && last.outcome === "DENY" && now - last.created_at <= DENIED_SHOW_S) {
     const who = whoOf(last);

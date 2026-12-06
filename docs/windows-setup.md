@@ -455,11 +455,25 @@ stop working. Do not change the `TEXTBEE_*` lines by hand: Settings writes them 
 1. **Disconnect** WhatsApp, trigger an unknown visitor. **Expected:** one SMS (with one approval link) instead of the
    WhatsApp message; the history shows WhatsApp *Not sent: already sent by SMS* or *not configured*. Connect WhatsApp again.
 2. Turn the laptop's Wi-Fi off. Let a registered person and an unknown visitor come to the camera. **Expected:** the
-   registered person gets DOOR OPEN as usual; the visitor gets DOOR CLOSED – WAITING FOR APPROVAL; **Approve** in Live
-   Monitoring works. Settings shows the alert(s) as *Pending … retrying automatically*.
+   registered person gets DOOR OPEN as usual; the visitor gets DOOR CLOSED – WAITING FOR APPROVAL and *WAITING FOR ADMIN
+   APPROVAL VIA WHATSAPP*. There is no Approve button on the laptop, so the request expires after 2 minutes and the door
+   stays closed. Settings shows the alert(s) as *Pending … retrying automatically*.
 3. Turn Wi-Fi on again. **Expected:** within about 15 minutes (usually sooner) **one** message about the visitor. If the
    request was already answered or expired, it only says what happened and has **no** approval link.
 4. Restart the backend while an alert is pending. **Expected:** it is still sent once afterwards.
+
+## M2. Recognition in low light
+
+Test with an enrolled person, one condition at a time: normal light, reduced light, dim light, lights off (only
+ambient light), and infrared only if your camera has it. For each one note what Live Monitoring shows: the face box label,
+the similarity (in Recent Camera Activity / Security Events), the door, and *Camera Status → Exposure*. Then repeat
+with a person who is not enrolled: they must never be shown as a member.
+
+* Faces with a brightness of about 22–35/255 now get a low-light correction before recognition (thresholds unchanged).
+* Darker faces show **LOW LIGHT – FACE NOT CLEARLY VISIBLE**: nothing is decided until a usable frame arrives.
+* *Exposure: Auto* means the app switched the camera's automatic exposure on; *Not reported* means the browser cannot
+  control this camera. Most laptop webcams have no infrared light: in a really dark room add a small light at the door.
+* Faces are never registered from a dark frame: register in normal light.
 
 ## N. Configure the AI provider (optional)
 
