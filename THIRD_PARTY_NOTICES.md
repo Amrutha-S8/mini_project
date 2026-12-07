@@ -41,3 +41,18 @@ THE SOFTWARE.
 | [qrcode](https://github.com/soldair/node-qrcode) | MIT | The QR code image shown in Settings |
 | [TextBee Android app](https://textbee.dev) (installed on your phone, not part of this project) | see TextBee | Sends the backup SMS from the phone's SIM; the backend only calls TextBee's REST API (`backend/app/providers.py`, written from TextBee's public API documentation) |
 | [cloudflared](https://github.com/cloudflare/cloudflared) (separate program, installed with winget) | Apache-2.0 | The optional quick tunnel for approval links |
+
+## WhatsApp buttons proof of concept (`backend/whatsapp_buttons_poc`, not used by the app)
+
+Installed with `npm install` in that folder only:
+
+| Package | Licence | Used for |
+|---|---|---|
+| [baileys](https://github.com/WhiskeySockets/Baileys) 7.1.1 | MIT | Linked-device login, sending the alert, receiving button replies (unofficial; not affiliated with WhatsApp) |
+| [pino](https://github.com/pinojs/pino) | MIT | The logger Baileys needs (kept silent) |
+| [qrcode](https://github.com/soldair/node-qrcode) | MIT | The QR code shown in the terminal |
+
+The interactive message shape and its extra stanza nodes in `lib/approval-buttons.js` were re-written (not copied)
+after studying [BaileysHelper](https://github.com/sb3awis/BaileysHelper) (package `baileys_helper`, ISC, by
+mehebub648) and [Baileys-buttons](https://github.com/Geolavor/Baileys-buttons) (`@itsukichan/baileys`, MIT,
+Copyright (c) 2024 Itsukichann).
