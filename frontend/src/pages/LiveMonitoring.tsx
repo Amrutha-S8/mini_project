@@ -5,15 +5,16 @@ import { Icon, type IconName } from "../components/Icon";
 import { SecureShield } from "../components/Graphics";
 import { Portal } from "../components/Portal";
 import { api } from "../api/client";
-import type { EventDto, FaceDto } from "../api/types";
+import type { EventDto } from "../api/types";
 import { navigate, useClock } from "../lib/hooks";
-import { eventToActivity, faceStyle, fmtStamp, fmtTime, mapBoxToView, lowLightText, ACTIVITY_TYPES } from "../live/logic";
+import { eventToActivity, fmtStamp, fmtTime, lowLightText, ACTIVITY_TYPES } from "../live/logic";
 import { useBackendFeed } from "../live/useBackendFeed";
 import { useCamera } from "../live/useCamera";
 import { useRecognition } from "../live/useRecognition";
 import { VisitorDialog } from "../guests/VisitorDialog";
 import { DoorPanel } from "../door/DoorPanel";
-import { faceDoorChip, UNKNOWN_LABEL } from "../door/logic";
+import { EntranceScene } from "../live/EntranceScene";
+import { FaceVisibility } from "../live/FaceVisibility";
 import { useDoorStatus, type DoorStatus } from "../door/useDoorStatus";
 
 const ALERT_WINDOW_S = 10 * 60;
@@ -93,24 +94,11 @@ function CameraCard({ cam, rec, videoRef, stageRef, now, onVisitor, door }: {
   onVisitor: () => void;
 }) {
   const live = cam.state.status === "live";
-  const [view, setView] = useState({ w: 0, h: 0 });
   const [flash, setFlash] = useState(false);
-
-  useEffect(() => {
-    const el = stageRef.current;
-    if (!el) return;
-    const ro = new ResizeObserver(() => setView({ w: el.clientWidth, h: el.clientHeight }));
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
 
   const det = rec.detections;
   const fresh = det && performance.now() - det.receivedAt < 1200;
   const faces = live && fresh && det.frame ? det.faces : [];
-  // Space (in design units, 1 unit = root font-size / 16) covered by banners at the top
-  // of the stage. Name labels that would sit under a banner are moved inside the box.
-  const topReserve = (rec.vision?.test_double ? 24 : 0) + (visionBannerText(rec) ? 34 : 0);
-  const unit = parseFloat(getComputedStyle(document.documentElement).fontSize) / 16 || 1;
 
   const capture = () => {
     const v = videoRef.current;
@@ -146,18 +134,12 @@ function CameraCard({ cam, rec, videoRef, stageRef, now, onVisitor, door }: {
       </div>
 
       <div ref={stageRef} class="camera-stage relative mt-8 flex-1 overflow-hidden rounded-8 bg-[#01040f]">
-        <video ref={videoRef} class={`h-full w-full object-cover ${live ? "" : "invisible"}`} muted playsInline autoplay aria-label="Live camera video" />
-
-        {live && det?.frame && (
-          <div class="pointer-events-none absolute inset-0" aria-live="polite">
-            {faces.map((f) => {
-              const rect = mapBoxToView(f.box, det.frame!, view);
-              return <FaceBox key={f.track_id} face={f} rect={rect} labelInside={rect.top / unit < topReserve + 32} door={door} />;
-            })}
-          </div>
-        )}
-
-        {!live && <CameraPlaceholder state={cam.state} onStart={cam.start} />}
+        {/* the webcam keeps running for recognition; it is shown as the face crop in Face Visibility, not full size */}
+        <video ref={videoRef} class="entrance-video" muted playsInline autoplay aria-label="Live camera video" />
+        <EntranceScene open={door.door?.state === "UNLOCKED"}
+          tone={door.pending.length ? "waiting" : door.door?.state === "UNLOCKED" ? "open" : door.door ? "closed" : "unknown"} />
+        <FaceVisibility videoRef={videoRef} faces={faces} frame={det?.frame} door={door} live={live}
+          placeholder={<CameraPlaceholder state={cam.state} onStart={cam.start} />} />
         {live && <VisionBanner rec={rec} />}
         {live && faces.some((f) => !f.quality.ok && /too dark/i.test(f.quality.reason ?? "")) && (
           <div class="low-light-banner pointer-events-none absolute top-36 left-1/2 max-w-[90%] -translate-x-1/2 rounded-8 bg-[rgba(0,4,16,0.82)] px-12 py-6 text-center"
@@ -207,35 +189,6 @@ function LiveChip({ status }: { status: string }) {
       <span class={`status-dot inline-block h-7 w-7 rounded-full ${live ? "blink bg-ok text-ok" : "bg-[#6b7fa8] text-[#6b7fa8]"}`} />
       {live ? "LIVE" : status === "starting" ? "STARTING" : "OFFLINE"}
     </span>
-  );
-}
-
-function FaceBox({ face, rect, labelInside, door }: { face: FaceDto; rect: { left: number; top: number; width: number; height: number }; labelInside: boolean; door: DoorStatus }) {
-  const s = faceStyle(face);
-  // the door, as the backend reports it: never ALLOW / DENY / HOLD, and never "open" before the backend unlocked it
-  const chip = faceDoorChip(face, door.door, door.pendingIds);
-  return (
-    <div
-      class={`face-box face-${s.tone} absolute`}
-      style={{ left: `${rect.left}px`, top: `${rect.top}px`, width: `${rect.width}px`, height: `${rect.height}px`, "--c": s.color }}
-      data-status={face.status}
-    >
-      <div class={`face-label absolute ${labelInside ? "top-4" : "-top-28"} left-1/2 flex -translate-x-1/2 items-center gap-5 rounded-6 px-8 py-3 text-11 font-semibold whitespace-nowrap`}>
-        {face.status === "unknown" ? UNKNOWN_LABEL : s.label}
-        {face.status === "recognized" && <Icon name="check" size="0.75rem" strokeWidth={3} />}
-        {face.status === "unknown" && <Icon name="triangleAlert" size="0.75rem" strokeWidth={2.6} />}
-      </div>
-      {(chip || face.similarity !== null) && (
-        <div class="absolute -bottom-20 left-1/2 flex -translate-x-1/2 gap-4 text-9 font-semibold whitespace-nowrap">
-          {chip && <span class={`door-chip door-chip-${chip.tone} rounded-4 px-5 py-1`} data-testid="face-door">{chip.text}</span>}
-          {face.similarity !== null && (
-            <span class="rounded-4 bg-[rgba(0,4,16,0.7)] px-5 py-1 text-(color:--text-muted)" title="Cosine similarity from the ArcFace model">
-              sim {face.similarity.toFixed(2)}
-            </span>
-          )}
-        </div>
-      )}
-    </div>
   );
 }
 
