@@ -134,8 +134,9 @@ function CameraCard({ cam, rec, videoRef, stageRef, now, onVisitor, door }: {
         <div class="camera-stage lm-stage relative overflow-hidden rounded-8 bg-[#01040f]">
           {/* the webcam keeps running for recognition; it is shown as the face crop in Face Visibility, not full size */}
           <video ref={videoRef} class="entrance-video" muted playsInline autoplay aria-label="Live camera video" />
-          <EntranceScene open={door.door?.state === "UNLOCKED"}
-            tone={door.pending.length ? "waiting" : door.door?.state === "UNLOCKED" ? "open" : door.door ? "closed" : "unknown"} />
+          {/* the leaves follow the same door view as Access Status (backend state and deadline), so they always agree */}
+          <EntranceScene open={door.view.tone === "open"}
+            tone={door.view.tone === "open" ? "open" : door.view.tone === "waiting" ? "waiting" : door.door ? "closed" : "unknown"} />
           {live && <VisionBanner rec={rec} />}
           {live && faces.some((f) => !f.quality.ok && /too dark/i.test(f.quality.reason ?? "")) && (
             <div class="low-light-banner pointer-events-none absolute top-36 left-1/2 max-w-[90%] -translate-x-1/2 rounded-8 bg-[rgba(0,4,16,0.82)] px-12 py-6 text-center"
@@ -167,7 +168,7 @@ function CameraCard({ cam, rec, videoRef, stageRef, now, onVisitor, door }: {
 
       <div class="lm-lower">
         <section class="lm-box lm-access" aria-label="Access status">
-          <h3 class="lm-box-title"><Icon name={door.door?.state === "UNLOCKED" ? "lockOpen" : "lock"} size="1.1rem" strokeWidth={2.2} /> Access Status</h3>
+          <h3 class="lm-box-title"><Icon name={door.view.tone === "open" ? "lockOpen" : "lock"} size="1.1rem" strokeWidth={2.2} /> Access Status</h3>
           {/* the virtual door exactly as the backend reports it (AccessEngine decides; this only shows it) */}
           <DoorPanel status={door} />
         </section>

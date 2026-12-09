@@ -373,14 +373,27 @@ def create_app(
         else:
             load_vision()
         task = asyncio.create_task(_housekeeping()) if background else None
+        relock = asyncio.create_task(_door_relock()) if background else None
         yield
         if task:
             task.cancel()
+        if relock:
+            relock.cancel()
         notifier.stop()
         intel.stop()
         await run_in_threadpool(whatsapp.stop)
         if tunnel is not None:
             await run_in_threadpool(tunnel.stop)
+
+    async def _door_relock():
+        """Relocks the virtual door at its deadline (to about 50 ms), not at the next 1-second housekeeping pass."""
+        while True:
+            left = door.seconds_to_relock()
+            await asyncio.sleep(0.5 if left is None else min(0.5, max(0.02, left)))
+            try:
+                door.tick()
+            except Exception:
+                log.exception("door relock failed")
 
     async def _housekeeping():
         last_cleanup = time.time()

@@ -22,7 +22,7 @@ export interface DoorStatus {
 const POLL_MS = 10_000;
 
 export function useDoorStatus(): DoorStatus {
-  const [s, setS] = useState<{ door: DoorDto | null; pending: DecisionDto[]; last: DecisionDto | null; reachable: boolean | null }>(
+  const [s, setS] = useState<{ door: DoorDto | null; pending: DecisionDto[]; last: DecisionDto | null; reachable: boolean | null; skew?: number }>(
     { door: null, pending: [], last: null, reachable: null });
   const [now, setNow] = useState(() => Date.now() / 1000);
   const loadRef = useRef<() => void>(() => undefined);
@@ -30,13 +30,24 @@ export function useDoorStatus(): DoorStatus {
   useEffect(() => {
     let alive = true;
     const ctrl = new AbortController();
+    let seq = 0, applied = 0; // a slower, older response never overwrites a newer one
+    let relockTimer = 0;
     const load = async () => {
+      const mine = ++seq;
       try {
         const [door, pending, recent] = await Promise.all([api.door(ctrl.signal), api.decisions({ limit: 10, pendingHolds: true }, ctrl.signal),
           api.decisions({ limit: 1 }, ctrl.signal)]);
-        if (alive) setS({ door, pending, last: recent[0] ?? null, reachable: true });
+        if (!alive || mine < applied) return;
+        applied = mine;
+        const skew = typeof door.server_time === "number" ? door.server_time - Date.now() / 1000 : 0;
+        setS({ door, pending, last: recent[0] ?? null, reachable: true, skew });
+        // ask again right after the backend's relock deadline (the live event normally arrives first)
+        window.clearTimeout(relockTimer);
+        if (door.state === "UNLOCKED" && door.unlocked_until) {
+          relockTimer = window.setTimeout(load, Math.max(0, (door.unlocked_until - skew - Date.now() / 1000) * 1000) + 150);
+        }
       } catch (e) {
-        if (alive && (e as Error).name !== "AbortError") setS((x) => ({ ...x, reachable: false }));
+        if (alive && mine >= applied && (e as Error).name !== "AbortError") setS((x) => ({ ...x, reachable: false }));
       }
     };
     loadRef.current = load;
@@ -47,8 +58,8 @@ export function useDoorStatus(): DoorStatus {
     );
     // no requests while the backend is known to be offline (the live-update connection reports when it is back)
     const t = window.setInterval(() => { if (!document.hidden && backendState() !== "offline") load(); }, POLL_MS);
-    const clock = window.setInterval(() => setNow(Date.now() / 1000), 1000);
-    return () => { alive = false; ctrl.abort(); off(); window.clearInterval(t); window.clearInterval(clock); };
+    const clock = window.setInterval(() => setNow(Date.now() / 1000), 250); // fine enough for the opening / closing phases
+    return () => { alive = false; ctrl.abort(); off(); window.clearInterval(t); window.clearInterval(clock); window.clearTimeout(relockTimer); };
   }, []);
 
   const view = doorView({ ...s, now });

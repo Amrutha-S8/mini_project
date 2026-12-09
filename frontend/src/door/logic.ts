@@ -23,6 +23,11 @@ export interface DoorView {
 
 export const DOOR_OPEN = "✓ DOOR OPEN";
 export const DOOR_CLOSED = "🔒 DOOR CLOSED";
+export const DOOR_OPENING = "DOOR OPENING…";
+export const DOOR_CHECKING = "DOOR STATUS…";
+export const DOOR_CLOSING = "DOOR CLOSING…";
+/** how long the door animation takes (matches the CSS transition of the entrance scene) */
+export const DOOR_TRANSITION_S = 1.1;
 export const DOOR_WAITING = "🔒 DOOR CLOSED – WAITING FOR APPROVAL";
 export const DOOR_DENIED = "🔒 DOOR CLOSED – ACCESS DENIED";
 export const UNKNOWN_LABEL = "UNKNOWN PERSON DETECTED";
@@ -45,6 +50,8 @@ export interface DoorInputs {
   last: DecisionDto | null;
   /** unix seconds */
   now: number;
+  /** backend clock minus this browser's clock, in seconds (from the door's server_time) */
+  skew?: number;
 }
 
 export function whoOf(d: Pick<DecisionDto, "member_name" | "guest_name"> | null | undefined): string | null {
@@ -61,16 +68,26 @@ export function shortReason(reason: string | null | undefined): string {
   return r.replace(/^(homeowner resolved HOLD #\d+ as DENY:?\s*)/i, "").replace(/^HOLD #\d+ not resolved within (\d+) s$/i, "no answer within $1 s");
 }
 
-export function doorView({ reachable, door, pending, last, now }: DoorInputs): DoorView {
+export function doorView({ reachable, door, pending, last, now: clientNow, skew = 0 }: DoorInputs): DoorView {
+  const now = clientNow + skew; // all door times are the backend's
   if (reachable === false || !door) {
-    return { tone: "closed", title: DOOR_CLOSED, detail: reachable === false ? "Backend unavailable: the door stays closed" : "Checking the door…", holdId: null };
+    // backend unavailable: fail safe, closed. Not loaded yet (page just opened or refreshed): do not claim a state
+    if (reachable === false) return { tone: "closed", title: DOOR_CLOSED, detail: "Backend unavailable: the door stays closed", holdId: null };
+    return { tone: "closed", title: DOOR_CHECKING, detail: "Checking the door…", holdId: null };
+  }
+  if (door.state === "UNLOCKED" && door.unlocked_until !== null && now >= door.unlocked_until) {
+    // the backend's deadline has passed: it relocks now (to about 50 ms); never shown as open past it
+    return { tone: "closed", title: DOOR_CLOSING, detail: "relocking automatically", holdId: null };
+  }
+  if (door.state === "LOCKED" && door.last_decision_id !== null && now - door.since < DOOR_TRANSITION_S && now >= door.since - 1) {
+    return { tone: "closed", title: DOOR_CLOSING, detail: "relocked", holdId: null };
   }
   if (door.state === "UNLOCKED") {
     const by = last && last.id === door.last_decision_id ? last : null;
     const who = by && by.kind === "MANUAL" && by.parent_id ? [whoOf(by), APPROVED_LABEL + via(by)].filter(Boolean).join(" · ")
       : whoOf(by) ?? (by?.kind === "MANUAL" ? "Opened by the administrator" : "");
     const left = door.unlocked_until ? Math.max(0, Math.ceil(door.unlocked_until - now)) : null;
-    return { tone: "open", title: DOOR_OPEN, detail: [who, left !== null ? `closes in ${left} s` : "stays open until locked"].filter(Boolean).join(" · "), holdId: null };
+    return { tone: "open", title: now - door.since < DOOR_TRANSITION_S ? DOOR_OPENING : DOOR_OPEN, detail: [who, left !== null ? `closes in ${left} s` : "stays open until locked"].filter(Boolean).join(" · "), holdId: null };
   }
   const hold = pending[0];
   if (hold) {

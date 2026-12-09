@@ -237,6 +237,7 @@ class AccessEngine:
         self.settings = settings  # current homeowner switches (AccessSettingsStore.get)
         self._lock = threading.RLock()
         self._last: dict[tuple[str, int], tuple[Outcome, float]] = {}
+        self._seen: dict[tuple[str, int], float] = {}  # last time decide() saw each tracked face
 
     # --- camera path
     def decide(self, camera_id: str, track_id: int, history: Iterable[Observation]) -> tuple[Assessment, Decision | None]:
@@ -258,6 +259,9 @@ class AccessEngine:
             return assessment, None
         key = (camera_id, track_id)
         with self._lock:
+            prev_seen, self._seen[key] = self._seen.get(key), now
+            if len(self._seen) > 500:  # forget faces not seen for a minute
+                self._seen = {k: t for k, t in self._seen.items() if now - t < 60.0}
             if proposal.outcome is Outcome.HOLD and self._hold_not_needed(camera_id, track_id, proposal, now):
                 return assessment, None
             last = self._last.get(key)
@@ -265,6 +269,10 @@ class AccessEngine:
                 last_outcome, last_ts = last
                 same = last_outcome is proposal.outcome
                 if same and now - last_ts < self.policy.decision_cooldown_s:
+                    return assessment, None
+                # one ALLOW per tracked face: a person who stays in view after entering does not reopen the door when it
+                # relocks (the cooldown ends just as the door closes). Leaving the camera and coming back is a new track.
+                if same and proposal.outcome is Outcome.ALLOW and prev_seen is not None and now - prev_seen <= self.CONTINUOUS_GAP_S:
                     return assessment, None
                 if not same and now - last_ts < self.policy.min_decision_gap_s:
                     return assessment, None
@@ -276,6 +284,8 @@ class AccessEngine:
     # an unknown face at the same camera this soon after another one is taken as the same visitor (looked away and back,
     # which gives the face a new track id); later it is a new visit with its own request
     UNKNOWN_MERGE_S = 30.0
+    # frames of one tracked face further apart than this are a new presence (track ids can repeat after a reconnect)
+    CONTINUOUS_GAP_S = 3.0
 
     def _hold_not_needed(self, camera_id: str, track_id: int, p: Proposal, now: float) -> bool:
         """One approval request at a time: no second HOLD while this face (or, for an unknown visitor, any unknown face at

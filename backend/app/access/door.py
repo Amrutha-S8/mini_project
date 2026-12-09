@@ -43,11 +43,13 @@ class VirtualDoor:
             self._log("UNLOCKED", decision.id, f"ALLOW decision #{decision.id} ({decision.member_name or 'member'})", emit=False)
             was = self.state
             self.state = "UNLOCKED"
-            # auto relock off: stays unlocked until POST /api/door/lock (locking is always allowed)
-            self.unlocked_until = now + self.unlock_seconds if self.auto_relock else None
-            self.last_decision_id = decision.id
             if was != "UNLOCKED":
                 self.since = now
+                # auto relock off: stays unlocked until POST /api/door/lock (locking is always allowed)
+                self.unlocked_until = now + self.unlock_seconds if self.auto_relock else None
+            # already open: the relock deadline is kept. A repeated ALLOW (the same person still in view) never extends
+            # how long the door stays open; it relocks at the deadline set when it opened.
+            self.last_decision_id = decision.id
             self._emit("UNLOCKED", decision.id, f"ALLOW decision #{decision.id} ({decision.member_name or 'member'})")
 
     def _check_recorded(self, decision: Decision, now: float) -> None:
@@ -81,6 +83,10 @@ class VirtualDoor:
                     deadline = self.clock() + unlock_seconds
                     self.unlocked_until = deadline if self.unlocked_until is None else min(self.unlocked_until, deadline)
 
+    def seconds_to_relock(self) -> float | None:
+        with self._lock:
+            return None if self.state != "UNLOCKED" or self.unlocked_until is None else self.unlocked_until - self.clock()
+
     def tick(self) -> None:
         with self._lock:
             if self.state == "UNLOCKED" and self.unlocked_until is not None and self.clock() >= self.unlocked_until:
@@ -97,6 +103,7 @@ class VirtualDoor:
                 "auto_relock": self.auto_relock,
                 "relock_seconds": self.unlock_seconds,
                 "virtual": True,
+                "server_time": self.clock(),  # lets a client measure its clock offset against unlocked_until
             }
 
     def _log(self, state: str, decision_id: int | None, reason: str, emit: bool = True) -> None:

@@ -98,7 +98,7 @@ class Settings:
     min_sharpness: float = 0.02  # contrast-normalised sharpness of the aligned face (vision/runtime.py)
     max_frame_bytes: int = 2_000_000
     # door / notifications / retention
-    unlock_seconds: float = 5.0
+    unlock_seconds: float = 10.0
     notify_cooldown_s: float = 120.0
     snapshot_retention_days: int = 30
     # SMS backup: TextBee (https://textbee.dev), an Android phone with the TextBee app sends the SMS from its own SIM.
@@ -192,7 +192,7 @@ def load_settings() -> Settings:
         min_face_px=_i("SHS_MIN_FACE_PX", 48),
         # SHS_MIN_SHARPNESS (old raw Laplacian scale, default 40) is ignored: on the new scale it would reject every face
         min_sharpness=_f("SHS_MIN_FACE_SHARPNESS", 0.02),
-        unlock_seconds=_f("SHS_UNLOCK_SECONDS", 5.0),
+        unlock_seconds=_f("SHS_UNLOCK_SECONDS", 10.0),
         notify_cooldown_s=_f("SHS_NOTIFY_COOLDOWN_S", 120.0),
         snapshot_retention_days=_i("SHS_SNAPSHOT_RETENTION_DAYS", 30),
         textbee_enabled=(os.environ.get("TEXTBEE_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")),

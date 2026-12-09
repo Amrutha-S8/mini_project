@@ -119,6 +119,8 @@ export interface DoorDto {
   virtual: boolean;
   auto_relock?: boolean;
   relock_seconds?: number;
+  /** backend clock when this snapshot was taken */
+  server_time?: number;
 }
 
 export interface SystemStatusDto {

@@ -247,3 +247,89 @@ def test_every_decision_is_recorded(env):
     issued.append(eng.resolve_hold(issued[2].id, Outcome.DENY, actor="homeowner"))
     rows = db.query("SELECT id, outcome FROM access_decisions ORDER BY id")
     assert [(r["id"], r["outcome"]) for r in rows] == [(d.id, d.outcome.value) for d in issued]
+
+
+# ------------------------------------------------------------ 10-second auto relock (regression)
+@pytest.fixture
+def env10(clock):
+    db = Database(":memory:")
+    door = VirtualDoor(db, 10.0, clock=clock)
+    eng = AccessEngine(db, door, P, clock=clock, local_time=lambda ts: WHEN)
+    m = db.create_member("Amrutha S", "family", None)
+    return db, door, eng, m, clock
+
+
+def test_default_open_time_is_ten_seconds():
+    from app.access.settings import AccessSettings
+    from app.config import Settings
+    assert Settings().unlock_seconds == 10.0 and AccessSettings().relock_seconds == 10.0
+
+
+def test_door_relocks_at_the_ten_second_deadline(env10):
+    db, door, eng, m, clock = env10
+    d = eng.decide("cam", 1, frames(clock, m["id"], 0.6))[1]
+    opened = clock()
+    snap = door.snapshot()
+    assert d.outcome is Outcome.ALLOW and snap["state"] == "UNLOCKED" and snap["unlocked_until"] == pytest.approx(opened + 10.0)
+    clock.advance(9.95)
+    assert door.snapshot()["state"] == "UNLOCKED" and door.seconds_to_relock() == pytest.approx(0.05)
+    clock.advance(0.05)
+    door.tick()
+    assert door.snapshot()["state"] == "LOCKED"
+    lock_row = db.one("SELECT created_at, reason FROM door_state_log ORDER BY id DESC LIMIT 1")
+    assert lock_row["created_at"] - opened == pytest.approx(10.0) and "auto-relock" in lock_row["reason"]
+
+
+def test_repeated_allow_does_not_extend_the_open_time(env10):
+    db, door, eng, m, clock = env10
+    eng.decide("cam", 1, frames(clock, m["id"], 0.6))
+    deadline = door.snapshot()["unlocked_until"]
+    clock.advance(4.0)
+    again = eng.decide("cam", 2, frames(clock, m["id"], 0.6))[1]  # a new track of the same person, still in view
+    if again is not None and again.outcome is Outcome.ALLOW:
+        assert door.snapshot()["state"] == "UNLOCKED"
+    assert door.snapshot()["unlocked_until"] == deadline  # not reset
+    clock.advance(deadline - clock())
+    door.tick()
+    assert door.snapshot()["state"] == "LOCKED"
+
+
+def test_snapshot_carries_server_time_and_a_fresh_door_starts_locked(clock):
+    db = Database(":memory:")
+    door = VirtualDoor(db, 10.0, clock=clock)  # what a backend restart does: the door is created locked
+    s = door.snapshot()
+    assert s["state"] == "LOCKED" and s["unlocked_until"] is None and s["server_time"] == clock()
+    assert door.seconds_to_relock() is None
+
+
+def test_hold_and_deny_never_open_the_door(env10):
+    db, door, eng, m, clock = env10
+    eng.decide("cam", 1, frames(clock, None, 0.1))  # unknown face: HOLD for approval
+    assert door.snapshot()["state"] == "LOCKED"
+
+
+def test_person_staying_in_view_does_not_reopen_the_door_after_it_relocks(env10):
+    """Regression: the cooldown (10 s) ended as the door relocked (10 s), so the same face reopened it at once."""
+    db, door, eng, m, clock = env10
+    h = frames(clock, m["id"], 0.6)
+    assert eng.decide("cam", 1, h)[1].outcome is Outcome.ALLOW
+    for _ in range(150):  # 30 s more of the same face, same track, 5 frames per second
+        clock.advance(0.2)
+        h.append(obs(m["id"], 0.6, ts=clock()))
+        assert eng.decide("cam", 1, h)[1] is None
+        door.tick()
+    assert door.snapshot()["state"] == "LOCKED"
+    assert db.one("SELECT COUNT(*) n FROM access_decisions WHERE outcome = 'ALLOW'")["n"] == 1
+    # leaving and coming back (a new track) is a new entry, decided by AccessEngine as usual
+    assert eng.decide("cam", 2, frames(clock, m["id"], 0.6))[1].outcome is Outcome.ALLOW
+    assert door.snapshot()["state"] == "UNLOCKED"
+
+
+def test_a_repeated_track_id_later_is_a_new_entry(env10):
+    """Track ids can start again at 1 (camera reconnect): a face seen again after a gap is decided as a new entry."""
+    db, door, eng, m, clock = env10
+    assert eng.decide("cam", 1, frames(clock, m["id"], 0.6))[1].outcome is Outcome.ALLOW
+    clock.advance(60.0)
+    door.tick()
+    assert door.snapshot()["state"] == "LOCKED"
+    assert eng.decide("cam", 1, frames(clock, m["id"], 0.6))[1].outcome is Outcome.ALLOW

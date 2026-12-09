@@ -212,7 +212,7 @@ await snap("members-page");
 await page.locator("nav a", { hasText: "Settings" }).click();
 await page.waitForTimeout(1500);
 const s0 = await apiGet("/api/access/settings");
-await page.locator('[data-testid="st-relock-seconds"]').selectOption("10");
+await page.locator('[data-testid="st-relock-seconds"]').selectOption("5"); // the default is 10 s: change it to something else
 await page.getByRole("switch", { name: "Face Recognition access", exact: true }).click();
 await page.waitForTimeout(300);
 const s0b = await apiGet("/api/access/settings");
@@ -225,7 +225,7 @@ await page.locator('[data-testid="st-save"]').click(); // main-page cards are sa
 await page.waitForTimeout(1200);
 const s2 = await apiGet("/api/access/settings");
 check("Main-card changes wait for Save Changes", s0b.relock_seconds === s0.relock_seconds && s0b.face_access_enabled === s0.face_access_enabled, JSON.stringify(s0b));
-check("Auto Lock seconds saved in backend", s0.relock_seconds === 5 && s1.relock_seconds === 10 && (await apiGet("/api/door")).relock_seconds === 10, `${s0.relock_seconds} -> ${s1.relock_seconds}`);
+check("Auto Lock seconds saved in backend", s0.relock_seconds === 10 && s1.relock_seconds === 5 && (await apiGet("/api/door")).relock_seconds === 5, `${s0.relock_seconds} -> ${s1.relock_seconds}`);
 check("Face Recognition switch saved in backend (off, then on)", s1.face_access_enabled === false && s2.face_access_enabled === true && /wait for your approval/.test(faceOffText));
 const settingEvents = (await apiGet("/api/events?type=settings&limit=10")).items.length;
 check("Setting changes are logged as events", settingEvents >= 3, `${settingEvents} settings events`);
@@ -255,7 +255,7 @@ await page.waitForTimeout(800);
 
 // auto relock after 10 s
 await page.waitForTimeout(9500);
-check("Door relocks automatically after the configured 10 s", (await apiGet("/api/door")).state === "LOCKED");
+check("Door relocks automatically after the configured time", (await apiGet("/api/door")).state === "LOCKED");
 
 // ---------------------------------------------------------------- 12-13. activity (Security Events) + statistics (Analytics)
 await page.locator("nav a", { hasText: "Security Events" }).click();

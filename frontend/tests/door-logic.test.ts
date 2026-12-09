@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import type { DecisionDto, DoorDto, EventDto } from "../src/api/types";
-import { DOOR_CLOSED, DOOR_DENIED, DOOR_OPEN, DOOR_WAITING, doorView, faceDoorChip, PHRASES, phraseFor } from "../src/door/logic";
+import { DOOR_CHECKING, DOOR_CLOSED, DOOR_CLOSING, DOOR_DENIED, DOOR_OPEN, DOOR_OPENING, DOOR_WAITING, doorView, faceDoorChip, PHRASES, phraseFor } from "../src/door/logic";
 import { _resetVoice, announce, pickVoice, REPEAT_MS } from "../src/voice/announcer";
 
 const T = 1_800_000_000;
@@ -40,7 +40,7 @@ describe("door view follows the backend only", () => {
   });
   test("approved by the administrator (here with the WhatsApp link): ACCESS GRANTED, door open", () => {
     const ok = dec("ALLOW", { id: 12, kind: "MANUAL", parent_id: 4, actor: "admin (WhatsApp link)" });
-    const v = doorView({ reachable: true, door: { ...door("UNLOCKED"), last_decision_id: 12, unlocked_until: T + 5 }, pending: [], last: ok, now: T });
+    const v = doorView({ reachable: true, door: { ...door("UNLOCKED"), since: T - 2, last_decision_id: 12, unlocked_until: T + 5 }, pending: [], last: ok, now: T });
     expect(v).toMatchObject({ tone: "open", title: DOOR_OPEN, detail: "APPROVED BY ADMIN – ACCESS GRANTED · via WhatsApp · closes in 5 s" });
     expect(PHRASES.approved).toBe("The admin has approved your access. The door is open. Please enter.");
     expect(PHRASES.rejected).toBe("Your access has been denied by the admin. Entry is not permitted.");
@@ -121,4 +121,32 @@ describe("voice queue", () => {
     expect(pickVoice(voices)).toBe(1);
     expect(pickVoice([{ name: "Hindi", lang: "hi-IN", localService: true }])).toBe(-1);
   });
+});
+
+describe("door phases follow the backend's door times (regression: door shown open after it closed)", () => {
+  const open = door("UNLOCKED", { since: T, unlocked_until: T + 10, last_decision_id: 7 });
+  const at = (d: DoorDto, now: number, skew = 0) => doorView({ reachable: true, door: d, pending: [], last: null, now, skew });
+  test("opening during the animation, then open with the countdown", () => {
+    expect(at(open, T + 0.5)).toMatchObject({ tone: "open", title: DOOR_OPENING });
+    expect(at(open, T + 2)).toMatchObject({ tone: "open", title: DOOR_OPEN, detail: "closes in 8 s" });
+  });
+  test("never open past the backend's deadline, even before the relock reaches this browser", () => {
+    expect(at(open, T + 10)).toMatchObject({ tone: "closed", title: DOOR_CLOSING });
+    expect(at(open, T + 25).tone).toBe("closed");
+  });
+  test("closing right after the backend relocked, then closed", () => {
+    const locked = door("LOCKED", { since: T + 10, last_decision_id: 7 });
+    expect(at(locked, T + 10.4)).toMatchObject({ tone: "closed", title: DOOR_CLOSING });
+    expect(at(locked, T + 12)).toMatchObject({ tone: "closed", title: DOOR_CLOSED });
+    expect(at(door("LOCKED", { since: T }), T + 0.2).title).toBe(DOOR_CLOSED); // startup lock is not a "closing"
+  });
+  test("door times are the backend's: a browser clock 30 s behind still closes at the deadline", () => {
+    expect(at(open, T + 10 - 30, 30).title).toBe(DOOR_CLOSING);
+    expect(at(open, T + 5 - 30, 30).title).toBe(DOOR_OPEN);
+  });
+});
+
+test("before the first answer after a refresh the page does not claim CLOSED (the door may be open)", () => {
+  expect(doorView({ reachable: null, door: null, pending: [], last: null, now: T }).title).toBe(DOOR_CHECKING);
+  expect(doorView({ reachable: false, door: null, pending: [], last: null, now: T }).title).toBe(DOOR_CLOSED); // backend down: fail safe
 });
