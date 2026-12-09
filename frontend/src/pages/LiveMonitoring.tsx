@@ -5,7 +5,7 @@ import { Icon, type IconName } from "../components/Icon";
 import { SecureShield } from "../components/Graphics";
 import { Portal } from "../components/Portal";
 import { api } from "../api/client";
-import type { EventDto } from "../api/types";
+import type { EventDto, FaceDto } from "../api/types";
 import { navigate, useClock } from "../lib/hooks";
 import { eventToActivity, fmtStamp, fmtTime, lowLightText, ACTIVITY_TYPES } from "../live/logic";
 import { useBackendFeed } from "../live/useBackendFeed";
@@ -14,7 +14,9 @@ import { useRecognition } from "../live/useRecognition";
 import { VisitorDialog } from "../guests/VisitorDialog";
 import { DoorPanel } from "../door/DoorPanel";
 import { EntranceScene } from "../live/EntranceScene";
-import { FaceVisibility } from "../live/FaceVisibility";
+import { FaceVisibility, mainFace } from "../live/FaceVisibility";
+import { faceStyle } from "../live/logic";
+import { UNKNOWN_LABEL } from "../door/logic";
 import { useDoorStatus, type DoorStatus } from "../door/useDoorStatus";
 
 const ALERT_WINDOW_S = 10 * 60;
@@ -127,47 +129,52 @@ function CameraCard({ cam, rec, videoRef, stageRef, now, onVisitor, door }: {
   };
 
   return (
-    <Card label="Front door camera" class="camera-card flex flex-col px-12 pt-10 pb-10" delay={60}>
-      <div class="flex h-26 items-center justify-between px-2">
-        <CardTitle icon="video">Front Door Camera</CardTitle>
-        <LiveChip status={cam.state.status} />
-      </div>
-
-      <div ref={stageRef} class="camera-stage relative mt-8 flex-1 overflow-hidden rounded-8 bg-[#01040f]">
-        {/* the webcam keeps running for recognition; it is shown as the face crop in Face Visibility, not full size */}
-        <video ref={videoRef} class="entrance-video" muted playsInline autoplay aria-label="Live camera video" />
-        <EntranceScene open={door.door?.state === "UNLOCKED"}
-          tone={door.pending.length ? "waiting" : door.door?.state === "UNLOCKED" ? "open" : door.door ? "closed" : "unknown"} />
+    <Card label="Front door camera" class="camera-card lm-card flex flex-col" delay={60}>
+      <div ref={stageRef} class="lm-main">
+        <div class="camera-stage lm-stage relative overflow-hidden rounded-8 bg-[#01040f]">
+          {/* the webcam keeps running for recognition; it is shown as the face crop in Face Visibility, not full size */}
+          <video ref={videoRef} class="entrance-video" muted playsInline autoplay aria-label="Live camera video" />
+          <EntranceScene open={door.door?.state === "UNLOCKED"}
+            tone={door.pending.length ? "waiting" : door.door?.state === "UNLOCKED" ? "open" : door.door ? "closed" : "unknown"} />
+          {live && <VisionBanner rec={rec} />}
+          {live && faces.some((f) => !f.quality.ok && /too dark/i.test(f.quality.reason ?? "")) && (
+            <div class="low-light-banner pointer-events-none absolute top-36 left-1/2 max-w-[90%] -translate-x-1/2 rounded-8 bg-[rgba(0,4,16,0.82)] px-12 py-6 text-center"
+              role="status" data-testid="low-light">
+              <div class="text-12 font-bold text-hold">LOW LIGHT – FACE NOT CLEARLY VISIBLE</div>
+              <div class="text-11">Please improve lighting or move into the camera's illuminated area.</div>
+            </div>
+          )}
+          {flash && <div class="absolute inset-0 bg-white/60" />}
+          {live && (
+            <div class="live-stamp absolute left-8 rounded-6 bg-[rgba(0,4,16,0.72)] px-8 py-3 text-11 font-medium tabular-nums">
+              {fmtStamp(now)}
+            </div>
+          )}
+          {live && (
+            // the door screen's way in for visitors who were not recognised (first visit: name and phone, then the homeowner approves)
+            <button type="button" data-testid="visitor-open" onClick={onVisitor}
+              class={`visitor-chip live-stamp absolute right-8 flex h-26 cursor-pointer items-center gap-6 rounded-6 px-10 text-11 font-semibold ${
+                faces.some((f) => f.status === "unknown" || f.status === "uncertain") ? "visitor-chip-alert" : ""}`}>
+              <Icon name="userPlus" size="0.9rem" strokeWidth={2.2} />
+              {faces.some((f) => f.status === "unknown" || f.status === "uncertain") ? "Not recognised? Visitor check-in" : "Visitor check-in"}
+            </button>
+          )}
+        </div>
         <FaceVisibility videoRef={videoRef} faces={faces} frame={det?.frame} door={door} live={live}
+          badge={<LiveChip status={cam.state.status} />}
           placeholder={<CameraPlaceholder state={cam.state} onStart={cam.start} />} />
-        {live && <VisionBanner rec={rec} />}
-        {live && faces.some((f) => !f.quality.ok && /too dark/i.test(f.quality.reason ?? "")) && (
-          <div class="low-light-banner pointer-events-none absolute top-36 left-1/2 max-w-[90%] -translate-x-1/2 rounded-8 bg-[rgba(0,4,16,0.82)] px-12 py-6 text-center"
-            role="status" data-testid="low-light">
-            <div class="text-12 font-bold text-hold">LOW LIGHT – FACE NOT CLEARLY VISIBLE</div>
-            <div class="text-11">Please improve lighting or move into the camera's illuminated area.</div>
-          </div>
-        )}
-        {flash && <div class="absolute inset-0 bg-white/60" />}
-
-        {live && (
-          <div class="live-stamp absolute left-8 rounded-6 bg-[rgba(0,4,16,0.72)] px-8 py-3 text-11 font-medium tabular-nums">
-            {fmtStamp(now)}
-          </div>
-        )}
-        {live && (
-          // the door screen's way in for visitors who were not recognised (first visit: name and phone, then the homeowner approves)
-          <button type="button" data-testid="visitor-open" onClick={onVisitor}
-            class={`visitor-chip live-stamp absolute right-8 flex h-26 cursor-pointer items-center gap-6 rounded-6 px-10 text-11 font-semibold ${
-              faces.some((f) => f.status === "unknown" || f.status === "uncertain") ? "visitor-chip-alert" : ""}`}>
-            <Icon name="userPlus" size="0.9rem" strokeWidth={2.2} />
-            {faces.some((f) => f.status === "unknown" || f.status === "uncertain") ? "Not recognised? Visitor check-in" : "Visitor check-in"}
-          </button>
-        )}
-        <div class="door-overlay"><DoorPanel status={door} compact /></div>
       </div>
 
-      <div class="mt-10 grid grid-cols-5 gap-10">
+      <div class="lm-lower">
+        <section class="lm-box lm-access" aria-label="Access status">
+          <h3 class="lm-box-title"><Icon name={door.door?.state === "UNLOCKED" ? "lockOpen" : "lock"} size="1.1rem" strokeWidth={2.2} /> Access Status</h3>
+          {/* the virtual door exactly as the backend reports it (AccessEngine decides; this only shows it) */}
+          <DoorPanel status={door} />
+        </section>
+        <DetailsBox face={mainFace(faces)} seenAt={det && faces.length ? Date.now() - (performance.now() - det.receivedAt) : null} />
+      </div>
+
+      <div class="lm-controls">
         <CtlButton icon="play" label="Start" onClick={cam.start} disabled={cam.state.status === "live" || cam.state.status === "starting"} />
         <CtlButton icon="square" label="Stop" onClick={cam.stop} disabled={!live} danger />
         <CtlButton icon="refreshCw" label="Refresh" onClick={cam.start} disabled={cam.state.status === "starting"} />
@@ -175,6 +182,32 @@ function CameraCard({ cam, rec, videoRef, stageRef, now, onVisitor, door }: {
         <CtlButton icon="camera" label="Capture" onClick={capture} disabled={!live} title="Save the current frame to your computer" />
       </div>
     </Card>
+  );
+}
+
+const MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const p2 = (n: number) => String(n).padStart(2, "0");
+const longStamp = (t: number) => {
+  const d = new Date(t);
+  return `${p2(d.getDate())} ${MON[d.getMonth()]} ${d.getFullYear()}, ${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`;
+};
+
+function DetailsBox({ face, seenAt }: { face: FaceDto | null; seenAt: number | null }) {
+  const who = face ? (face.status === "unknown" ? UNKNOWN_LABEL : faceStyle(face).label) : "None";
+  const rows: [string, string, string][] = [
+    ["Detected Person", who, "detail-person"],
+    ["Detection Time", face && seenAt ? longStamp(seenAt) : "—", "detail-time"],
+    ["Confidence", face && face.similarity !== null ? `${(face.similarity * 100).toFixed(0)}% (similarity ${face.similarity.toFixed(2)})` : "N/A", "detail-confidence"],
+  ];
+  return (
+    <section class="lm-box lm-details" aria-label="Details">
+      <h3 class="lm-box-title"><Icon name="info" size="1.1rem" strokeWidth={2.2} /> Details</h3>
+      <dl class="lm-dl">
+        {rows.map(([k, v, id]) => (
+          <div key={k} class="lm-row"><dt>{k}</dt><span class="lm-colon" aria-hidden="true">:</span><dd data-testid={id}>{v}</dd></div>
+        ))}
+      </dl>
+    </section>
   );
 }
 
@@ -187,7 +220,7 @@ function LiveChip({ status }: { status: string }) {
       }`}
     >
       <span class={`status-dot inline-block h-7 w-7 rounded-full ${live ? "blink bg-ok text-ok" : "bg-[#6b7fa8] text-[#6b7fa8]"}`} />
-      {live ? "LIVE" : status === "starting" ? "STARTING" : "OFFLINE"}
+      {live ? "Real-Time" : status === "starting" ? "Starting" : "Offline"}
     </span>
   );
 }

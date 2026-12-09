@@ -41,13 +41,14 @@ function FaceCrop({ videoRef, face, frame }: { videoRef: { current: HTMLVideoEle
   return <canvas ref={canvas} width={320} height={320} class="fv-crop" data-testid="face-crop" aria-label="Live face from the camera" />;
 }
 
-export function FaceVisibility({ videoRef, faces, frame, door, live, placeholder }: {
+export function FaceVisibility({ videoRef, faces, frame, door, live, placeholder, badge }: {
   videoRef: { current: HTMLVideoElement | null };
   faces: FaceDto[];
   frame: { w: number; h: number } | undefined;
   door: DoorStatus;
   live: boolean;
   placeholder?: ComponentChildren;
+  badge?: ComponentChildren;
 }) {
   const face = live && frame ? mainFace(faces) : null;
   const s = face ? faceStyle(face) : null;
@@ -55,10 +56,13 @@ export function FaceVisibility({ videoRef, faces, frame, door, live, placeholder
   const ok = face?.status === "recognized";
   return (
     <aside class={`face-visibility ${face ? `fv-${s!.tone}` : "fv-empty"}`} aria-label="Face visibility" aria-live="polite" data-testid="face-visibility">
-      <h3 class="fv-title">
-        <span class={`fv-dot ${ok ? "fv-dot-ok" : ""}`}><Icon name={ok ? "check" : "scanFace"} size="0.8rem" strokeWidth={3} /></span>
-        Face Visibility
-      </h3>
+      <div class="fv-head">
+        <h3 class="fv-title">
+          <span class={`fv-dot ${ok ? "fv-dot-ok" : ""}`}><Icon name={ok ? "check" : "camera"} size="0.8rem" strokeWidth={2.6} /></span>
+          Face Visibility
+        </h3>
+        {badge}
+      </div>
       <div class="fv-preview" style={s ? { "--c": s.color } : undefined}>
         {face && frame ? (
           // keeps the existing face-box / face-label / face-door hooks: same data, new place
