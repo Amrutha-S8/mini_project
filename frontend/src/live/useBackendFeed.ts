@@ -1,3 +1,4 @@
+import { backendState } from "../lib/backend";
 import { useEffect, useState } from "preact/hooks";
 import { api, subscribeEvents } from "../api/client";
 import type { DoorDto, EventDto, SystemStatusDto } from "../api/types";
@@ -39,7 +40,8 @@ export function useBackendFeed(): BackendFeed {
         else setFeed((f) => ({ ...f, reachable: false }));
       },
     );
-    const poll = window.setInterval(refresh, 15000);
+    // no requests while the backend is known to be offline (the live-update connection reports when it is back)
+    const poll = window.setInterval(() => { if (!document.hidden && backendState() !== "offline") refresh(); }, 15000);
     return () => {
       alive = false;
       ctrl.abort();

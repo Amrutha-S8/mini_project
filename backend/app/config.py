@@ -9,17 +9,37 @@ from pathlib import Path
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
 
 
-def _load_dotenv(path: Path) -> None:
-    """Minimal .env loader (KEY=VALUE lines). Existing environment variables win."""
-    if not path.is_file():
-        return
-    for raw in path.read_text(encoding="utf-8").splitlines():
+def parse_dotenv(text: str) -> dict[str, str]:
+    """KEY=VALUE lines. Tolerates what Windows editors produce: a UTF-8 byte-order mark (Notepad), CRLF line ends,
+    'export KEY=...', and a trailing ' # comment' after an unquoted value (that comment used to become part of the value,
+    e.g. a phone number, which then failed validation and looked like 'not set')."""
+    out: dict[str, str] = {}
+    for raw in text.lstrip("\ufeff").splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, value = line.split("=", 1)
-        key, value = key.strip(), value.strip().strip('"').strip("'")
-        os.environ.setdefault(key, value)
+        key = key.strip()
+        if key.startswith("export "):
+            key = key[len("export "):].strip()
+        value = value.strip()
+        if value[:1] in ('"', "'") and value.count(value[0]) >= 2:
+            value = value[1:value.index(value[0], 1)]
+        else:
+            value = value.split(" #", 1)[0].split("\t#", 1)[0].strip()
+        if key:
+            out[key] = value
+    return out
+
+
+def _load_dotenv(path: Path) -> None:
+    """Load backend/.env. Existing environment variables win, except empty ones (an empty TEXTBEE_* set in Windows
+    would otherwise hide the value saved in .env)."""
+    if not path.is_file():
+        return
+    for key, value in parse_dotenv(path.read_text(encoding="utf-8")).items():
+        if not os.environ.get(key):
+            os.environ[key] = value
 
 
 def _f(name: str, default: float) -> float:
@@ -49,7 +69,7 @@ class AccessPolicy:
     unknown_frames: int = 3
     decision_cooldown_s: float = 10.0
     min_decision_gap_s: float = 2.0
-    hold_timeout_s: float = 60.0
+    hold_timeout_s: float = 120.0  # an approval request (HOLD) waits 2 minutes for the administrator
     # liveness (access/liveness.py): off | hold. "hold" = an automatic ALLOW needs proof of a 3D head; otherwise HOLD.
     liveness: str = "off"
     liveness_min_range: float = 0.08  # nose parallax / eye distance needed; measure with scripts/liveness_probe.py
@@ -74,20 +94,29 @@ class Settings:
     # vision quality gates
     det_size: int = 640
     min_det_score: float = 0.60
-    min_face_px: int = 60
-    min_sharpness: float = 40.0
+    min_face_px: int = 48  # shorter side of the face box in frame pixels (Live Monitoring sends 960-wide frames)
+    min_sharpness: float = 0.02  # contrast-normalised sharpness of the aligned face (vision/runtime.py)
     max_frame_bytes: int = 2_000_000
     # door / notifications / retention
-    unlock_seconds: float = 5.0
+    unlock_seconds: float = 10.0
     notify_cooldown_s: float = 120.0
     snapshot_retention_days: int = 30
-    twilio_account_sid: str | None = None
-    twilio_auth_token: str | None = None
-    twilio_whatsapp_from: str | None = None
-    twilio_sms_from: str | None = None
+    # SMS backup: TextBee (https://textbee.dev), an Android phone with the TextBee app sends the SMS from its own SIM.
+    # The API key and device id stay in backend/.env only; they are never returned by the API or logged.
+    textbee_enabled: bool = True  # TEXTBEE_ENABLED=0 turns SMS off whatever the Settings switch says
+    textbee_api_key: str | None = None
+    textbee_device_id: str | None = None  # optional: which registered phone sends (default: TextBee picks the account's device)
+    textbee_base_url: str = "https://api.textbee.dev/api/v1"  # TEXTBEE_BASE_URL only for a self-hosted TextBee server
+    # WhatsApp: your own WhatsApp account as a linked device (whatsapp-web.js bridge, backend/whatsapp_bridge). UNOFFICIAL:
+    # not supported by WhatsApp, may disconnect, and may get the number restricted. The session stays in data_dir.
+    whatsapp_enabled: bool = True  # start the bridge when a linked session exists (Settings > Connect starts it otherwise)
+    whatsapp_node: str = "node"  # Node.js 18+ executable
+    whatsapp_chrome: str | None = None  # optional: a Chrome/Edge executable instead of the one puppeteer downloads
+    # visitor alerts with real APPROVE / DENY buttons through a SEPARATE linked device (Baileys, backend/baileys_bridge).
+    # UNOFFICIAL and off by default; whatsapp-web.js with the signed links stays the fallback.
+    whatsapp_buttons: bool = False
+    # recipients when the homeowner profile has none (older installs kept them in .env)
     homeowner_phone: str | None = None
-    # approved WhatsApp template (Content SID, "HX..."); needed outside the 24-hour customer-service window
-    twilio_whatsapp_content_sid: str | None = None
 
     max_photo_bytes: int = 5_000_000  # member profile / enrolment photos
 
@@ -98,13 +127,21 @@ class Settings:
     llm_api_key: str | None = None
     llm_timeout_s: float = 25.0
     llm_share_names: str = "auto"  # auto: real names only to a provider on this computer; yes / no
+    # where in-app changes to secrets (AI key) are saved: backend/.env (git-ignored). None = do not persist (tests)
+    env_file: Path | None = None
     embed_model: str | None = None  # optional provider embedding model for the knowledge base (same base URL)
     ai_auto_investigate: bool = True
     ai_daily_report_hour: int = 21  # local hour after which the day's report is generated (-1 = off)
     knowledge_dir: Path = BACKEND_ROOT / "knowledge"
-    # https address Twilio can reach (e.g. a tunnel). Set = WhatsApp alerts attach the snapshot via a signed,
-    # 15-minute link. Unset (default) = no snapshot leaves the laptop.
+    # public https address (a named tunnel on your own domain): used for the WhatsApp approval links.
     public_base_url: str | None = None
+    # "quick": run a Cloudflare quick tunnel (cloudflared, no account) at start and use its https address for approval
+    # links. Its address changes on every start. "off" (default): only SHS_PUBLIC_BASE_URL (e.g. a named tunnel).
+    tunnel: str = "off"
+    # first-time visitors: request limits and the homeowner's approval window
+    visitor_host_hourly_limit: int = 10  # new visitor requests per device per hour
+    visitor_approval_timeout_s: float = 1800.0  # a verified request waits this long for the homeowner, then expires
+    guest_face_window_s: float = 1800.0  # after approval or entry, the visitor's screen may register the face for this long
 
     @property
     def snapshots_dir(self) -> Path:
@@ -131,7 +168,7 @@ def load_settings() -> Settings:
         unknown_frames=_i("SHS_UNKNOWN_FRAMES", 3),
         decision_cooldown_s=_f("SHS_DECISION_COOLDOWN_S", 10.0),
         min_decision_gap_s=_f("SHS_MIN_DECISION_GAP_S", 2.0),
-        hold_timeout_s=_f("SHS_HOLD_TIMEOUT_S", 60.0),
+        hold_timeout_s=_f("SHS_HOLD_TIMEOUT_S", 120.0),
         liveness=(os.environ.get("SHS_LIVENESS") or "off").strip().lower(),
         liveness_min_range=_f("SHS_LIVENESS_MIN_RANGE", 0.08),
         liveness_frames=_i("SHS_LIVENESS_FRAMES", 6),
@@ -149,21 +186,24 @@ def load_settings() -> Settings:
         admin_token=os.environ.get("SHS_ADMIN_TOKEN") or None,
         loopback_trusted=(os.environ.get("SHS_LOOPBACK_TRUSTED", "1").strip().lower() not in ("0", "false", "no", "off")),
         allowed_origins=tuple(o.strip() for o in origins.split(",") if o.strip()) if origins else Settings.allowed_origins,
-        allowed_hosts=tuple(h.strip() for h in hosts.split(",") if h.strip()) if hosts else Settings.allowed_hosts,
+        allowed_hosts=(tuple(h.strip() for h in hosts.split(",") if h.strip()) if hosts else Settings.allowed_hosts)
+        + (("*.trycloudflare.com",) if _tunnel(os.environ.get("SHS_TUNNEL")) == "quick" else ())
+        + _public_host(os.environ.get("SHS_PUBLIC_BASE_URL")),
         policy=policy,
         det_size=_i("SHS_DET_SIZE", 640),
         min_det_score=_f("SHS_MIN_DET_SCORE", 0.60),
-        min_face_px=_i("SHS_MIN_FACE_PX", 60),
-        min_sharpness=_f("SHS_MIN_SHARPNESS", 40.0),
-        unlock_seconds=_f("SHS_UNLOCK_SECONDS", 5.0),
+        min_face_px=_i("SHS_MIN_FACE_PX", 48),
+        # SHS_MIN_SHARPNESS (old raw Laplacian scale, default 40) is ignored: on the new scale it would reject every face
+        min_sharpness=_f("SHS_MIN_FACE_SHARPNESS", 0.02),
+        unlock_seconds=_f("SHS_UNLOCK_SECONDS", 10.0),
         notify_cooldown_s=_f("SHS_NOTIFY_COOLDOWN_S", 120.0),
         snapshot_retention_days=_i("SHS_SNAPSHOT_RETENTION_DAYS", 30),
-        twilio_account_sid=os.environ.get("TWILIO_ACCOUNT_SID") or None,
-        twilio_auth_token=os.environ.get("TWILIO_AUTH_TOKEN") or None,
-        twilio_whatsapp_from=os.environ.get("TWILIO_WHATSAPP_FROM") or None,
-        twilio_sms_from=os.environ.get("TWILIO_SMS_FROM") or None,
+        textbee_enabled=(os.environ.get("TEXTBEE_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")),
+        textbee_api_key=(os.environ.get("TEXTBEE_API_KEY") or "").strip() or None,
+        textbee_device_id=(os.environ.get("TEXTBEE_DEVICE_ID") or "").strip() or None,
+        textbee_base_url=_https_or_none(os.environ.get("TEXTBEE_BASE_URL"), "TEXTBEE_BASE_URL") or Settings.textbee_base_url,
         homeowner_phone=os.environ.get("HOMEOWNER_PHONE") or None,
-        twilio_whatsapp_content_sid=(os.environ.get("TWILIO_WHATSAPP_CONTENT_SID") or "").strip() or None,
+        env_file=BACKEND_ROOT / ".env",
         llm_base_url=(os.environ.get("SHS_LLM_BASE_URL") or "").strip().rstrip("/") or None,
         llm_model=(os.environ.get("SHS_LLM_MODEL") or "").strip() or None,
         llm_api_key=os.environ.get("SHS_LLM_API_KEY") or None,
@@ -174,13 +214,42 @@ def load_settings() -> Settings:
         ai_daily_report_hour=_i("SHS_AI_DAILY_REPORT_HOUR", 21),
         knowledge_dir=_path("SHS_KNOWLEDGE_DIR", BACKEND_ROOT / "knowledge"),
         public_base_url=_https_or_none(os.environ.get("SHS_PUBLIC_BASE_URL")),
+        tunnel=_tunnel(os.environ.get("SHS_TUNNEL")),
+        whatsapp_enabled=(os.environ.get("SHS_WHATSAPP", "1").strip().lower() not in ("0", "false", "no", "off")),
+        whatsapp_node=(os.environ.get("SHS_WHATSAPP_NODE") or "").strip() or "node",
+        whatsapp_chrome=(os.environ.get("SHS_WHATSAPP_CHROME") or "").strip() or None,
+        whatsapp_buttons=(os.environ.get("SHS_WHATSAPP_BUTTONS", "0").strip().lower() in ("1", "true", "yes", "on")),
+        visitor_host_hourly_limit=int(_bounded("SHS_VISITOR_HOST_HOURLY_LIMIT", 10, 1, 100)),
+        visitor_approval_timeout_s=_bounded("SHS_VISITOR_APPROVAL_TIMEOUT_S", 1800.0, 60.0, 86400.0),
     )
 
 
-def _https_or_none(v: str | None) -> str | None:
+def _tunnel(v: str | None) -> str:
+    v = (v or "off").strip().lower()
+    if v not in ("off", "quick"):
+        raise ValueError("SHS_TUNNEL must be off or quick")
+    return v
+
+
+def _bounded(name: str, default: float, lo: float, hi: float) -> float:
+    v = _f(name, default)
+    if not lo <= v <= hi:
+        raise ValueError(f"{name} must be between {lo:g} and {hi:g}")
+    return v
+
+
+def _public_host(v: str | None) -> tuple[str, ...]:
+    """The public address's host name is accepted as a Host header (requests through it still need the admin token)."""
+    from urllib.parse import urlparse
+
+    u = _https_or_none(v)
+    return (urlparse(u).hostname,) if u and urlparse(u).hostname else ()
+
+
+def _https_or_none(v: str | None, name: str = "SHS_PUBLIC_BASE_URL") -> str | None:
     v = (v or "").strip().rstrip("/")
     if not v:
         return None
     if not v.startswith("https://"):
-        raise ValueError("SHS_PUBLIC_BASE_URL must start with https://")
+        raise ValueError(f"{name} must start with https://")
     return v

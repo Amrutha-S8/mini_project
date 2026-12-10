@@ -25,7 +25,7 @@ notifier and the SQLite database. It also serves the built frontend. Everything 
  │                                                          access/door.py VirtualDoor           │
  │                                                          unlock() only for a recorded ALLOW   │
  │                                                                                             │
- │ events.py EventLog ──listeners──► notify.py Notifier (Twilio WhatsApp → SMS, alert prefs)     │
+ │ events.py EventLog ──listeners──► notify.py Notifier (WhatsApp bridge, SMS by TextBee, prefs)│
  │                    ──listeners──► security/analysis.py SecurityAnalyzer (rule-based, advisory) │
  │ security/feed.py (Security Events) · security/analytics.py (Analytics) · prefs.py (Settings) │
  │ db.py  SQLite (WAL): members, face_embeddings, access_decisions, events, notifications,       │
@@ -78,8 +78,17 @@ measured on the real camera with `scripts/liveness_probe.py`. Does not stop vide
 
 ## Enrolment
 
-Members are enrolled **only** by an admin action with an explicit member: the Add/Edit Member photo (upload or
-webcam capture), "Retry enrollment", or `POST /api/members/{id}/faces`. The photo must contain exactly one clear face.
+Members are enrolled **only** by an admin action with an explicit member: the Add/Edit Member photo (upload,
+webcam capture or guided face scan), "Retry enrollment", or `POST /api/members/{id}/faces`.
+
+**Guided face scan** (`app/vision/pose.py`). Head direction comes from SCRFD's five landmarks, after rotating the eyes
+level: yaw = nose offset from the face's centre line / eye distance; pitch = nose height between the eye line and the
+mouth line, judged against the same person's front value. Limits: front |yaw| ≤ 0.07; left/right 0.15–0.50
+(about 15–45°); up/down 0.09–0.32 change in pitch (about 9–30°). On the simulated 3D head a flat photo never exceeds
+|yaw| 0.06, so it cannot pass the left/right steps. During the scan the browser posts frames to
+`POST /api/enroll/scan-check`, which stores nothing and never reaches AccessEngine (the Live Monitoring camera socket
+is not used). Registration re-checks the five kept frames and stores them as `profile` (front) and `scan-left`,
+`scan-right`, `scan-up`, `scan-down`. Matching is unchanged: the best similarity over a member's embeddings counts. The photo must contain exactly one clear face.
 Camera frames are never enrolled, so an unknown visitor can never become a member by being seen. Illustrated
 default avatars are never used for recognition. Embeddings are stored as float32 BLOBs and never returned by the API.
 
@@ -121,23 +130,43 @@ default avatars are never used for recognition. Embeddings are stored as float32
 
 ## Notifications
 
-Reliability (`notify.py`, Stage 6):
-- **Retry only when it cannot duplicate.** A send that never reached Twilio (connection refused, DNS failure) or got
-  HTTP 429/502/503/504 is retried after 30 s, 2 min and 5 min, then reported as failed. A timeout, an HTTP 500 or a
-  Twilio refusal (4xx, `failed`/`undelivered` status) is not resent automatically, because Twilio may already have
-  the message or a resend would fail the same way. The same alert is scheduled at most once.
-- **WhatsApp → SMS fallback** is unchanged, including after a WhatsApp `undelivered` report.
-- **Snapshot on WhatsApp (opt-in).** Twilio downloads media from the internet. Only when `SHS_PUBLIC_BASE_URL` is
-  an https address that reaches the backend (e.g. a tunnel) does a WhatsApp alert get a `MediaUrl`: a signed link
-  (HMAC-SHA256, 15 minutes, one event) to `/api/media/snapshot/{id}.jpg`. Tampered or expired links return 404 and
-  count toward the token throttle; every fetch is audited. SMS never carries media. Default: no snapshot leaves the laptop.
+`notify.py` listens to events and, according to the Alert Preferences, sends the homeowner a **WhatsApp** message
+(main) and, only when WhatsApp cannot carry an alert, an **SMS through TextBee** (backup: an Android phone sends it from its SIM). Entry alerts come only from AccessEngine's recorded decisions: an
+unknown visitor's approval request (HOLD), entry denied, HOLD for a member, manual override; plus repeated failed
+attempts and other analysis findings, camera covered / disconnected, and system warnings. Every event is recorded either way.
 
-`notify.py` listens to events and, according to the Settings alert preferences, sends WhatsApp (Twilio) first and
-SMS as fallback: unknown person, HOLD, manual override, and analysis alerts (off / high / medium and high), each at
-most once per repeat limit. Without Twilio values every alert is recorded as `not_configured`. Delivery is recorded as
-far as Twilio confirms it: `accepted` (queued) → `delivered` (confirmed), `sent` (handed to the carrier, not
-confirmed), or `failed` (with Twilio's error code; a WhatsApp failure then tries SMS). Credentials and phone numbers
-are removed from stored provider text.
+- **WhatsApp** (`whatsapp.py` + `backend/whatsapp_bridge/bridge.js`): the backend starts a Node.js process running
+  whatsapp-web.js (WhatsApp Web in headless Chrome) logged in to the homeowner's own account as a linked device
+  (QR code in Settings). UNOFFICIAL: not a WhatsApp product, may be unlinked, and an automated number may be
+  restricted. The bridge listens on 127.0.0.1 on a random port and answers only requests with a per-start random
+  secret header. Its login session is in `data/whatsapp-session`. Acks are polled every 5 s: 1 = `sent`, 2+ = `delivered`.
+- **The unknown-visitor alert**: when it is sent, the job looks up the camera's photo of that face (it waits up to
+  8 s for the camera to save it), skips the message if the request was already answered or expired, and adds two
+  links `<public address>/#/approval/<token>?a=approve|reject`. `approvals.py` signs the token
+  (`hold.exp.nonce.HMAC-SHA256`, key in `data/approval.key`, only a hash of the nonce stored, one link per HOLD).
+  The link only opens the approval page; every API call needs the admin token, the first decision uses the link up,
+  and AccessEngine decides (`resolve_hold`). The public address is `SHS_PUBLIC_BASE_URL`, or the Cloudflare quick
+  tunnel (`tunnel.py`, `SHS_TUNNEL=quick`). Tunnel requests carry Cloudflare's forwarding headers and are never
+  trusted as this laptop.
+- **SMS** (`providers.py`): TextBee, `POST https://api.textbee.dev/api/v1/gateway/send-sms` with the `x-api-key`
+  header and `{recipients, message, deviceId?}`; the `smsBatchId` it returns is polled (at most every 30 s per message)
+  with `GET /gateway/messages?smsBatchId=` for `dispatched` / `sent` / `delivered` / `failed`.
+- **Fallback, one message per alert.** WhatsApp connected: only WhatsApp. WhatsApp off, not linked or disconnected:
+  the SMS is queued too. WhatsApp refused it or reported a failure: the SMS is created then. Whichever channel's copy
+  is accepted first cancels the other's queued copy.
+- **Offline.** Sends that certainly never reached the provider are retried after 30 s, 1, 2, 5, 10, then every
+  15 min, for 24 h. An alert sent after its HOLD ended carries what happened and no approval link.
+
+Reliability:
+- **One job per channel, independent.** Each alert becomes a `notification_jobs` row per channel with a dedupe key,
+  so a restart resumes it and never sends it twice. A channel failing never stops or delays the other; there is no fallback copy.
+- **Retry only when it cannot duplicate.** A send that never reached the provider (connection refused, WhatsApp not
+  connected yet, HTTP 429/502/503/504) is retried after 30 s, 2 min and 5 min. A timeout, a bridge that took the
+  request without answering, or a refusal is not resent automatically.
+- **Statuses never claim more than confirmed.** `submitted` = accepted; `sent` = WhatsApp's server has it;
+  `delivered` only from WhatsApp's acks or TextBee's message status; `failed` carries the reason in plain words.
+- **Secrets.** The TextBee API key and device ID live only in `backend/.env`; the API never returns them, and they and the homeowner's
+  number are removed from stored provider text. Approval tokens are never stored or logged.
 
 ## Security model
 
@@ -162,7 +191,7 @@ SQLite in WAL mode, one connection guarded by a lock, `BEGIN IMMEDIATE` transact
 | face_embeddings | 512-value ArcFace embeddings per member (deleted with the member) |
 | access_decisions | every ALLOW/DENY/HOLD with reason, similarity, kind (AUTO/MANUAL/TIMEOUT), HOLD chain |
 | events | everything shown in Security Events and the bell |
-| notifications | every WhatsApp/SMS attempt and its confirmed status |
+| notifications, notification_jobs, approval_links | every WhatsApp / SMS attempt, the one-time approval link per HOLD, its job state (retries, dedupe) and its confirmed status |
 | door_state_log | every lock/unlock with the decision that caused it |
 | settings | Settings page values (`access.*`, `alerts.*`, `camera.*`) |
 
@@ -194,7 +223,7 @@ Reviewed for a single-homeowner home system:
 | Browser | Kept in `sessionStorage` (cleared when the tab closes); sent as `Authorization: Bearer`; WebSockets carry it as `?token=` because browsers cannot set headers there; `token=`, `ticket=`, `sig=` are removed from the server log |
 | Validation | Constant-time compare; missing token → 401, no token configured → 503 for every change |
 | Rate limit | 10 wrong tokens per device in 5 minutes → that device is refused for 5 minutes, one warning event |
-| Every change | All POST/PUT/PATCH/DELETE routes need the token (test enumerates them); the Twilio callback uses Twilio's signature instead |
+| Every change | All POST/PUT/PATCH/DELETE routes need the token (test enumerates them) (there is no public notification webhook) |
 | CSRF / other sites | No cookies, so other web pages cannot use the token; CORS and Host allow-lists; WebSocket Origin check |
 | Reads | From this laptop without the token by default; from anything else, including requests arriving through a tunnel or proxy, only with it. `SHS_LOOPBACK_TRUSTED=0` requires it everywhere |
 

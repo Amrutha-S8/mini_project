@@ -43,62 +43,80 @@ def check(s: Settings, env: dict | None = None) -> list[Item]:
     # admin
     t = s.admin_token
     if not t:
-        add("Admin", "SHS_ADMIN_TOKEN", "ERROR", "not set: every change (members, settings, override) is refused. "
-            "Make one: python -c \"import secrets; print(secrets.token_urlsafe(32))\"")
+        if s.loopback_trusted:
+            add("Admin", "SHS_ADMIN_TOKEN", "INFO", "not set: changes work only from this laptop's browser; other devices are refused. "
+                "Set one only if you use a phone: python -c \"import secrets; print(secrets.token_urlsafe(32))\"")
+        else:
+            add("Admin", "SHS_ADMIN_TOKEN", "ERROR", "not set, and SHS_LOOPBACK_TRUSTED=0: every request is refused. "
+                "Make one: python -c \"import secrets; print(secrets.token_urlsafe(32))\"")
     elif len(t) < 24 or t.lower() in ("changeme", "admin", "password", "test-admin-token"):
         add("Admin", "SHS_ADMIN_TOKEN", "WARN", f"set but weak ({len(t)} characters). Use at least 32 random characters (command above)")
     else:
         add("Admin", "SHS_ADMIN_TOKEN", "OK", f"set ({len(t)} characters)")
     add("Admin", "SHS_LOOPBACK_TRUSTED", "OK",
-        "on: programs on this laptop can read without the token" if s.loopback_trusted else "off: every request needs the token")
+        "on: this laptop can read and change without the token (other devices need it)" if s.loopback_trusted else "off: every request needs the token")
+
+    # Python packages the pages need to connect (a missing one makes every page say "Backend offline")
+    import importlib.util  # noqa: PLC0415
+
+    ws = next((n for n in ("websockets", "wsproto") if importlib.util.find_spec(n) is not None), None)
+    add("Packages", "websockets", "OK" if ws else "ERROR",
+        f"installed ({ws}): live updates and the camera can connect" if ws
+        else "not installed: pages show 'Backend offline'. Run: pip install -r requirements.txt")
+    mp = importlib.util.find_spec("multipart") is not None or importlib.util.find_spec("python_multipart") is not None
+    add("Packages", "python-multipart", "OK" if mp else "ERROR",
+        "installed: photo uploads and the face scan work" if mp else "not installed: the backend cannot start. Run: pip install -r requirements.txt")
 
     # face models
-    for f in ("det_10g.onnx", "w600k_r50.onnx"):
-        p = Path(s.models_dir) / f
-        add("Face models", f, "OK" if p.is_file() and p.stat().st_size > 1_000_000 else "ERROR",
-            f"found ({p.stat().st_size // 1_000_000} MB)" if p.is_file() else f"missing in {s.models_dir}: run python scripts/download_models.py")
+    from .vision.models import MODEL_FILES, problems  # noqa: PLC0415
 
-    # Twilio
-    sid, tok = s.twilio_account_sid, s.twilio_auth_token
-    any_twilio = any([sid, tok, s.twilio_whatsapp_from, s.twilio_sms_from, s.homeowner_phone])
-    if not any_twilio:
-        add("WhatsApp/SMS", "TWILIO_*", "INFO", "not configured: alerts are recorded as 'not configured' and nothing is sent")
+    found = problems(Path(s.models_dir))  # missing, wrong size or wrong SHA-256
+    for f, (purpose, size, _) in MODEL_FILES.items():
+        bad = next((m for m in found if f in m), None)
+        add("Face models", f, "OK" if not bad else "ERROR",
+            f"{purpose}, {size // 1_000_000} MB, SHA-256 verified" if not bad else f"{bad}: run python scripts/download_models.py")
+
+    # Notifications: WhatsApp (own account, linked device) + TextBee SMS backup (the homeowner's phone is in Settings)
+    if not s.whatsapp_enabled:
+        add("WhatsApp (linked device)", "SHS_WHATSAPP", "INFO", "turned off (SHS_WHATSAPP=0): alerts go by SMS only")
     else:
-        add("WhatsApp/SMS", "TWILIO_ACCOUNT_SID", "OK" if sid and re.fullmatch(r"AC[0-9a-f]{32}", sid) else "ERROR",
-            "set" if sid and re.fullmatch(r"AC[0-9a-f]{32}", sid) else "missing or not 'AC' + 32 hex characters (Twilio Console → Account info)")
-        add("WhatsApp/SMS", "TWILIO_AUTH_TOKEN", "OK" if tok and re.fullmatch(r"[0-9a-f]{32}", tok) else "ERROR",
-            "set" if tok and re.fullmatch(r"[0-9a-f]{32}", tok) else "missing or not 32 hex characters (Twilio Console → Account info → Auth Token)")
-        hp = s.homeowner_phone or ""
-        add("WhatsApp/SMS", "HOMEOWNER_PHONE", "OK" if E164.match(hp) else "ERROR",
-            f"set (ends {_mask_phone(hp)})" if E164.match(hp) else "missing or not international format, e.g. +919812345678")
-        wf = s.twilio_whatsapp_from or ""
-        if not wf:
-            add("WhatsApp/SMS", "TWILIO_WHATSAPP_FROM", "INFO", "not set: WhatsApp off, SMS only")
-        elif wf.startswith("whatsapp:"):
-            add("WhatsApp/SMS", "TWILIO_WHATSAPP_FROM", "ERROR", "remove the 'whatsapp:' prefix; the app adds it")
+        import shutil
+
+        bridge = Path(__file__).resolve().parent.parent / "whatsapp_bridge"
+        if shutil.which(s.whatsapp_node) is None and not Path(s.whatsapp_node).is_file():
+            add("WhatsApp (linked device)", "SHS_WHATSAPP_NODE", "WARN", "Node.js not found: install Node.js 18+ from nodejs.org (needed for WhatsApp)")
+        elif not (bridge / "node_modules" / "whatsapp-web.js").is_dir():
+            add("WhatsApp (linked device)", "whatsapp_bridge", "WARN", "packages not installed: run  npm install  in backend/whatsapp_bridge "
+                "(start-windows.bat does it)")
         else:
-            add("WhatsApp/SMS", "TWILIO_WHATSAPP_FROM", "OK" if E164.match(wf) else "ERROR",
-                f"set (ends {_mask_phone(wf)})" if E164.match(wf) else "not international format, e.g. +14155238886 (sandbox)")
-        sf = s.twilio_sms_from or ""
-        add("WhatsApp/SMS", "TWILIO_SMS_FROM", ("OK" if E164.match(sf) else "ERROR") if sf else ("WARN" if wf else "ERROR"),
-            (f"set (ends {_mask_phone(sf)})" if E164.match(sf) else "not international format") if sf
-            else ("not set: no SMS fallback when WhatsApp fails" if wf else "neither WhatsApp nor SMS sender set"))
-        cs = s.twilio_whatsapp_content_sid
-        if wf:
-            add("WhatsApp/SMS", "TWILIO_WHATSAPP_CONTENT_SID", ("OK" if re.fullmatch(r"HX[0-9a-f]{32}", cs) else "ERROR") if cs else "WARN",
-                ("set" if re.fullmatch(r"HX[0-9a-f]{32}", cs) else "not 'HX' + 32 hex characters") if cs else
-                "not set: WhatsApp free text is only delivered within 24 h after the homeowner messaged the sender; "
-                "outside that, SMS is used. Set an approved template for reliable WhatsApp")
-
-    # public https (callbacks, snapshots)
-    if s.public_base_url:
-        add("Public https", "SHS_PUBLIC_BASE_URL", "OK", "set: Twilio status callbacks on, WhatsApp alerts carry signed 15-minute snapshot links")
-        if any_twilio and not tok:
-            add("Public https", "SHS_PUBLIC_BASE_URL", "ERROR", "callbacks need TWILIO_AUTH_TOKEN to check Twilio's signature")
-        if not s.admin_token:
-            add("Public https", "SHS_PUBLIC_BASE_URL", "WARN", "snapshot links need SHS_ADMIN_TOKEN (their signing key); without it none are sent")
+            linked = (s.data_dir / "whatsapp-session").is_dir()
+            add("WhatsApp (linked device)", "whatsapp_bridge", "OK" if linked else "INFO",
+                "installed; linked before (reconnects at start)" if linked else "installed; not linked yet: Settings > WhatsApp > Connect, scan the QR code")
+    if not s.textbee_enabled:
+        add("SMS (TextBee)", "TEXTBEE_ENABLED", "INFO", "turned off (TEXTBEE_ENABLED=0): no SMS backup")
+    elif not s.textbee_api_key:
+        add("SMS (TextBee)", "TEXTBEE_API_KEY", "INFO", "not set: the SMS backup is recorded as 'not configured' and nothing is sent")
     else:
-        add("Public https", "SHS_PUBLIC_BASE_URL", "INFO", "not set: delivery is checked by polling Twilio; no snapshot leaves the laptop")
+        add("SMS (TextBee)", "TEXTBEE_API_KEY", "OK" if re.fullmatch(r"[A-Za-z0-9_.-]{16,200}", s.textbee_api_key) else "ERROR",
+            "set" if re.fullmatch(r"[A-Za-z0-9_.-]{16,200}", s.textbee_api_key) else "looks wrong (copy it from the TextBee dashboard)")
+        add("SMS (TextBee)", "TEXTBEE_DEVICE_ID", "OK" if s.textbee_device_id else "INFO",
+            "set" if s.textbee_device_id else "not set: TextBee uses the account's default Android phone")
+
+    # public https (WhatsApp approval links)
+    if s.public_base_url:
+        add("Public https", "SHS_PUBLIC_BASE_URL", "OK", "set: approval links work from anywhere")
+    elif s.tunnel == "quick":
+        import shutil
+
+        found = shutil.which(os.environ.get("SHS_CLOUDFLARED") or "cloudflared") is not None
+        add("Public https", "SHS_TUNNEL", "OK" if found else "ERROR",
+            "Cloudflare quick tunnel: a new https://*.trycloudflare.com address on every start (links sent before a restart stop working)"
+            if found else "cloudflared not found: on Windows run  winget install --id Cloudflare.cloudflared")
+    else:
+        add("Public https", "SHS_TUNNEL", "INFO", "not set: WhatsApp alerts carry no approval links, so visitor requests cannot be approved; "
+            "set SHS_TUNNEL=quick to answer from anywhere")
+    if s.admin_token is None and (s.public_base_url or s.tunnel == "quick"):
+        add("Public https", "SHS_ADMIN_TOKEN", "ERROR", "approval links need the admin token: set SHS_ADMIN_TOKEN in backend/.env")
 
     # AI
     if not s.llm_base_url and not s.llm_model:
@@ -158,6 +176,11 @@ def check(s: Settings, env: dict | None = None) -> list[Item]:
     for o in s.allowed_origins:
         if not re.fullmatch(r"https?://[^/\s]+", o):
             add("Network", "SHS_ALLOWED_ORIGINS", "ERROR", f"'{o}' must look like https://192.168.1.20:8000 (no path, no trailing slash)")
+    if env.get("SHS_MIN_SHARPNESS"):
+        add("Face recognition", "SHS_MIN_SHARPNESS", "WARN",
+            "no longer used (it measured blur on a brightness-dependent scale); remove it. SHS_MIN_FACE_SHARPNESS replaces it (default 0.02)")
+    if not 0.0 < s.min_sharpness < 1.0:
+        add("Face recognition", "SHS_MIN_FACE_SHARPNESS", "ERROR", f"{s.min_sharpness} is outside 0..1 (default 0.02)")
     add("Liveness", "SHS_LIVENESS", "WARN" if s.policy.liveness == "hold" else "INFO",
         "on: make sure scripts/liveness_probe.py showed separation on this camera" if s.policy.liveness == "hold" else "off")
     return out

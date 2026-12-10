@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS members (
@@ -73,6 +73,8 @@ CREATE INDEX IF NOT EXISTS ix_events_type ON events(type, created_at);
 CREATE INDEX IF NOT EXISTS ix_decisions_hold ON access_decisions(hold_state);
 CREATE INDEX IF NOT EXISTS ix_decisions_parent ON access_decisions(parent_id);
 CREATE INDEX IF NOT EXISTS ix_faces_member ON face_embeddings(member_id);
+CREATE INDEX IF NOT EXISTS ix_events_decision ON events(decision_id);
+CREATE INDEX IF NOT EXISTS ix_decisions_member ON access_decisions(member_id);
 CREATE TABLE IF NOT EXISTS notifications (
   id INTEGER PRIMARY KEY,
   created_at REAL NOT NULL,
@@ -81,6 +83,7 @@ CREATE TABLE IF NOT EXISTS notifications (
   status TEXT NOT NULL,
   detail TEXT
 );
+CREATE INDEX IF NOT EXISTS ix_notifications_time ON notifications(created_at);
 CREATE TABLE IF NOT EXISTS door_state_log (
   id INTEGER PRIMARY KEY,
   created_at REAL NOT NULL,
@@ -174,14 +177,98 @@ CREATE TABLE IF NOT EXISTS notification_jobs (
   state TEXT NOT NULL CHECK (state IN ('pending','sending','awaiting','sent','delivered','failed','interrupted')),
   attempt INTEGER NOT NULL DEFAULT 0, -- automatic retries already scheduled
   next_at REAL,                       -- when a pending job is due
-  channel TEXT,                       -- channel of the message Twilio accepted
-  sid TEXT,                           -- Twilio message SID of that message
-  tried TEXT NOT NULL DEFAULT '',     -- channels Twilio accepted for this alert, e.g. 'whatsapp,sms'
+  channel TEXT,                       -- 'whatsapp' (linked device) or 'sms' (TextBee, an Android phone)
+  sid TEXT,                           -- provider reference: WhatsApp message id / TextBee smsBatchId (for the delivery status)
+  tried TEXT NOT NULL DEFAULT '',     -- channels tried for this job
   last_error TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_jobs_dedupe ON notification_jobs(dedupe) WHERE dedupe IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ix_jobs_state ON notification_jobs(state, next_at);
 CREATE INDEX IF NOT EXISTS ix_jobs_sid ON notification_jobs(sid);
+-- v5: guests. A visitor becomes a guest only after the homeowner's approval.
+-- Face data is stored only with the guest's consent. AccessEngine reads `guests` to check the permission.
+CREATE TABLE IF NOT EXISTS guests (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  phone TEXT NOT NULL UNIQUE,         -- E.164, given by the visitor
+  purpose TEXT,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','deactivated','revoked')),
+  access_mode TEXT NOT NULL CHECK (access_mode IN ('once','recurring')),
+  valid_from REAL NOT NULL,
+  valid_until REAL,                   -- NULL = no end date (recurring only)
+  schedule_json TEXT,                 -- same format as members: {"days":[0..6],"start":"HH:MM","end":"HH:MM"}
+  uses INTEGER NOT NULL DEFAULT 0,    -- ALLOW decisions recorded for this guest
+  face_consent TEXT NOT NULL DEFAULT 'pending' CHECK (face_consent IN ('pending','given','declined')),
+  face_consent_at REAL,
+  face_registered_at REAL,
+  approved_by TEXT,
+  approved_at REAL,
+  revoked_at REAL,
+  revoked_by TEXT,
+  revoke_reason TEXT,
+  expired_notified_at REAL,
+  last_visit_at REAL,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS guest_faces (
+  id INTEGER PRIMARY KEY,
+  guest_id INTEGER NOT NULL REFERENCES guests(id) ON DELETE CASCADE,
+  embedding BLOB NOT NULL,
+  dim INTEGER NOT NULL,
+  det_score REAL,
+  source TEXT NOT NULL,               -- 'scan-front' | 'scan-left' | 'scan-right' | 'scan-up' | 'scan-down'
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_guest_faces ON guest_faces(guest_id);
+CREATE TABLE IF NOT EXISTS visitor_requests (
+  id INTEGER PRIMARY KEY,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('register','access')),  -- first visit, or one-time-code entry of a registered guest
+  name TEXT,
+  phone TEXT NOT NULL,
+  purpose TEXT,
+  state TEXT NOT NULL CHECK (state IN ('otp_sent','otp_failed','verified','approved','rejected','expired','cancelled','admitted','denied')),
+  camera_id TEXT,
+  guest_id INTEGER REFERENCES guests(id) ON DELETE SET NULL,
+  client_hash TEXT NOT NULL,          -- SHA-256 of the token only the visitor's screen holds
+  otp_sends INTEGER NOT NULL DEFAULT 0,
+  last_otp_at REAL,
+  verified_at REAL,
+  decided_at REAL,
+  decided_by TEXT,
+  decision_note TEXT,
+  entry_decision_id INTEGER REFERENCES access_decisions(id) ON DELETE SET NULL,
+  host TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_visitor_state ON visitor_requests(state, created_at);
+CREATE INDEX IF NOT EXISTS ix_visitor_phone ON visitor_requests(phone, created_at);
+CREATE INDEX IF NOT EXISTS ix_visitor_kind ON visitor_requests(kind, created_at);
+-- otp_codes and the otp_* columns: left from the removed one-time-code step (kept so existing databases open unchanged; unused)
+CREATE TABLE IF NOT EXISTS otp_codes (
+  id INTEGER PRIMARY KEY,
+  request_id INTEGER NOT NULL REFERENCES visitor_requests(id) ON DELETE CASCADE,
+  created_at REAL NOT NULL,
+  code_hash TEXT NOT NULL,            -- HMAC-SHA256(server key, salt + code); the code itself is never stored
+  salt TEXT NOT NULL,
+  expires_at REAL NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('active','used','expired','locked','superseded')),
+  used_at REAL
+);
+CREATE INDEX IF NOT EXISTS ix_otp_request ON otp_codes(request_id, state);
+-- approval links sent in the WhatsApp alert for a waiting visitor (approvals.py): one per HOLD, used once
+CREATE TABLE IF NOT EXISTS approval_links (
+  hold_id INTEGER PRIMARY KEY REFERENCES access_decisions(id) ON DELETE CASCADE,
+  nonce_hash TEXT NOT NULL,           -- SHA-256 of the link's random part; the link itself is never stored
+  created_at REAL NOT NULL,
+  expires_at REAL NOT NULL,
+  used_at REAL,
+  used_action TEXT,
+  used_by TEXT
+);
 """
 
 
@@ -190,6 +277,9 @@ def pack_embedding(vec: list[float] | tuple[float, ...]) -> bytes:
 
 
 def unpack_embedding(blob: bytes) -> list[float]:
+    """The stored float32 vector; [] for a damaged value (wrong length, not bytes), which the gallery then skips."""
+    if not isinstance(blob, (bytes, bytearray, memoryview)) or len(blob) % 4:
+        return []
     a = array("f")
     a.frombytes(blob)
     return a.tolist()
@@ -217,6 +307,30 @@ class Database:
         for col, decl in (("photo", "TEXT"), ("photo_updated_at", "REAL"), ("enroll_error", "TEXT")):
             if col not in have:
                 self._conn.execute(f"ALTER TABLE members ADD COLUMN {col} {decl}")
+        # v5: guest decisions. evidence: 'face' (camera), 'homeowner' (approved a visitor request); 'otp' only in records from before codes were removed
+        have = {r["name"] for r in self._conn.execute("PRAGMA table_info(access_decisions)").fetchall()}
+        for col, decl in (("guest_id", "INTEGER REFERENCES guests(id) ON DELETE SET NULL"), ("guest_name", "TEXT"), ("evidence", "TEXT")):
+            if col not in have:
+                self._conn.execute(f"ALTER TABLE access_decisions ADD COLUMN {col} {decl}")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS ix_decisions_guest ON access_decisions(guest_id)")
+        # alert jobs: a short title of the alert (older SMS templates used it as a variable)
+        have = {r["name"] for r in self._conn.execute("PRAGMA table_info(notification_jobs)").fetchall()}
+        if "short" not in have:
+            self._conn.execute("ALTER TABLE notification_jobs ADD COLUMN short TEXT")
+        # what the provider reported after accepting a message: 'sent' (WhatsApp server) / 'read'; delivery itself is the state
+        if "provider_state" not in have:
+            self._conn.execute("ALTER TABLE notification_jobs ADD COLUMN provider_state TEXT")
+        # which service took the message ('whatsapp', 'textbee'; older SMS rows: NULL = an earlier SMS service, never asked),
+        # and when its delivery status was last asked for (TextBee is polled, not more than every 30 s per message)
+        if "provider" not in have:
+            self._conn.execute("ALTER TABLE notification_jobs ADD COLUMN provider TEXT")
+        if "checked_at" not in have:
+            self._conn.execute("ALTER TABLE notification_jobs ADD COLUMN checked_at REAL")
+        # left from the removed one-time-code SMS (unused; kept so older databases keep their columns)
+        have = {r["name"] for r in self._conn.execute("PRAGMA table_info(visitor_requests)").fetchall()}
+        for col in ("otp_sid", "otp_delivery"):
+            if col not in have:
+                self._conn.execute(f"ALTER TABLE visitor_requests ADD COLUMN {col} TEXT")
 
     def close(self) -> None:
         with self._lock:
@@ -297,6 +411,19 @@ class Database:
                 (member_id, pack_embedding(embedding), len(embedding), det_score, source, time.time()),
             )
             return int(cur.lastrowid)
+
+    def replace_scan_faces(self, member_id: int, items: list[tuple[str, list[float], float | None]]) -> list[int]:
+        """Replace the member's face-scan embeddings (source 'scan-<angle>') with `items` in one transaction."""
+        with self.tx() as c:
+            c.execute("DELETE FROM face_embeddings WHERE member_id = ? AND source LIKE 'scan-%'", (member_id,))
+            ids = []
+            for angle, embedding, det_score in items:
+                cur = c.execute(
+                    "INSERT INTO face_embeddings (member_id, embedding, dim, det_score, source, created_at) VALUES (?,?,?,?,?,?)",
+                    (member_id, pack_embedding(embedding), len(embedding), det_score, f"scan-{angle}", time.time()),
+                )
+                ids.append(int(cur.lastrowid))
+            return ids
 
     def delete_faces_from(self, member_id: int, source: str) -> int:
         with self.tx() as c:

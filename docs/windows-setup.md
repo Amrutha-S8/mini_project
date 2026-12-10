@@ -3,8 +3,13 @@
 This guide installs and starts the complete system on a Windows 10/11 laptop: the FastAPI backend with SQLite,
 OpenCV and the InsightFace `buffalo_l` models through ONNX Runtime, and the frontend, which the backend serves.
 
+**Fast way:** double-click `start-windows.bat` (it does A2–D3 for you: Python check, packages, `.env`, models,
+configuration check, start, browser) and `stop-windows.bat` to stop. The sections below are the manual way and the
+tests to run.
+
 **Status:** these commands match the project as delivered, but the full vision stack (OpenCV, ONNX Runtime, the
-real models and a real webcam) has **not run yet**: the development sandbox could not install those packages.
+real models and a real webcam) has **not run on Windows yet**: the development sandbox could not install those
+packages. The real model files were run on sample photos with ONNX Runtime for Node (`docs/recognition.md`).
 Your laptop run is that test. Do the sections in this order: A1, B, A2–A4, C, D1, D2, E, D3, F, G, H, I, J, then K–Q when you are ready. Do them one at a time and send me the output of any step that does not
 match "Expected".
 
@@ -26,7 +31,7 @@ Redistributable (only if A4 reports a DLL error) install anything outside D:.
 | H | Enrol a family member | webcam or a photo |
 | I | Recognition and ALLOW / DENY / HOLD (I1–I3) | a second person or a phone photo |
 | J | Virtual door and automatic relock | |
-| K, L, M | Twilio setup, WhatsApp delivery, SMS fallback | Twilio account, your phone |
+| K, L, M | WhatsApp (QR link) and SMS backup set-up, visitor photo, approve / reject links | Node.js, cloudflared, a (second) WhatsApp number, a TextBee account and an Android phone with a SIM, your phone |
 | N, O | AI provider (Ollama or cloud) and the Settings test | Ollama or an API key |
 | P | Liveness with a printed photo and a phone screen | printer, phone |
 | Q | HTTPS and a phone on the same Wi-Fi | phone |
@@ -190,13 +195,14 @@ If the download fails (proxy, antivirus): open the URL above in the browser, sav
 
 ```bat
 copy .env.example .env
-python -c "import secrets; print(secrets.token_urlsafe(32))"
 notepad .env
 ```
 
-In Notepad, paste the printed value after `SHS_ADMIN_TOKEN=` (no spaces, no quotes), leave the `TWILIO_*` and
-`HOMEOWNER_PHONE` lines empty for now, save and close. Keep the token private: it is the password for every change
-(members, settings, manual override). The browser asks for it the first time you change something.
+Leave the `TEXTBEE_*` lines empty for now (they are filled in from the Settings page in K), save and close. `SHS_ADMIN_TOKEN` can stay empty:
+the browser on this laptop (`http://127.0.0.1:8000`) changes members, settings and HOLD decisions without a token.
+Set one only if you will use a phone or another computer (section on phone access): run
+`python -c "import secrets; print(secrets.token_urlsafe(32))"` and paste the value after `SHS_ADMIN_TOKEN=`
+(no spaces, no quotes). Those devices ask for it; keep it private.
 
 `backend\.env` is never shown by the app, never sent to the browser and is not in the zip.
 
@@ -206,13 +212,14 @@ In Notepad, paste the printed value after `SHS_ADMIN_TOKEN=` (no spaces, no quot
 python scripts\check_config.py
 ```
 
-**Expected** now: `OK SHS_ADMIN_TOKEN: set (43 characters)`, `OK det_10g.onnx: found (16 MB)`,
+**Expected** now: `INFO SHS_ADMIN_TOKEN: not set: changes work only from this laptop's browser` (or `OK ... set` if you
+made one), `OK det_10g.onnx: found (16 MB)`,
 `OK w600k_r50.onnx: found (174 MB)`, the rest `INFO` (not configured yet), and a last line like `0 ERROR, ...`.
 It prints names and problems only, never your values. Run it again after every change to `.env`.
 
 | Output | Fix |
 |---|---|
-| `ERROR SHS_ADMIN_TOKEN: not set` | D1: paste the token after `SHS_ADMIN_TOKEN=` and save |
+| `ERROR SHS_ADMIN_TOKEN: not set, and SHS_LOOPBACK_TRUSTED=0` | Strict mode needs a token: D1, or remove `SHS_LOOPBACK_TRUSTED=0` |
 | `WARN SHS_ADMIN_TOKEN: set but weak` | Use the printed 43-character value, not your own word |
 | `ERROR det_10g.onnx: missing` | C |
 | `backend/.env cannot be loaded: ...` | The message names the wrong line (for example `SHS_LIVENESS must be off or hold`) |
@@ -250,7 +257,7 @@ INFO:     Started server process [....]
 INFO:     Waiting for application startup.
 INFO:     [shs] database: D:\smart-home-security\backend\data\shs.db
 INFO:     [shs] frontend: serving D:\smart-home-security\frontend\dist
-INFO:     [shs] admin token: set
+INFO:     [shs] admin token: not set (changes only from this laptop; other devices are refused)
 INFO:     [shs] allowed hosts: 127.0.0.1, localhost, ::1
 INFO:     [shs] notifications: not configured
 INFO:     [shs] loading face recognition models...
@@ -269,7 +276,8 @@ The **database is created automatically** on this first start (`backend\data\shs
 initialisation step. The last two lines appear a few seconds later, when the models have loaded. If you see
 `face recognition unavailable: ...` instead, send me that line.
 
-Keep this window open. Ctrl+C stops the backend. To start it again later: new Command Prompt, the two lines
+Keep this window open. Ctrl+C stops the backend (or double-click `stop-windows.bat` in the project folder, which
+stops only this app's server). To start it again later: new Command Prompt, the two lines
 from A2, then this command.
 
 ## F. Open the application
@@ -281,7 +289,7 @@ cannot connect to the backend).
 - the header says **System Online** (green dot);
 - the Dashboard shows `0` total events and "No activity in 24 h";
 - **Settings → Camera** shows **Recognition ready · 0 enrolled faces**;
-- **Settings → WhatsApp / SMS** shows **Not set** (correct until you add Twilio).
+- **Settings → Notifications** says *Notification service needs to be connected.* (correct until K).
 
 The frontend needs no separate start: the backend serves `frontend\dist`. (Rebuilding it is only needed if you
 change the frontend code; that needs Bun and `bun install`, `bun run build` in `frontend\`.)
@@ -301,9 +309,16 @@ To choose a different webcam: **Settings → Camera → Camera device**, then St
 
 1. **Access Management → Add Member**: your name, relationship, then **Capture Photo** (look straight at the
    camera, good light, only your face) or **Upload Photo**.
-2. **Register Member**. Enter the admin token from D1 when asked.
+2. **Register Member**. On this laptop no token is asked for.
 3. **Expected:** the card shows **Enrolled**. If it says the photo was not enrolled, the reason is shown
    (for example no face, two faces, too blurry); try again with a clearer photo.
+
+**Recommended: Scan Face (5 angles).** In step 1 click **Scan Face (5 angles)** instead. Sit about an arm's length
+from the camera in good light and follow the text and arrow on the camera view: look straight, turn left, turn right,
+tilt up, tilt down, slowly. Each step turns green by itself. Then **Register Member**.
+**Expected:** the message says *enrolled from 5 angles (front, left, right, up, down)*. If one step does not turn
+green within about 15 seconds, the dialog shows tips; **Start over** restarts the scan. Please note how easily each
+angle is reached on your camera: the angle limits were set on a simulated head and may need tuning.
 
 ## I1. Test recognition: ALLOW, DENY, HOLD
 
@@ -320,7 +335,7 @@ We use them to check the thresholds (0.50 recognized / 0.35 unknown) for your ca
 
 ## I2. Test the Face Recognition switch
 
-1. **Settings → Access Control → Face Recognition** off (admin token).
+1. **Settings → Access Control → Face Recognition** off.
 2. Look at the camera. **Expected:** you are recognized, but the result is **Access On Hold** ("face recognition
    access is turned off"), and the door stays locked.
 3. Turn the switch back on.
@@ -352,69 +367,113 @@ python -m pytest -s tests\test_vision_runtime.py
 | Door never unlocks for you | You get HOLD, not ALLOW: see I1 similarity numbers, Face Recognition switch (I2), liveness (P) must be off |
 | Door unlocks for an unknown face | Stop and send me the Security Events entry: this must never happen |
 
-## K. Configure Twilio WhatsApp and SMS
+## K. Connect WhatsApp (main alerts) and the SMS backup (TextBee)
 
-What you need from https://console.twilio.com (keep these values only in `backend\.env`):
+Alerts go out by **WhatsApp from your own WhatsApp account**, linked to the laptop like WhatsApp Web. When WhatsApp
+cannot send an alert (switched off, not linked, not connected right now, or it failed), the alert goes as an **SMS
+through TextBee**: an Android phone with the TextBee app sends it from its own SIM. You get one message per alert, not
+two. No Facebook / Meta account, no MSG91 and no email. Both are optional: without them every alert is still recorded
+in Security Events.
 
-| `.env` line | Where to find it | Format |
-|---|---|---|
-| `TWILIO_ACCOUNT_SID` | Console home → Account info | `AC` + 32 characters |
-| `TWILIO_AUTH_TOKEN` | Console home → Account info → Auth Token (show) | 32 characters |
-| `TWILIO_WHATSAPP_FROM` | Messaging → Try it out → Send a WhatsApp message (sandbox number), or your approved WhatsApp sender | `+14155238886`, **without** `whatsapp:` |
-| `TWILIO_SMS_FROM` | Phone Numbers → Manage → Active numbers (a number that can send SMS to India) | `+1...` |
-| `HOMEOWNER_PHONE` | your phone | `+91XXXXXXXXXX` |
-| `TWILIO_WHATSAPP_CONTENT_SID` (optional) | Messaging → Content Template Builder → an **approved** template whose body contains `{{1}}` | `HX` + 32 characters |
+**Important:** the WhatsApp link is unofficial (the open-source whatsapp-web.js runs WhatsApp Web in a hidden Chrome).
+WhatsApp does not support it and may log the laptop out or restrict a number that sends automated messages. Use a
+**second WhatsApp number** as the sender if you can: a message you send to your own number does not ring your phone.
+The alerts go **to** the phone number in Settings → Notifications.
 
-1. **WhatsApp sandbox:** on your phone, send the join code shown in the console (e.g. `join ...`) to the sandbox
-   number on WhatsApp. Twilio only delivers to phones that joined.
-2. Put the values in `backend\.env`, save, then `python scripts\check_config.py`.
-   **Expected:** `OK` for every `TWILIO_*` line and `HOMEOWNER_PHONE (ends …NN)`.
-   `WARN TWILIO_WHATSAPP_CONTENT_SID: not set` is expected with the sandbox.
-3. Restart the backend (Ctrl+C, then D3). **Expected** in the log: `notifications: whatsapp, sms`.
+### K1. Install Node.js and cloudflared (once)
 
-Important WhatsApp rule: Twilio delivers free text only **within 24 hours after your phone last sent a message to
-the sender**. Outside that window Twilio reports `undelivered` with error **63016**, and the app then sends the SMS.
-For reliable WhatsApp alerts use an approved template (`TWILIO_WHATSAPP_CONTENT_SID`).
+In a Command Prompt:
+```
+winget install OpenJS.NodeJS.LTS
+winget install --id Cloudflare.cloudflared
+```
+Close the window and open a new one. `node --version` must print v18 or newer. **start-windows.bat** then installs the
+WhatsApp bridge packages (`npm install` in `backend\whatsapp_bridge`, a few minutes, once).
 
-Optional, delivery updates pushed by Twilio (instead of only the app asking Twilio every 5 s for 90 s): needs an https
-address that reaches the laptop from the internet, e.g. a Cloudflare tunnel (`cloudflared tunnel --url http://127.0.0.1:8000`
-prints `https://<name>.trycloudflare.com`). Put it in `SHS_PUBLIC_BASE_URL`, add its host name to `SHS_ALLOWED_HOSTS`,
-restart. Twilio then posts to `<SHS_PUBLIC_BASE_URL>/api/notifications/twilio-status`; every post is checked against
-Twilio's signature, and requests through that address always need the token. This also attaches the snapshot to
-WhatsApp alerts (signed link, valid 15 minutes). Without it, both are simply off.
+### K2. backend\.env
 
-## L. Test real WhatsApp delivery
+```
+SHS_ADMIN_TOKEN=<a long random value>        python -c "import secrets; print(secrets.token_urlsafe(32))"
+SHS_TUNNEL=quick
+```
+The admin token is needed: each approval link asks for it. `SHS_TUNNEL=quick` starts a Cloudflare quick tunnel (no
+account); its `https://<words>.trycloudflare.com` address **changes on every start**, so links sent before a restart
+stop working. Do not change the `TEXTBEE_*` lines by hand: Settings writes them (K4).
 
-1. Send your phone a WhatsApp message to the sender first (opens the 24-hour window), unless you use a template.
-2. **Settings → WhatsApp / SMS → Send test** (admin token).
-3. **Expected** on the phone within a minute: "Smart Home Security: test notification."
-   **Expected** in Settings → Last message: *Queued at Twilio (WHATSAPP)* first, then *Delivered by WHATSAPP (confirmed by Twilio)*.
-4. Security Events → Notifications tab: `Alert accepted by Twilio`, then `Homeowner notified via WHATSAPP: delivered`.
-5. Real alert: look at the camera with nobody enrolled. **Expected:** one WhatsApp "unknown person detected at
-   front-door" (not two; the repeat limit is 2 minutes).
+### K3. Link WhatsApp with the QR code
 
-| Settings / event shows | Meaning / fix |
+1. **Settings → Notifications:** your name and phone number (`+91 98123 45678`, the phone that **receives** the
+   alerts), **WhatsApp (main)** on, **SMS backup (TextBee)** on, **Save**.
+2. **More settings → WhatsApp and SMS → Connect (show QR code).** After 10–30 s a QR code appears.
+3. On the phone that **sends** the alerts: WhatsApp → Settings (iPhone) or ⋮ (Android) → **Linked devices** →
+   **Link a device**, and scan the code. **Expected:** *Connected as •••• NNNN*.
+4. **Send WhatsApp test.** **Expected:** *accepted by WhatsApp Web … not confirmed as delivered yet*, and the message
+   on the receiving phone.
+
+### K4. SMS backup with TextBee (your Android phone)
+
+1. On a computer, open https://textbee.dev, create an account and **verify your email address** (TextBee refuses SMS
+   until then).
+2. On the Android phone whose SIM will send the SMS: install the **TextBee** app (the APK from TextBee's download
+   page), open it and connect it to your account: tap **Sign in with textbee** and approve the code in your browser (or
+   scan the QR code shown in the dashboard). Grant the SMS permissions. Keep the phone on mobile data or Wi-Fi, and allow
+   the app to run in the background (Android Settings → Apps → TextBee → Battery → Unrestricted). The phone then appears
+   under **Devices** in the TextBee dashboard, with its device ID.
+3. TextBee dashboard → **API keys** → create a key and copy it. Optional: copy the phone's **device ID** from Devices
+   (needed only when several phones are registered).
+4. In the app: **More settings → WhatsApp and SMS → SMS backup (TextBee)**: paste the API key (and the device ID), **Save SMS
+   service**. The fields are empty again afterwards; the values are only in `backend\.env`.
+5. **Check TextBee.** **Expected:** *Device: OK: Connected: <phone model>*. Nothing is sent by this check.
+6. **Send SMS test** (only after you agree to receive one). **Expected:** *accepted by TextBee … not confirmed as
+   delivered yet*, then the SMS on the receiving phone. The message history shows *Sent* / *Delivered* only when TextBee
+   reports it. Normal SMS charges of the Android phone's SIM apply; TextBee's free plan has a monthly message limit.
+
+## L. Test a real visitor: photo, Approve, Reject, expiry
+
+1. Live Monitoring, someone who is not registered looks at the camera. **Expected on the receiving phone:** one
+   WhatsApp message with the photo and the text *SMART HOME SECURITY ALERT … Visitor: Unknown … Status: Waiting for
+   administrator approval* with **APPROVE ACCESS** and **REJECT ACCESS** links. No SMS while WhatsApp works.
+2. Tap **APPROVE ACCESS**. The page asks for the admin token (once per browser tab), shows the photo and the details,
+   and asks *Open the door for this visitor?* → **Yes, approve**. **Expected:** *Approved: the door was unlocked*.
+3. A new visitor, tap **REJECT ACCESS** → **Yes, reject**. **Expected:** *Rejected: the door stayed closed*.
+4. A new visitor, wait more than 2 minutes, then tap a link. **Expected:** *This link has expired*, door closed.
+5. Tap the link from step 2 again. **Expected:** it shows what happened, without buttons (a link works once).
+
+| Settings shows | Meaning / fix |
 |---|---|
-| `Failed ... HTTP 401` | Wrong SID or auth token |
-| `Failed ... HTTP 400 ... 21211` | `HOMEOWNER_PHONE` not valid (+91…) |
-| `... error 63015` / `63016` | Phone has not joined the sandbox / outside the 24 h window → SMS should follow (M) |
-| `Sent ..., delivery not confirmed` | Twilio handed it over but WhatsApp did not report back; check the phone |
-| `Not sent: Twilio not reachable, retrying automatically` | No internet; it retries after 30 s, 2 min, 5 min |
+| `Node.js is not installed` / `bridge packages are not installed` | K1, then `npm install` in `backend\whatsapp_bridge` |
+| `WhatsApp Web did not start: …` | Set `SHS_WHATSAPP_CHROME=C:\Program Files\Google\Chrome\Application\chrome.exe` |
+| `WhatsApp disconnected this device` | Disconnect, then Connect and scan a new QR code |
+| `TextBee rejected the API key` | Create a new key in the TextBee dashboard and save it again |
+| `TextBee device not available` / `No TextBee device is available` | Open the TextBee app on the Android phone: signed in, enabled, online; or clear the device ID |
+| `verify the email address of your TextBee account` | Verify your TextBee email address |
+| `too many requests` / `SMS limit is reached` | TextBee's rate or plan limit; the alert is retried later |
+| SMS stays *Submitted* | The Android phone is offline or the TextBee app is not allowed to run in the background |
 
-## M. Test SMS fallback
+## M. Test WhatsApp → SMS backup and working without internet
 
-1. Make WhatsApp fail on purpose: in `.env` put `#` in front of `TWILIO_WHATSAPP_FROM` (or leave the sandbox:
-   send `stop` to it), restart.
-2. Settings → **Send test**. **Expected:** an SMS on the phone; Last message *Delivered by SMS* (or *Sent by SMS,
-   delivery not confirmed*: many Indian carriers do not return delivery reports).
-3. With WhatsApp configured but outside the 24 h window: **Expected** Security Events shows the WhatsApp failure
-   with error 63016, then the SMS; exactly **one** SMS arrives.
-4. Retry: turn Wi-Fi off, Send test (shows *retrying*), turn Wi-Fi on within 30 s. **Expected:** exactly one message
-   arrives about 30 s later. Restarting the backend in between does not lose it and does not send it twice.
-5. Remove the `#` again and restart.
+1. **Disconnect** WhatsApp, trigger an unknown visitor. **Expected:** one SMS (with one approval link) instead of the
+   WhatsApp message; the history shows WhatsApp *Not sent: already sent by SMS* or *not configured*. Connect WhatsApp again.
+2. Turn the laptop's Wi-Fi off. Let a registered person and an unknown visitor come to the camera. **Expected:** the
+   registered person gets DOOR OPEN as usual; the visitor gets DOOR CLOSED – WAITING FOR APPROVAL and *WAITING FOR ADMIN
+   APPROVAL VIA WHATSAPP*. There is no Approve button on the laptop, so the request expires after 2 minutes and the door
+   stays closed. Settings shows the alert(s) as *Pending … retrying automatically*.
+3. Turn Wi-Fi on again. **Expected:** within about 15 minutes (usually sooner) **one** message about the visitor. If the
+   request was already answered or expired, it only says what happened and has **no** approval link.
+4. Restart the backend while an alert is pending. **Expected:** it is still sent once afterwards.
 
-Twilio trial accounts can only send SMS to verified numbers (Console → Verified Caller IDs) and add a "Sent from your
-Twilio trial account" prefix.
+## M2. Recognition in low light
+
+Test with an enrolled person, one condition at a time: normal light, reduced light, dim light, lights off (only
+ambient light), and infrared only if your camera has it. For each one note what Live Monitoring shows: the face box label,
+the similarity (in Recent Camera Activity / Security Events), the door, and *Camera Status → Exposure*. Then repeat
+with a person who is not enrolled: they must never be shown as a member.
+
+* Faces with a brightness of about 22–35/255 now get a low-light correction before recognition (thresholds unchanged).
+* Darker faces show **LOW LIGHT – FACE NOT CLEARLY VISIBLE**: nothing is decided until a usable frame arrives.
+* *Exposure: Auto* means the app switched the camera's automatic exposure on; *Not reported* means the browser cannot
+  control this camera. Most laptop webcams have no infrared light: in a really dark room add a small light at the door.
+* Faces are never registered from a dark frame: register in normal light.
 
 ## N. Configure the AI provider (optional)
 
@@ -507,10 +566,13 @@ The next start creates a new empty database. Nothing needs to be deleted.
 | `SSL: CERTIFICATE_VERIFY_FAILED` / `URLError` in C | Proxy or antivirus | C, browser download with `--zip` |
 | `face models could not be loaded: model file missing` | C not done or wrong folder | C, then check `dir` there |
 | `ModuleNotFoundError: No module named 'app'` | Started from the wrong folder | Run from `D:\smart-home-security\backend` |
-| `[Errno 10048] ... only one usage of each socket address` | Port 8000 in use | Stop the other server, or use `--port 8001` and add `http://127.0.0.1:8001` to `SHS_ALLOWED_ORIGINS` in `.env` |
+| `[Errno 10048] ... only one usage of each socket address` | Port 8000 in use (often a backend window that is still open) | Close the other backend window, or start with `--port 8001` and open `http://127.0.0.1:8001` (no other setting needed) |
 | `Invalid host header` in the browser | Opened by IP address or a different name | Use `http://127.0.0.1:8000` or `http://localhost:8000` |
-| Header says **Backend Offline** | Backend window closed or crashed | Look at the backend window; start it again (D3) |
-| Every change says **Admin token required** | Token not entered or wrong | Copy `SHS_ADMIN_TOKEN` from `backend\.env` exactly |
+| Header says **Backend Offline** | Backend window closed or crashed | Look at the backend window; start it again (D3). Settings shows the address it tried; hover over the status for details |
+| **Backend Offline** although the backend window runs | Page not opened from the backend: a double-clicked `index.html` (`file:///`), or the `frontend` files served by another program (for example VS Code Live Server on port 5500) | Open the address the backend prints, `http://127.0.0.1:8000` |
+| Header says **System Online · live updates off** | The `websockets` package is missing (the backend window shows `no WebSocket support`, and `check_config.py` an ERROR) | `pip install -r requirements.txt`, then restart the backend |
+| **Admin token required** on this laptop | Page not opened as `http://127.0.0.1:8000` (for example a `file:///` page or another port), or `SHS_LOOPBACK_TRUSTED=0` in `.env` | Open `http://127.0.0.1:8000`; remove `SHS_LOOPBACK_TRUSTED=0` |
+| **Admin token required** on a phone | Expected: other devices need it | Copy `SHS_ADMIN_TOKEN` from `backend\.env` exactly |
 | "too many wrong admin tokens" | 10 wrong tokens in 5 minutes | Wait 5 minutes, then use the right token |
 | Camera "permission was denied" | Browser blocked the camera | Camera icon in the address bar → Allow → Start |
 | Live Monitoring says "This file was opened from disk" | `.html` opened directly | Open http://127.0.0.1:8000 |

@@ -26,10 +26,12 @@ EVENT_TYPES = {
     "door_state",
     "notification_sent",
     "notification_failed",
-    "notification_not_configured", "notification_accepted", "notification_unconfirmed",
+    "notification_not_configured", "notification_accepted", "notification_unconfirmed", "notification_fallback",
     "enrollment",
     "system",
     "security_alert",  # advisory finding from app.security.analysis (never an access decision)
+    "visitor",  # visitor request steps: waiting for approval, cancelled, expired
+    "guest",  # guest approved / rejected, face registered / deleted, recognized, revoked, deactivated, expired
 }
 SEVERITIES = {"info", "warning", "critical"}
 

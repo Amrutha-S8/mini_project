@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
-from conftest import FakeAnalyzer, frame, photo
+from conftest import whatsapp_answer, FakeAnalyzer, frame, photo, remote
 
 ADMIN = {"Authorization": "Bearer test-admin-token"}
 ORIGIN = {"origin": "http://127.0.0.1:5173"}
@@ -56,29 +56,30 @@ def test_health_and_status_hide_secrets(client):
     assert "test-admin-token" not in str(s)
 
 
-def test_admin_endpoints_need_token(client):
-    # Changes always need the token, even from this machine (blocks cross-site form posts from other web pages).
-    assert client.post("/api/members", json={"name": "X"}).status_code == 401
-    assert client.post("/api/members", json={"name": "X"}, headers={"Authorization": "Bearer wrong"}).status_code == 401
-    assert client.post("/api/members", json={"name": "X"}, headers=ADMIN).status_code == 201
+def test_admin_endpoints_need_token_from_other_devices(client):
+    other = remote(client)
+    assert other.post("/api/members", json={"name": "X"}).status_code == 401
+    assert other.post("/api/members", json={"name": "X"}, headers={"Authorization": "Bearer wrong"}).status_code == 401
+    assert other.post("/api/members", json={"name": "X"}, headers=ADMIN).status_code == 201
     for method, path in (("post", "/api/members/register"), ("put", "/api/members/1/photo"), ("delete", "/api/members/1/photo"),
                          ("post", "/api/members/1/enroll"), ("patch", "/api/access/settings"), ("post", "/api/access/manual-unlock")):
-        assert getattr(client, method)(path).status_code == 401, path
+        assert getattr(other, method)(path).status_code == 401, path
     # Reading the member list is allowed from this machine (like events and decisions) so the page can show it.
     assert client.get("/api/members").status_code == 200
 
 
-def test_admin_disabled_without_configured_token(make_settings, clock):
+def test_without_configured_token_only_this_laptop_can_change(make_settings, clock):
     app = create_app(make_settings(admin_token=None), analyzer_factory=lambda s: (FakeAnalyzer(), None), clock=clock, background=False)
     with TestClient(app) as c:
-        assert c.post("/api/members", json={"name": "X"}).status_code == 503
+        assert remote(c).post("/api/members", json={"name": "X"}).status_code == 503
+        assert c.post("/api/members", json={"name": "X"}).status_code == 201
 
 
 def test_only_unlock_route_is_the_guarded_manual_override(client):
     paths = {r.path for r in client.app.routes}
     assert [p for p in paths if "unlock" in p] == ["/api/access/manual-unlock"]
     assert client.post("/api/door/unlock", headers=ADMIN).status_code in (404, 405)
-    assert client.post("/api/access/manual-unlock", json={"note": "letting the plumber in"}).status_code == 401  # token required
+    assert remote(client).post("/api/access/manual-unlock", json={"note": "letting the plumber in"}).status_code == 401  # token required
     assert client.post("/api/access/manual-unlock", json={"note": ""}, headers=ADMIN).status_code == 422  # reason required
     assert client.get("/api/door").json()["state"] == "LOCKED"
 
@@ -134,12 +135,13 @@ def test_family_member_recognized_and_allowed(client):
         assert t in types
 
 
-def test_unknown_person_denied_alerted_and_not_enrolled(client):
+def test_unknown_person_waits_alerted_and_not_enrolled(client):
     enroll(client)
     before = client.get("/api/members", headers=ADMIN).json()["items"][0]["face_count"]
     _, res = stream(client, [frame("stranger")] * 4)
     f = res[2]["faces"][0]
-    assert f["status"] == "unknown" and f["member"] is None and f["decision"]["outcome"] == "DENY"
+    assert f["status"] == "unknown" and f["member"] is None and f["decision"]["outcome"] == "HOLD"
+    assert client.get("/api/door").json()["state"] == "LOCKED"
     ev = client.get("/api/events?type=unknown_person").json()["items"]
     assert len(ev) == 1 and ev[0]["has_snapshot"]
     snap = client.get(f"/api/events/{ev[0]['id']}/snapshot")
@@ -158,11 +160,11 @@ def test_uncertain_goes_to_hold_and_homeowner_resolves(client):
     assert f["status"] == "uncertain" and f["member"] is None and f["decision"]["outcome"] == "HOLD"
     holds = client.get("/api/access/decisions?pending_holds=true").json()["items"]
     assert [h["id"] for h in holds] == [f["decision"]["id"]]
-    assert client.post(f"/api/access/holds/{holds[0]['id']}/resolve", json={"action": "ALLOW"}).status_code == 401
-    r = client.post(f"/api/access/holds/{holds[0]['id']}/resolve", json={"action": "ALLOW", "note": "it's me"}, headers=ADMIN)
+    assert whatsapp_answer(remote(client), holds[0]['id'], "ALLOW").status_code == 401
+    r = whatsapp_answer(client, holds[0]['id'], "ALLOW", headers=ADMIN)
     assert r.status_code == 200 and r.json()["kind"] == "MANUAL" and r.json()["parent_id"] == holds[0]["id"]
     assert client.get("/api/door").json()["state"] == "UNLOCKED"
-    assert client.post(f"/api/access/holds/{holds[0]['id']}/resolve", json={"action": "DENY"}, headers=ADMIN).status_code == 409
+    assert whatsapp_answer(client, holds[0]['id'], "DENY", headers=ADMIN).status_code == 409
 
 
 def test_nobody_enrolled_means_unknown(client):
@@ -230,3 +232,21 @@ def test_manual_lock(client):
     stream(client, [frame("amrutha_close")] * 3)
     assert client.get("/api/door").json()["state"] == "UNLOCKED"
     assert client.post("/api/door/lock", json={"reason": "test"}, headers=ADMIN).json()["state"] == "LOCKED"
+
+
+def test_frontend_files_are_revalidated_after_an_update(settings, clock, tmp_path):
+    """Found on the laptop: after an update the browser reused an old stylesheet with the new code, so the
+    unknown-person photo had no size. Frontend files now carry Cache-Control: no-cache (revalidated each load)."""
+    from dataclasses import replace
+
+    dist = tmp_path / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text("<html></html>")
+    (dist / "assets" / "app.css").write_text("body{}")
+    app = create_app(replace(settings, frontend_dist=dist), analyzer_factory=lambda s: (FakeAnalyzer(), None), clock=clock, background=False)
+    with TestClient(app) as c:
+        for path in ("/", "/assets/app.css"):
+            r = c.get(path)
+            assert r.status_code == 200 and r.headers["cache-control"] == "no-cache", path
+        etag = c.get("/assets/app.css").headers["etag"]
+        assert c.get("/assets/app.css", headers={"If-None-Match": etag}).status_code == 304  # unchanged: nothing re-downloaded

@@ -1,6 +1,6 @@
 # Suspicious activity rules
 
-The security monitor is deterministic: the same records always give the same findings. It reads the access_decisions and events tables. Medium and high findings are logged as security_alert events and can be sent by WhatsApp or SMS depending on the alert preferences.
+The security monitor is deterministic: the same records always give the same findings. It reads the access_decisions and events tables. Medium and high findings are logged as security_alert events and can be sent by SMS or email depending on the alert preferences.
 
 ## Repeated failed access attempts
 
@@ -32,7 +32,7 @@ Several manual unlocks in a short period. Severity is medium. Confirm that the a
 
 ## Alerts that could not be delivered
 
-WhatsApp or SMS alerts that failed or were not configured. Severity is medium when alerts failed. The homeowner may not know about earlier findings. See the notification troubleshooting guide.
+SMS or email alerts that failed or were not configured. Severity is medium when alerts failed. The homeowner may not know about earlier findings. See the notification troubleshooting guide.
 
 ## Too many wrong admin tokens
 

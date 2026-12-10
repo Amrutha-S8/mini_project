@@ -1,9 +1,8 @@
 /** Settings page helpers (pure, unit-tested in tests/settings-logic.test.ts). */
-import type { AlertLevel, DeliveryDto } from "../api/types";
+import type { AlertLevel, DeliveryDto, NotifyStatus } from "../api/types";
 
-export const RELOCK_CHOICES = [5, 10, 15, 30, 60, 120, 300];
+export const RELOCK_CHOICES = [5, 10, 30, 60];
 export const COOLDOWN_CHOICES = [30, 60, 120, 300, 600, 1800, 3600];
-export const FRAME_RATE_CHOICES = [1, 2, 3, 5, 7, 10];
 
 /** The fixed choices plus the saved value (so a value set another way is still shown as it is), sorted. */
 export function choices(fixed: number[], current: number): number[] {
@@ -25,28 +24,53 @@ export const ALERT_LEVEL_TEXT: Record<AlertLevel, { label: string; sub: string }
   medium: { label: "Medium and high", sub: "Also e.g. night visitors" },
 };
 
-const ACCOUNT_VARS = ["TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN"];
-
-/**
- * Split the backend's missing-variable lists into the shared Twilio account values and each channel's own
- * sender. HOMEOWNER_PHONE is left out: it has its own row.
- */
-export function splitMissing(missing: { whatsapp: string[]; sms: string[] }) {
-  const all = new Set([...missing.whatsapp, ...missing.sms]);
-  const own = (xs: string[]) => xs.filter((x) => !ACCOUNT_VARS.includes(x) && x !== "HOMEOWNER_PHONE");
-  return { account: ACCOUNT_VARS.filter((x) => all.has(x)), own: { whatsapp: own(missing.whatsapp), sms: own(missing.sms) } };
+/** "+91 98123 45678" / "9812345678" -> "+919812345678" (a 10-digit number gets +91). null when it is not a phone number. */
+export function normalizePhone(v: string): string | null {
+  let d = v.replace(/[\s().-]/g, "");
+  if (/^\d{10}$/.test(d)) d = "+91" + d;
+  return /^\+[1-9]\d{7,14}$/.test(d) ? d : null;
 }
 
-/** One line for the most recent WhatsApp/SMS attempt. */
+export function phoneError(v: string): string | null {
+  if (!v.trim()) return null;
+  return normalizePhone(v) ? null : "Enter a mobile number with the country code, e.g. +91 98123 45678";
+}
+
+export function emailError(v: string): string | null {
+  if (!v.trim()) return null;
+  return /^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+$/.test(v.trim()) ? null : "Enter a valid email address";
+}
+
+/** One short line for the notification status, never claiming more than the provider confirmed. */
+export function serviceText(st: NotifyStatus | undefined): { tone: "ok" | "warn" | "bad"; text: string; connect?: boolean } {
+  if (!st) return { tone: "warn", text: "Loading…" };
+  const wa = st.whatsapp_on, sms = st.sms_on;
+  if (!wa && !sms) return { tone: "warn", text: "No channel is on: turn on WhatsApp or the SMS backup." };
+  if (wa && !st.whatsapp_service) return { tone: "warn", text: "WhatsApp is not linked yet: connect it and scan the QR code.", connect: true };
+  if (sms && !st.sms_service && !wa) return { tone: "warn", text: "The SMS service needs to be connected.", connect: true };
+  if (!st.phone) return { tone: "warn", text: "Add your phone number to receive alerts." };
+  if (wa && st.whatsapp_link !== "ready" && st.whatsapp_link !== "starting" && st.whatsapp_link !== "authenticating")
+    return { tone: "bad", text: "WhatsApp is not connected right now: open WhatsApp below and reconnect it.", connect: true };
+  const states = [...(wa ? [st.whatsapp_state] : []), ...(sms && st.sms_service ? [st.sms_state] : [])];
+  if (states.includes("error")) return { tone: "bad", text: "Connected, but the last message was refused. See the message history." };
+  const backup = sms && !st.sms_service ? " The SMS backup is not set up." : "";
+  if (states.every((x) => x === "ok")) return { tone: backup ? "warn" : "ok", text: "Connected. Alerts will be sent." + backup };
+  return { tone: backup ? "warn" : "ok", text: "Connected. Send a test message to check it." + backup };
+}
+
+/** One line for the most recent message. */
 export function deliveryText(d: DeliveryDto | null, nowMs: number): string {
-  if (!d) return "No messages attempted yet";
+  if (!d) return "No messages sent yet";
   const when = relative(d.created_at * 1000, nowMs);
-  if (d.status === "delivered") return `Delivered by ${d.channel.toUpperCase()} ${when} (confirmed by Twilio)`;
-  if (d.status === "sent") return `Sent by ${d.channel.toUpperCase()} ${when}, delivery not confirmed`;
-  if (d.status === "accepted") return `Queued at Twilio (${d.channel.toUpperCase()}) ${when}, not confirmed yet`;
-  if (d.status === "not_configured") return `Not sent ${when}: not configured`;
-  if (d.status === "retrying") return `Not sent ${when}: Twilio not reachable, retrying automatically`;
-  return `Failed ${when}${d.channel && d.channel !== "none" ? ` (${d.channel.toUpperCase()})` : ""}`;
+  const ch = d.channel && d.channel !== "none" ? ` (${d.channel === "sms" ? "SMS" : "WhatsApp"})` : "";
+  if (d.status === "delivered") return `Delivered${ch} ${when}`;
+  if (d.status === "sent") return `Sent${ch} ${when}, not delivered to the phone yet`;
+  if (d.status === "read") return `Delivered and read${ch} ${when}`;
+  if (d.status === "skipped") return `Not sent ${when}: the request was already answered`;
+  if (d.status === "submitted" || d.status === "accepted") return `Submitted${ch} ${when}, delivery not confirmed yet`;
+  if (d.status === "not_configured") return `Not sent ${when}: service not connected`;
+  if (d.status === "retrying") return `Pending${ch} ${when}: retrying automatically`;
+  return `Failed${ch} ${when}`;
 }
 
 function relative(at: number, now: number): string {

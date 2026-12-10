@@ -25,7 +25,7 @@ check("The page asks for the admin token once", asked && (await page.locator("#a
 await page.locator("#am-token").fill(TOKEN);
 await page.getByRole("button", { name: "Continue" }).click();
 await settle(3000);
-const total = (await authed("/api/analytics?range=24h")).totals?.total ?? null;
+const total = (await authed("/api/dashboard/summary?range=today")).access?.total ?? null; // Total Events = today's attempts
 const shown = await page.locator('[data-testid="dash-total"]').innerText().catch(() => "");
 check("Dashboard shows real counts after the token", total !== null && shown === String(total), `${shown} vs ${total}`);
 await page.screenshot({ path: `${out}/dashboard.png` });
