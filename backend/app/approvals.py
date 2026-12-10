@@ -101,3 +101,36 @@ class ApprovalLinks:
     def unclaim(self, hold_id: int) -> None:
         with self.db.tx() as c:
             c.execute("UPDATE approval_links SET used_at = NULL, used_action = NULL, used_by = NULL WHERE hold_id = ?", (hold_id,))
+
+
+# ---- state of a WhatsApp approval request, read from what the database recorded (never stored separately, so it cannot
+# disagree with the decision itself). The approval row's claim and AccessEngine's decision are the two facts:
+#   PENDING     not answered, still within the HOLD timeout
+#   PROCESSING  an answer was claimed (one-time use spent) and AccessEngine has not recorded the decision yet
+#   APPROVED    AccessEngine recorded the administrator's ALLOW        DENIED  ... the administrator's DENY
+#   EXPIRED     nobody answered in time
+#   FAILED      an answer was claimed but no decision was recorded (crash or error); the request ended with the door closed
+STATES = ("PENDING", "PROCESSING", "APPROVED", "DENIED", "EXPIRED", "FAILED")
+
+
+def request_state(db: Database, hold_id: int, now: float, timeout_s: float) -> str | None:
+    hold = db.one("SELECT created_at, outcome, hold_state FROM access_decisions WHERE id = ?", (hold_id,))
+    if hold is None or hold["outcome"] != "HOLD":
+        return None
+    link = db.one("SELECT used_at FROM approval_links WHERE hold_id = ?", (hold_id,))
+    final = db.one("SELECT outcome, kind FROM access_decisions WHERE parent_id = ? ORDER BY id DESC LIMIT 1", (hold_id,))
+    if final is not None and final["kind"] != "TIMEOUT":
+        return "APPROVED" if final["outcome"] == "ALLOW" else "DENIED"
+    open_ = hold["hold_state"] == "pending" and now <= hold["created_at"] + timeout_s
+    if link is not None and link["used_at"] is not None:
+        return "PROCESSING" if open_ else "FAILED"
+    return "PENDING" if open_ else "EXPIRED"
+
+
+def stuck_claims(db: Database) -> list[int]:
+    """Requests whose answer was claimed but never decided (the backend stopped in between): they cannot be answered again
+    (one-time use) and end as FAILED with the door closed. Listed at start so the administrator is told."""
+    rows = db.query("SELECT l.hold_id FROM approval_links l JOIN access_decisions h ON h.id = l.hold_id "
+                    "WHERE l.used_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM access_decisions d WHERE d.parent_id = l.hold_id "
+                    "AND d.kind != 'TIMEOUT')")
+    return [r["hold_id"] for r in rows]

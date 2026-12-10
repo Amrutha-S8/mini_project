@@ -214,3 +214,93 @@ def test_the_buttons_session_is_separate_from_the_whatsapp_web_session(env):
     c, st, bb, wa, clock = env
     assert bb.session_dir.name == "baileys-session" and bb.session_dir != st.settings.data_dir / "whatsapp-session"
     assert isinstance(st.notifier.wa, CombinedWhatsApp)
+
+
+# ------------------------------------------------------------ request states, failures, crash recovery, bridge restart
+def _ids(bb):
+    return [x["id"] for x in buttons_of([m for m in relayed(bb) if "interactiveMessage" in m["message"]][-1])]
+
+
+def test_states_pending_approved_denied_expired(env):
+    c, st, bb, wa, clock = env
+    a = alert(c, st, clock)
+    assert st.request_state(a) == "PENDING"
+    tap(bb, _ids(bb)[0])
+    assert process(st, bb)[0]["state"] == "APPROVED" and st.request_state(a) == "APPROVED"
+    clock.advance(30)
+    d = alert(c, st, clock)
+    tap(bb, _ids(bb)[1])
+    assert process(st, bb)[0]["state"] == "DENIED"
+    clock.advance(30)
+    e = alert(c, st, clock)
+    clock.advance(st.settings.policy.hold_timeout_s + 1)
+    assert st.request_state(e) == "EXPIRED" and st.request_state(d) == "DENIED"
+
+
+def test_accessengine_error_is_failed_never_retried_and_the_door_stays_locked(env):
+    c, st, bb, wa, clock = env
+    hold = alert(c, st, clock)
+    approve, deny = _ids(bb)
+    real = st.engine.resolve_hold
+    st.engine.resolve_hold = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("database is locked"))
+    try:
+        tap(bb, approve)
+        [r] = process(st, bb)
+    finally:
+        st.engine.resolve_hold = real
+    assert not r["accepted"] and r["state"] == "PROCESSING"  # claimed, nothing decided
+    assert c.get("/api/door").json()["state"] == "LOCKED"
+    assert st.db.one("SELECT COUNT(*) n FROM access_decisions WHERE parent_id = ?", (hold,))["n"] == 0
+    assert any("could not be completed" in (m["message"].get("text") or "") for m in relayed(bb))  # the admin is told
+    assert st.db.one("SELECT 1 AS x FROM events WHERE data_json LIKE '%whatsapp_button_failed%'")
+    tap(bb, approve)  # no unsafe retry: the one-time answer is used
+    tap(bb, deny)
+    rs = process(st, bb)
+    assert all(not x["accepted"] and "already" in x["reason"] for x in rs)
+    clock.advance(st.settings.policy.hold_timeout_s + 1)
+    assert st.request_state(hold) == "FAILED" and c.get("/api/door").json()["state"] == "LOCKED"
+
+
+def test_a_crash_between_claim_and_decision_is_reported_once_and_ends_failed(env):
+    c, st, bb, wa, clock = env
+    hold = alert(c, st, clock)
+    assert st.approvals.claim(hold, "approve", "admin (WhatsApp button) ••••5678")  # the backend stopped right here
+    assert st.request_state(hold) == "PROCESSING"
+    assert st.report_stuck_claims() == [hold] and st.report_stuck_claims() == []  # at the next start: reported once
+    tap(bb, _ids(bb)[0])
+    assert not process(st, bb)[0]["accepted"]  # cannot be answered again
+    clock.advance(st.settings.policy.hold_timeout_s + 1)
+    st.engine.expire_holds()
+    assert st.request_state(hold) == "FAILED" and c.get("/api/door").json()["state"] == "LOCKED"
+
+
+def test_taps_after_a_bridge_restart_are_still_received(env):
+    c, st, bb, wa, clock = env
+    alert(c, st, clock)
+    deny = _ids(bb)[1]
+    tap(bb, _ids(bb)[0], sender=STRANGER)
+    assert not process(st, bb)[0]["accepted"]  # the cursor moved past seq 1
+    bb.stop()
+    bb.start()
+    wait(lambda: bb.ready())
+    tap(bb, deny)  # the new process numbers this tap 1 again
+    rs = wait(lambda: st.process_button_replies())
+    assert rs[0]["accepted"] and rs[0]["state"] == "DENIED"
+
+
+def test_the_buttons_bridge_answers_only_with_its_secret_on_localhost(env):
+    import urllib.error
+    import urllib.request
+    c, st, bb, wa, clock = env
+    for headers in ({}, {"x-bridge-secret": "x" * 43}):
+        req = urllib.request.Request(f"http://127.0.0.1:{bb.port}/replies", headers=headers)
+        with pytest.raises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(req, timeout=5)
+        assert e.value.code == 403
+    src = (bb.bridge_dir / "bridge.mjs").read_text()
+    assert 'server.listen(PORT, "127.0.0.1"' in src
+
+
+def test_buttons_are_off_by_default():
+    from app.config import Settings
+    assert Settings().whatsapp_buttons is False

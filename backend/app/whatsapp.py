@@ -221,6 +221,7 @@ class ButtonBridge(WhatsAppBridge):
         super().__init__(data_dir, node=node, fake=fake)
         self.qr_file = Path(data_dir) / "baileys-qr.png"  # scan this file's QR code: WhatsApp > Linked devices > Link a device
         self._after = 0
+        self._boot = None  # the bridge process's boot id: a restarted bridge numbers its taps from 1 again
 
     def _extra_env(self) -> dict:
         return {"QR_FILE": str(self.qr_file)}
@@ -244,6 +245,9 @@ class ButtonBridge(WhatsAppBridge):
         data = self._get(f"/replies?after={self._after}", quiet=True)
         if not data:
             return []
+        if data.get("boot") != self._boot:
+            self._boot, self._after = data.get("boot"), 0  # new bridge process: read its taps from the start
+            data = self._get("/replies?after=0", quiet=True) or {}
         items = [r for r in data.get("replies") or [] if isinstance(r, dict) and int(r.get("seq") or 0) > self._after]
         if items:
             self._after = max(int(r["seq"]) for r in items)

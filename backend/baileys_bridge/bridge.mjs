@@ -14,7 +14,7 @@
  *   GET  /status          {state, qr, me, error, since}
  *   POST /send            {to, text, image?: {mime, data}, buttons?: {approve, deny}}  -> {id, buttons: bool}
  *   GET  /acks?ids=a,b    {acks: {id: ack}}   ack: 1 sent, 2 delivered, 3 read, -1 error
- *   GET  /replies?after=n {replies: [{seq, button_id, label, sender, from_me, quoted_id, at}], last}
+ *   GET  /replies?after=n {replies: [{seq, button_id, label, sender, from_me, quoted_id, at}], last, boot}
  *   POST /logout
  */
 import crypto from "node:crypto";
@@ -44,6 +44,7 @@ const acks = new Map(); // message id -> ack
 const sent = new Set(); // ids of our own messages (their echo is not a reply)
 const replies = []; // button taps waiting for the backend (last 200)
 let seq = 0;
+const BOOT = crypto.randomBytes(8).toString("hex"); // a restarted bridge counts taps from 0 again: the backend resets its cursor
 const remember = (map, k, v) => { map.set(k, v); if (map.size > 500) map.delete(map.keys().next().value); };
 
 let B = null; // the Baileys module
@@ -186,7 +187,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === "GET" && url.pathname === "/replies") {
       const after = Number(url.searchParams.get("after") || 0);
-      return reply(200, { replies: replies.filter((r) => r.seq > after), last: seq });
+      return reply(200, { replies: replies.filter((r) => r.seq > after), last: seq, boot: BOOT });
     }
     if (req.method === "POST" && url.pathname === "/send") return reply(...(await send(await readBody(req))));
     if (req.method === "POST" && url.pathname === "/logout") return reply(...(await logout()));

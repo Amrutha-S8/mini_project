@@ -150,3 +150,19 @@ test("before the first answer after a refresh the page does not claim CLOSED (th
   expect(doorView({ reachable: null, door: null, pending: [], last: null, now: T }).title).toBe(DOOR_CHECKING);
   expect(doorView({ reachable: false, door: null, pending: [], last: null, now: T }).title).toBe(DOOR_CLOSED); // backend down: fail safe
 });
+
+test("face chip: DOOR OPENING… while the door status is older than a fresh ALLOW (regression: chip showed DOOR CLOSED)", () => {
+  const allow = { last_decision: dec("ALLOW", { id: 5, created_at: T }) };
+  const none = new Set<number>();
+  // status read before the decision existed: the backend is opening the door right now
+  expect(faceDoorChip(allow, door("LOCKED", { server_time: T - 1, last_decision_id: 4 }), none)).toEqual({ tone: "open", text: DOOR_OPENING });
+  // the new status arrived: open for this decision
+  expect(faceDoorChip(allow, door("UNLOCKED", { server_time: T + 0.2, last_decision_id: 5 }), none)?.text).toBe(DOOR_OPEN);
+  // status read well after the decision and the door did not open for it: closed, never "opening" forever
+  expect(faceDoorChip(allow, door("LOCKED", { server_time: T + 2, last_decision_id: 4 }), none)?.text).toBe(DOOR_CLOSED);
+  // relocked after this decision: closed
+  expect(faceDoorChip(allow, door("LOCKED", { since: T + 10, server_time: T + 11, last_decision_id: 5 }), none)?.text).toBe(DOOR_CLOSED);
+  // DENY and HOLD never show opening
+  expect(faceDoorChip({ last_decision: dec("DENY", { id: 6 }) }, door("LOCKED", { server_time: T - 1 }), none)?.text).toBe(DOOR_DENIED);
+  expect(faceDoorChip({ last_decision: dec("HOLD", { id: 7 }) }, door("LOCKED", { server_time: T - 1 }), new Set([7]))?.text).toBe(DOOR_WAITING);
+});

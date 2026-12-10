@@ -103,6 +103,9 @@ export function doorView({ reachable, door, pending, last, now: clientNow, skew 
   return { tone: "closed", title: DOOR_CLOSED, detail: "", holdId: null };
 }
 
+/** how long after an ALLOW the backend has unlocked the door (it unlocks right after recording the decision) */
+const DOOR_STATUS_LAG_S = 0.5;
+
 /** Text under a face box: the door, never ALLOW / DENY / HOLD. */
 export function faceDoorChip(face: Pick<FaceDto, "last_decision">, door: DoorDto | null, pendingIds: Set<number>): { tone: DoorTone; text: string } | null {
   const d = face.last_decision;
@@ -112,7 +115,15 @@ export function faceDoorChip(face: Pick<FaceDto, "last_decision">, door: DoorDto
     if (pendingIds.has(d.id)) return { tone: "waiting", text: DOOR_WAITING };
     return open ? { tone: "open", text: DOOR_OPEN } : { tone: "closed", text: DOOR_CLOSED };
   }
-  if (d.outcome === "ALLOW") return open && door?.last_decision_id === d.id ? { tone: "open", text: DOOR_OPEN } : { tone: "closed", text: DOOR_CLOSED };
+  if (d.outcome === "ALLOW") {
+    if (open && door?.last_decision_id === d.id) return { tone: "open", text: DOOR_OPEN };
+    // the ALLOW is newer than the door status this page holds (read before the decision existed): the door is being
+    // opened by the backend right now, so do not claim CLOSED for the moment until the new status arrives
+    if (door && door.last_decision_id !== d.id && typeof door.server_time === "number" && door.server_time < d.created_at + DOOR_STATUS_LAG_S) {
+      return { tone: "open", text: DOOR_OPENING };
+    }
+    return { tone: "closed", text: DOOR_CLOSED };
+  }
   return { tone: "denied", text: DOOR_DENIED };
 }
 

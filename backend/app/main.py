@@ -49,7 +49,7 @@ from .intel.routes import register as register_intel
 from .intel.service import IntelService
 from .events import EventLog
 from .notify import Notifier
-from .approvals import ACTIONS, ApprovalError, ApprovalLinks
+from .approvals import request_state, stuck_claims, ACTIONS, ApprovalError, ApprovalLinks
 from .providers import Transport, http_transport
 from .tunnel import QuickTunnel, backend_port
 from .whatsapp import ButtonBridge, CombinedWhatsApp, NoWhatsApp, WhatsAppBridge
@@ -377,6 +377,10 @@ def create_app(
         elif settings.whatsapp_enabled and getattr(whatsapp, "has_session", False):
             # linked before: reconnect in the background (WhatsApp Web takes a while to open)
             threading.Thread(target=whatsapp.start, name="whatsapp-start", daemon=True).start()
+        try:
+            report_stuck_claims()
+        except Exception:
+            log.exception("could not check unfinished WhatsApp answers")
         notifier.start()
         intel.start()
         if background:
@@ -1908,6 +1912,24 @@ def create_app(
             if not r.ok:
                 log.warning("WhatsApp button confirmation not sent: %s", r.error)
 
+    def _state(hold_id: int | None) -> str | None:
+        return request_state(db, hold_id, clock(), settings.policy.hold_timeout_s) if hold_id else None
+
+    app.state.request_state = _state
+
+    def report_stuck_claims() -> list[int]:
+        """At start: answers claimed before a crash and never decided end as FAILED (door closed); reported once each."""
+        out = []
+        for hid in stuck_claims(db):
+            if db.one("SELECT 1 AS x FROM events WHERE type = 'security_alert' AND decision_id = ? AND data_json LIKE '%whatsapp_answer_lost%'", (hid,)):
+                continue
+            events.emit("security_alert", "warning", f"The answer to request #{hid} was not completed (the backend stopped); the door stayed closed",
+                        decision_id=hid, data={"kind": "whatsapp_answer_lost", "source": "whatsapp-button", "state": _state(hid)})
+            out.append(hid)
+        return out
+
+    app.state.report_stuck_claims = report_stuck_claims
+
     def _button_reply(r: dict) -> dict:
         """One APPROVE / DENY tap from WhatsApp. Accepted only from the administrator's number, with a genuine, unexpired,
         unused signed approval for exactly that request and action; then AccessEngine decides (as for the signed link).
@@ -1940,7 +1962,18 @@ def create_app(
             decision = _admin_decides(link["hold_id"], link["action"], "admin (WhatsApp button)", f"admin (WhatsApp button) {who}",
                                       "from the WhatsApp APPROVE / DENY button")
         except HTTPException as e:
-            return refuse(str(e.detail), True)
+            return {**refuse(str(e.detail), True), "state": _state(hold_id)}
+        except Exception:
+            # unexpected (database / AccessEngine error): the one-time answer stays used and is NOT retried, because the
+            # decision may or may not have been written. The door opens only if AccessEngine recorded an ALLOW.
+            log.exception("WhatsApp button: AccessEngine could not decide request #%s", hold_id)
+            events.emit("security_alert", "critical", f"WhatsApp {link['action']} for request #{hold_id} could not be completed",
+                        decision_id=hold_id, data={"kind": "whatsapp_button_failed", "source": "whatsapp-button", "action": link["action"]})
+            audit(db, f"whatsapp:{who}", "WhatsApp APPROVE/DENY button", outcome="error", target=f"request #{hold_id}",
+                  detail="AccessEngine could not complete the decision", clock=clock)
+            _confirm_admin(f"⚠️ Smart Home Security: your answer for request #{hold_id} could not be completed. "
+                           "The door stays locked unless the dashboard shows it open.")
+            return {"accepted": False, "reason": "the decision could not be completed", "hold_id": hold_id, "state": _state(hold_id)}
         snap = door.snapshot()
         verb = "APPROVED" if link["action"] == "approve" else "DENIED"
         events.emit("system", "info", f"WhatsApp {verb} by the administrator for request #{link['hold_id']}", decision_id=decision.id,
@@ -1955,7 +1988,8 @@ def create_app(
             _confirm_admin(f"Smart Home Security: request #{link['hold_id']} approved, but the door did not open ({decision.reason}).")
         else:
             _confirm_admin(f"❌ Smart Home Security: request #{link['hold_id']} DENIED. The door stays locked.")
-        return {"accepted": True, "action": link["action"], "hold_id": link["hold_id"], "decision": decision.to_dict(), "door": snap["state"]}
+        return {"accepted": True, "action": link["action"], "hold_id": link["hold_id"], "decision": decision.to_dict(), "door": snap["state"],
+                "state": _state(link["hold_id"])}
 
     def process_button_replies() -> list[dict]:
         out = []
