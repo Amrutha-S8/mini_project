@@ -34,8 +34,17 @@ ACK_STATE = {-1: "failed", 0: "pending", 1: "sent", 2: "delivered", 3: "read", 4
 
 
 class WhatsAppBridge:
+    # what to run (ButtonBridge runs the Baileys bridge with its own session instead)
+    bridge_dir = BRIDGE_DIR
+    script = "bridge.js"
+    package = "whatsapp-web.js"
+    session_name = "whatsapp-session"
+    label = "whatsapp-web.js"
+    install_hint = "the WhatsApp bridge packages are not installed: run start-windows.bat (it runs npm install in backend\\whatsapp_bridge)"
+
     def __init__(self, data_dir: Path, node: str = "node", chrome: str | None = None, fake: bool = False):
-        self.session_dir = Path(data_dir) / "whatsapp-session"
+        self.data_dir = Path(data_dir)
+        self.session_dir = Path(data_dir) / self.session_name
         self.node, self.chrome, self.fake = node, chrome, fake
         self.port: int | None = None
         self.secret = ""
@@ -53,8 +62,8 @@ class WhatsAppBridge:
         """None when the bridge can start, else what is missing (in plain words)."""
         if shutil.which(self.node) is None and not Path(self.node).is_file():
             return "Node.js is not installed (needed for the WhatsApp bridge): install it from nodejs.org, then restart"
-        if not self.fake and not (BRIDGE_DIR / "node_modules" / "whatsapp-web.js").is_dir():
-            return "the WhatsApp bridge packages are not installed: run start-windows.bat (it runs npm install in backend\\whatsapp_bridge)"
+        if not self.fake and not (self.bridge_dir / "node_modules" / self.package).is_dir():
+            return self.install_hint
         return None
 
     def running(self) -> bool:
@@ -78,13 +87,13 @@ class WhatsAppBridge:
                 os.chmod(self.session_dir, 0o700)
             except OSError:
                 pass
-            env = {**os.environ, "BRIDGE_PORT": str(self.port), "BRIDGE_SECRET": self.secret, "SESSION_DIR": str(self.session_dir)}
+            env = {**os.environ, "BRIDGE_PORT": str(self.port), "BRIDGE_SECRET": self.secret, "SESSION_DIR": str(self.session_dir), **self._extra_env()}
             if self.chrome:
                 env["CHROME_PATH"] = self.chrome
             if self.fake:
                 env["BRIDGE_FAKE"] = "1"
             try:
-                self.proc = subprocess.Popen([self.node, str(BRIDGE_DIR / "bridge.js")], cwd=str(BRIDGE_DIR), env=env,
+                self.proc = subprocess.Popen([self.node, str(self.bridge_dir / self.script)], cwd=str(self.bridge_dir), env=env,
                                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True,
                                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             except OSError as e:
@@ -96,7 +105,10 @@ class WhatsAppBridge:
                 if self._get("/status", quiet=True) is not None or self.proc.poll() is not None:
                     break
                 time.sleep(0.1)
-            log.info("WhatsApp bridge started (%s)", "TEST DOUBLE" if self.fake else "whatsapp-web.js")
+            log.info("WhatsApp bridge started (%s)", "TEST DOUBLE" if self.fake else self.label)
+
+    def _extra_env(self) -> dict:
+        return {}
 
     def _pump(self, proc: subprocess.Popen) -> None:
         for line in proc.stdout or []:
@@ -189,6 +201,117 @@ class WhatsAppBridge:
 
         data = self._get("/acks?ids=" + quote(",".join(ids[:100]), safe=","), quiet=True) or {}
         return {k: ACK_STATE.get(v, "pending") for k, v in (data.get("acks") or {}).items()}
+
+
+class ButtonBridge(WhatsAppBridge):
+    """The visitor alert with real APPROVE / DENY buttons (backend/baileys_bridge, Baileys, UNOFFICIAL).
+
+    A SEPARATE linked device with its own session (<data_dir>/baileys-session): the whatsapp-web.js session is never
+    read or changed, and the two never share a session. It decides nothing: replies() hands over the button taps
+    (button id + sender number) and the backend checks and decides (main.py, _button_reply)."""
+
+    bridge_dir = Path(__file__).resolve().parent.parent / "baileys_bridge"
+    script = "bridge.mjs"
+    package = "baileys"
+    session_name = "baileys-session"
+    label = "Baileys buttons"
+    install_hint = "the WhatsApp buttons packages are not installed: run  npm install  in backend\\baileys_bridge"
+
+    def __init__(self, data_dir: Path, node: str = "node", fake: bool = False):
+        super().__init__(data_dir, node=node, fake=fake)
+        self.qr_file = Path(data_dir) / "baileys-qr.png"  # scan this file's QR code: WhatsApp > Linked devices > Link a device
+        self._after = 0
+
+    def _extra_env(self) -> dict:
+        return {"QR_FILE": str(self.qr_file)}
+
+    def send(self, to: str, text: str, image: bytes | None = None, buttons: dict | None = None) -> SendResult:
+        body: dict = {"to": to, "text": text}
+        if image:
+            body["image"] = {"mime": "image/jpeg", "data": base64.b64encode(image).decode()}
+        if buttons:
+            body["buttons"] = {"approve": buttons["approve"], "deny": buttons["deny"]}
+        r = self._post("/send", body, timeout=60)
+        if r is None:
+            return SendResult(False, error="the WhatsApp buttons bridge did not answer", retry_safe=not self.running())
+        code, data = r
+        if code == 200 and data.get("id"):
+            return SendResult(True, ref=str(data["id"])[:200])
+        return SendResult(False, error=f"WhatsApp buttons: {str(data.get('error') or f'HTTP {code}')[:300]}", retry_safe=data.get("code") == "not_ready")
+
+    def replies(self) -> list[dict]:
+        """Button taps received since the last call (each handed over once)."""
+        data = self._get(f"/replies?after={self._after}", quiet=True)
+        if not data:
+            return []
+        items = [r for r in data.get("replies") or [] if isinstance(r, dict) and int(r.get("seq") or 0) > self._after]
+        if items:
+            self._after = max(int(r["seq"]) for r in items)
+        return items
+
+
+BUTTONS_REF = "b:"  # delivery refs of messages sent by the buttons bridge
+
+
+class CombinedWhatsApp:
+    """whatsapp-web.js (every message; the Settings page shows it) plus, when connected, the buttons bridge for visitor
+    alerts. A visitor alert goes out with buttons when the buttons bridge is ready; otherwise (or when that send fails)
+    whatsapp-web.js sends it with the signed APPROVE / REJECT links, as before."""
+
+    def __init__(self, main, buttons: ButtonBridge):
+        self.main, self.buttons = main, buttons
+
+    @property
+    def fake(self):
+        return getattr(self.main, "fake", False)
+
+    @property
+    def has_session(self):
+        return getattr(self.main, "has_session", False)
+
+    def status(self) -> dict:
+        return {**self.main.status(), "buttons": self.buttons.status()}
+
+    def ready(self) -> bool:
+        return self.main.ready() or self.buttons.ready()
+
+    def start(self) -> None:
+        self.main.start()
+        self.buttons.start()
+
+    def stop(self) -> None:
+        self.main.stop()
+        self.buttons.stop()
+
+    def restart(self) -> None:
+        self.main.restart()
+
+    def logout(self) -> None:
+        self.main.logout()  # the buttons device is unlinked from the phone (Linked devices) or by deleting its session
+
+    def send(self, to, text, image=None, buttons=None, fallback_text=None) -> SendResult:
+        problem = None
+        if buttons and self.buttons.ready():
+            r = self.buttons.send(to, text, image, buttons)
+            if r.ok:
+                return SendResult(True, ref=BUTTONS_REF + (r.ref or ""))
+            problem = r.error
+            log.warning("visitor alert with buttons not sent (%s): sending it with the approval links instead", problem)
+        r = self.main.send(to, fallback_text if (buttons and fallback_text) else text, image)
+        if not r.ok and problem:
+            return SendResult(False, error=f"{problem}; {r.error}", retry_safe=r.retry_safe)
+        return r
+
+    def acks(self, ids: list[str]) -> dict[str, str]:
+        mine = [i[len(BUTTONS_REF):] for i in ids if i.startswith(BUTTONS_REF)]
+        rest = [i for i in ids if not i.startswith(BUTTONS_REF)]
+        out = self.main.acks(rest) if rest else {}
+        if mine and self.buttons.running():
+            out.update({BUTTONS_REF + k: v for k, v in self.buttons.acks(mine).items()})
+        return out
+
+    def replies(self) -> list[dict]:
+        return self.buttons.replies() if self.buttons.running() else []
 
 
 class NoWhatsApp:

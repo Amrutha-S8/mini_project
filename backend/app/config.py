@@ -112,6 +112,9 @@ class Settings:
     whatsapp_enabled: bool = True  # start the bridge when a linked session exists (Settings > Connect starts it otherwise)
     whatsapp_node: str = "node"  # Node.js 18+ executable
     whatsapp_chrome: str | None = None  # optional: a Chrome/Edge executable instead of the one puppeteer downloads
+    # visitor alerts with real APPROVE / DENY buttons through a SEPARATE linked device (Baileys, backend/baileys_bridge).
+    # UNOFFICIAL and off by default; whatsapp-web.js with the signed links stays the fallback.
+    whatsapp_buttons: bool = False
     # recipients when the homeowner profile has none (older installs kept them in .env)
     homeowner_phone: str | None = None
 
@@ -215,6 +218,7 @@ def load_settings() -> Settings:
         whatsapp_enabled=(os.environ.get("SHS_WHATSAPP", "1").strip().lower() not in ("0", "false", "no", "off")),
         whatsapp_node=(os.environ.get("SHS_WHATSAPP_NODE") or "").strip() or "node",
         whatsapp_chrome=(os.environ.get("SHS_WHATSAPP_CHROME") or "").strip() or None,
+        whatsapp_buttons=(os.environ.get("SHS_WHATSAPP_BUTTONS", "0").strip().lower() in ("1", "true", "yes", "on")),
         visitor_host_hourly_limit=int(_bounded("SHS_VISITOR_HOST_HOURLY_LIMIT", 10, 1, 100)),
         visitor_approval_timeout_s=_bounded("SHS_VISITOR_APPROVAL_TIMEOUT_S", 1800.0, 60.0, 86400.0),
     )

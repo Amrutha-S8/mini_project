@@ -447,6 +447,14 @@ class Notifier:
             return "rejected"
         return "closed"
 
+    def _new_approval_tokens(self, ev: dict) -> dict[str, str] | None:
+        """Signed one-time approve / reject tokens for this request, also without a public address (buttons need none)."""
+        hid = self._hold_id(ev)
+        if self.approvals is None or not hid:
+            return None
+        hold = self.db.one("SELECT created_at FROM access_decisions WHERE id = ?", (hid,))
+        return self.approvals.issue(hid, (hold["created_at"] if hold else ev["created_at"]) + self.s.policy.hold_timeout_s)
+
     def _links(self, ev: dict) -> dict[str, str] | None:
         """{"approve": token, "reject": token} signed for this request (each for one action), or None (no public address)."""
         base, hid = (self.public_url() or "").rstrip("/"), self._hold_id(ev)
@@ -462,14 +470,29 @@ class Notifier:
         "closed": "The request is over; the door stayed closed.",
     }
 
-    def visitor_message(self, ev: dict, outcome: str | None = None, channel: str = "whatsapp") -> str:
+    def button_message(self, ev: dict, links: dict[str, str]) -> str:
+        """The text of the alert sent WITH the APPROVE / DENY buttons (one message with the photo). The signed links are
+        added at the end in case WhatsApp drops the buttons; they need the admin token, as always."""
+        lt = time.localtime(ev["created_at"])
+        wait = round(self.s.policy.hold_timeout_s)
+        span = f"{wait // 60} minute{'s' if wait != 60 else ''}" if wait % 60 == 0 else f"{wait} seconds"
+        rid = f"#{self._hold_id(ev)}" if self._hold_id(ev) else "-"
+        base = (self.public_url() or "").rstrip("/")
+        lines = ["🚨 *SMART HOME SECURITY ALERT*", "", "Visitor: Unknown", f"Request ID: {rid}",
+                 f"Date & Time: {time.strftime('%d %b %Y, %H:%M:%S', lt)}", f"This request expires in {span}.", "",
+                 "Status: *WAITING FOR ADMIN APPROVAL*", "", "Tap APPROVE or DENY below. Only the administrator's number counts."]
+        if base:
+            lines += ["", f"No buttons? Approve: {base}/#/approval/{links['approve']}", f"Reject: {base}/#/approval/{links['reject']}"]
+        return "\n".join(lines)
+
+    def visitor_message(self, ev: dict, outcome: str | None = None, channel: str = "whatsapp", links: dict | None = None) -> str:
         """The text of an approval request. While it waits: with the signed links. When it is over: what happened, no link."""
         outcome = outcome or self.hold_outcome(ev)
         lt = time.localtime(ev["created_at"])
         date, when = time.strftime('%d %b %Y', lt), time.strftime('%H:%M:%S', lt)
         wait = round(self.s.policy.hold_timeout_s)
         span = f"{wait // 60} minute(s)" if wait % 60 == 0 else f"{wait} seconds"
-        links = self._links(ev) if outcome == "pending" else None
+        links = (links or self._links(ev)) if outcome == "pending" else None
         rid = f"#{self._hold_id(ev)}" if self._hold_id(ev) else "-"
         if channel == "sms":
             cam = ev.get("camera_id") or "the door"
@@ -505,7 +528,15 @@ class Notifier:
             text = self.visitor_message(ev, channel="sms") if visitor_alert(ev) else j["body"]
             return send_sms(self.transport, self.s, who["phone"], text)
         if visitor_alert(ev):
-            return self.wa.send(who["phone"], self.visitor_message(ev), self.visitor_photo(ev))
+            photo = self.visitor_photo(ev)
+            if getattr(self.wa, "buttons", None) is not None and self.hold_outcome(ev) == "pending":
+                # one set of signed tokens: the button ids and the fallback links are the same one-time approvals
+                links = self._new_approval_tokens(ev)
+                if links:
+                    return self.wa.send(who["phone"], self.button_message(ev, links), photo,
+                                        buttons={"approve": links["approve"], "deny": links["reject"]},
+                                        fallback_text=self.visitor_message(ev, links=links))
+            return self.wa.send(who["phone"], self.visitor_message(ev), photo)
         return self.wa.send(who["phone"], j["body"])
 
     def _is_alert(self, j: dict) -> bool:

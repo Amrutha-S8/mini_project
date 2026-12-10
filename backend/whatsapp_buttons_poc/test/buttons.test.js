@@ -53,7 +53,7 @@ test("unit: button ids are bound to one request, one action and one expiry", () 
 
 test("unit: alert text has every required line with the real values", () => {
   const t = alertText({ requestId: "4711", when: "24 Nov 2026, 10:15:02", expiresSeconds: 120 });
-  for (const line of ["*SMART HOME SECURITY*", "*VISITOR AT THE DOOR*", "Request ID: #4711", "Date & Time: 24 Nov 2026, 10:15:02",
+  for (const line of ["🚨 *SMART HOME SECURITY ALERT*", "Visitor: Unknown", "Request ID: #4711", "Date & Time: 24 Nov 2026, 10:15:02",
     "This request expires in 2 minutes.", "Status: WAITING FOR ADMIN APPROVAL"]) assert.ok(t.includes(line), line);
   assert.ok(!t.includes("#105"));
 });
@@ -93,7 +93,7 @@ test("simulated: alert is one message with the photo, the text and two quick-rep
   assert.equal(im.header.imageMessage.fileLength, 9);
   assert.ok(im.body.text.includes("Request ID: #4711"));
   const b = buttonsOf(s);
-  assert.deepEqual(b.map((x) => [x.name, x.display_text]), [["quick_reply", "APPROVE"], ["quick_reply", "DENY"]]);
+  assert.deepEqual(b.map((x) => [x.name, x.display_text]), [["quick_reply", "🟢 APPROVE"], ["quick_reply", "🔴 DENY"]]);
   assert.equal(verifyButtonId(KEY, b[0].id).action, "APPROVE");
   assert.equal(verifyButtonId(KEY, b[1].id).action, "DENY");
   assert.deepEqual(s.opts.additionalNodes.map((n) => n.tag), ["biz", "bot"]);

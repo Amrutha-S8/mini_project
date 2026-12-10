@@ -52,7 +52,7 @@ from .notify import Notifier
 from .approvals import ACTIONS, ApprovalError, ApprovalLinks
 from .providers import Transport, http_transport
 from .tunnel import QuickTunnel, backend_port
-from .whatsapp import NoWhatsApp, WhatsAppBridge
+from .whatsapp import ButtonBridge, CombinedWhatsApp, NoWhatsApp, WhatsAppBridge
 from .prefs import (ALERT_LEVELS, COOLDOWN_MAX_S, COOLDOWN_MIN_S, FRAME_RATE_MAX, FRAME_RATE_MIN, AlertPrefs, CameraPrefs,
                     PrefsStore, mask_phone)
 from .schemas import (AccessSettingsUpdate, AlertPrefsUpdate, CameraPrefsUpdate, ApprovalAction, LockRequest, ManualUnlock, MemberCreate,
@@ -209,6 +209,7 @@ def create_app(
     analyzer_factory: Optional[Callable[[Settings], tuple]] = None,
     notifier_transport: Transport = http_transport,
     whatsapp_bridge=None,
+    button_bridge=None,
     tunnel=None,
     clock: Callable[[], float] = time.time,
     background: bool = True,
@@ -255,6 +256,11 @@ def create_app(
         whatsapp = WhatsAppBridge(settings.data_dir, node=settings.whatsapp_node, chrome=settings.whatsapp_chrome)
     else:
         whatsapp = NoWhatsApp()
+    # real APPROVE / DENY buttons (SHS_WHATSAPP_BUTTONS=1): a second, separate linked device; whatsapp-web.js stays the fallback
+    if button_bridge is not None:
+        whatsapp = CombinedWhatsApp(whatsapp, button_bridge)
+    elif settings.whatsapp_enabled and settings.whatsapp_buttons:
+        whatsapp = CombinedWhatsApp(whatsapp, ButtonBridge(settings.data_dir, node=settings.whatsapp_node))
     # public https address for the approval links: a Cloudflare quick tunnel (SHS_TUNNEL=quick) unless SHS_PUBLIC_BASE_URL is set
     if tunnel is None and settings.tunnel == "quick" and not settings.public_base_url:
         tunnel = QuickTunnel(*backend_port())
@@ -363,7 +369,12 @@ def create_app(
         cleanup_snapshots()
         if tunnel is not None:
             await run_in_threadpool(tunnel.start)
-        if settings.whatsapp_enabled and getattr(whatsapp, "has_session", False):
+        if isinstance(whatsapp, CombinedWhatsApp):
+            # the buttons device always starts (first time: it writes the QR code to data/baileys-qr.png); whatsapp-web.js as before
+            threading.Thread(target=whatsapp.buttons.start, name="whatsapp-buttons-start", daemon=True).start()
+            if getattr(whatsapp.main, "has_session", False):
+                threading.Thread(target=whatsapp.main.start, name="whatsapp-start", daemon=True).start()
+        elif settings.whatsapp_enabled and getattr(whatsapp, "has_session", False):
             # linked before: reconnect in the background (WhatsApp Web takes a while to open)
             threading.Thread(target=whatsapp.start, name="whatsapp-start", daemon=True).start()
         notifier.start()
@@ -402,6 +413,8 @@ def create_app(
             try:
                 door.tick()
                 await run_in_threadpool(engine.expire_holds)
+                if hasattr(whatsapp, "replies"):
+                    await run_in_threadpool(process_button_replies)
                 await run_in_threadpool(visitors.tick)
                 await run_in_threadpool(intel.tick)
                 if time.time() - last_cleanup > 3600:  # snapshot retention also applies to a long-running backend
@@ -1874,6 +1887,87 @@ def create_app(
             raise HTTPException(404, "no photo was saved for this visitor")
         return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
+    def _admin_decides(hold_id: int, action: str, actor: str, used_by: str, note: str):
+        """The administrator's answer to a waiting visitor, from the signed link or the WhatsApp button: uses up both
+        one-time approvals of the request (atomic claim), then AccessEngine decides and opens the door itself."""
+        if not approvals.claim(hold_id, action, used_by):
+            raise HTTPException(409, "this request was already answered")
+        try:
+            return engine.resolve_hold(hold_id, Outcome.ALLOW if action == "approve" else Outcome.DENY, actor=actor, note=note)
+        except HoldError as e:
+            msg = str(e)
+            if "expired" not in msg and "already" not in msg:
+                approvals.unclaim(hold_id)  # nothing was decided (e.g. manual override off): the other answer still works
+            raise HTTPException(409, msg)
+
+    def _confirm_admin(text: str) -> None:
+        bb = getattr(whatsapp, "buttons", None)
+        to = homeowner()["phone"]
+        if bb is not None and to and bb.ready():
+            r = bb.send(to, text)
+            if not r.ok:
+                log.warning("WhatsApp button confirmation not sent: %s", r.error)
+
+    def _button_reply(r: dict) -> dict:
+        """One APPROVE / DENY tap from WhatsApp. Accepted only from the administrator's number, with a genuine, unexpired,
+        unused signed approval for exactly that request and action; then AccessEngine decides (as for the signed link).
+        Every tap, accepted or refused, is recorded. Nothing here opens the door."""
+        sender = re.sub(r"\D", "", str(r.get("sender") or ""))[:15]
+        admin = re.sub(r"\D", "", homeowner()["phone"] or "")
+        who = f"••••{sender[-4:]}" if sender else "unknown sender"
+        token = str(r.get("button_id") or "")[:200]
+        parsed = ApprovalLinks.parse(token)
+        hold_id = parsed[0] if parsed else None
+
+        def refuse(why: str, tell_admin: bool) -> dict:
+            events.emit("security_alert", "warning", f"WhatsApp button refused ({who}): {why}", decision_id=hold_id,
+                        data={"kind": "whatsapp_button_refused", "source": "whatsapp-button", "reason": why, "sender": who})
+            audit(db, f"whatsapp:{who}", "WhatsApp APPROVE/DENY button", outcome="refused", target=f"request #{hold_id}" if hold_id else None,
+                  detail=why, clock=clock)
+            if tell_admin:
+                _confirm_admin(f"Smart Home Security: your answer for request #{hold_id or '?'} was not used: {why}. The door stays locked.")
+            return {"accepted": False, "reason": why, "hold_id": hold_id}
+
+        if not sender:
+            return refuse("the sender could not be identified (fail closed)", False)
+        if not admin or sender != admin:
+            return refuse("not the administrator's WhatsApp number", False)  # nothing is sent to a stranger
+        try:
+            link = approvals.check(token)
+        except ApprovalError as e:
+            return refuse(e.message, True)
+        try:
+            decision = _admin_decides(link["hold_id"], link["action"], "admin (WhatsApp button)", f"admin (WhatsApp button) {who}",
+                                      "from the WhatsApp APPROVE / DENY button")
+        except HTTPException as e:
+            return refuse(str(e.detail), True)
+        snap = door.snapshot()
+        verb = "APPROVED" if link["action"] == "approve" else "DENIED"
+        events.emit("system", "info", f"WhatsApp {verb} by the administrator for request #{link['hold_id']}", decision_id=decision.id,
+                    data={"kind": "whatsapp_button_accepted", "source": "whatsapp-button", "action": link["action"], "hold_id": link["hold_id"]})
+        audit(db, f"whatsapp:{who}", "WhatsApp APPROVE/DENY button", outcome="ok", target=f"request #{link['hold_id']}",
+              detail=f"{link['action']} -> {decision.outcome.value}", clock=clock)
+        if link["action"] == "approve" and snap["state"] == "UNLOCKED":
+            secs = round(snap["relock_seconds"]) if snap.get("auto_relock") else None
+            _confirm_admin(f"✅ Smart Home Security: request #{link['hold_id']} APPROVED. The door is open"
+                           + (f" and locks automatically in {secs} seconds." if secs else "."))
+        elif link["action"] == "approve":
+            _confirm_admin(f"Smart Home Security: request #{link['hold_id']} approved, but the door did not open ({decision.reason}).")
+        else:
+            _confirm_admin(f"❌ Smart Home Security: request #{link['hold_id']} DENIED. The door stays locked.")
+        return {"accepted": True, "action": link["action"], "hold_id": link["hold_id"], "decision": decision.to_dict(), "door": snap["state"]}
+
+    def process_button_replies() -> list[dict]:
+        out = []
+        for r in (whatsapp.replies() if hasattr(whatsapp, "replies") else []):
+            try:
+                out.append(_button_reply(r))
+            except Exception:
+                log.exception("WhatsApp button reply failed")  # fail closed: nothing was decided
+        return out
+
+    app.state.process_button_replies = process_button_replies
+
     @app.post("/api/approvals/{token}", dependencies=[Depends(require_admin_token)])
     def approval_decide(body: ApprovalAction, request: Request, token: str = Path(max_length=200)):
         """Approve or reject the waiting visitor: the only way to answer a request. Needs the admin token (also on this
@@ -1883,18 +1977,7 @@ def create_app(
         if body.action != link["action"]:
             raise HTTPException(403, f"this link can only {link['action']} the request")
         actor = "admin (WhatsApp link)"
-        if not approvals.claim(hold["id"], body.action, f"{actor}@{_client(request)}"):
-            raise HTTPException(409, "this approval link was already used")
-        try:
-            decision = engine.resolve_hold(hold["id"], Outcome.ALLOW if body.action == "approve" else Outcome.DENY, actor=actor,
-                                           note="from the WhatsApp approval link")
-        except HoldError as e:
-            msg = str(e)
-            if "expired" in msg or "already" in msg:
-                pass  # the request is over either way: the link stays used
-            else:
-                approvals.unclaim(hold["id"])  # nothing was decided (e.g. manual override off): the link still works for Reject
-            raise HTTPException(409, msg)
+        decision = _admin_decides(hold["id"], body.action, actor, f"{actor}@{_client(request)}", "from the WhatsApp approval link")
         return {**_approval_view(db.one("SELECT * FROM access_decisions WHERE id = ?", (hold["id"],))), "used": True,
                 "decision": decision.to_dict()}
 

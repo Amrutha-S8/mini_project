@@ -36,13 +36,12 @@ export function verifyButtonId(key, id) {
   return { ok: true, requestId, exp: Number(exp), nonce, action: ACTION_BY_CODE[code] };
 }
 
-export function alertText({ requestId, when, expiresSeconds }) {
+export function alertText({ requestId, when, expiresSeconds, visitor = "Unknown" }) {
   const mins = expiresSeconds % 60 === 0 ? `${expiresSeconds / 60} minute${expiresSeconds === 60 ? "" : "s"}` : `${expiresSeconds} seconds`;
   return [
-    "*SMART HOME SECURITY*",
+    "🚨 *SMART HOME SECURITY ALERT*",
     "",
-    "*VISITOR AT THE DOOR*",
-    "",
+    `Visitor: ${visitor}`,
     `Request ID: #${requestId}`,
     `Date & Time: ${when}`,
     `This request expires in ${mins}.`,
@@ -64,8 +63,8 @@ export function interactiveContent({ imageMessage, text, footer, approveId, deny
       footer: { text: footer || "Tap a button. Only the administrator's reply counts." },
       nativeFlowMessage: {
         buttons: [
-          { name: "quick_reply", buttonParamsJson: JSON.stringify({ display_text: "APPROVE", id: approveId }) },
-          { name: "quick_reply", buttonParamsJson: JSON.stringify({ display_text: "DENY", id: denyId }) },
+          { name: "quick_reply", buttonParamsJson: JSON.stringify({ display_text: "🟢 APPROVE", id: approveId }) },
+          { name: "quick_reply", buttonParamsJson: JSON.stringify({ display_text: "🔴 DENY", id: denyId }) },
         ],
         messageParamsJson: "",
       },

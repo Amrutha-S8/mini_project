@@ -56,3 +56,6 @@ The interactive message shape and its extra stanza nodes in `lib/approval-button
 after studying [BaileysHelper](https://github.com/sb3awis/BaileysHelper) (package `baileys_helper`, ISC, by
 mehebub648) and [Baileys-buttons](https://github.com/Geolavor/Baileys-buttons) (`@itsukichan/baileys`, MIT,
 Copyright (c) 2024 Itsukichann).
+
+`backend/baileys_bridge` (the optional WhatsApp buttons device, SHS_WHATSAPP_BUTTONS=1) installs the same three packages
+(`baileys`, `pino`, `qrcode`) with `npm install` in that folder, and reuses `backend/whatsapp_buttons_poc/lib/approval-buttons.js`.
