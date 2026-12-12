@@ -8,7 +8,7 @@ Each channel can be switched off in Settings; TEXTBEE_ENABLED=0 / SHS_WHATSAPP=0
 
 Offline first: every alert is a row in `notification_jobs` (SQLite) before anything is sent, so the queue survives
 a restart. A send that certainly never reached the provider (no internet, WhatsApp not connected, rate limit) is
-retried with backoff (30 s, 1, 2, 5, 10, then every 15 min) for up to 24 hours. A send that may have reached the
+retried with backoff (5 s, 10, 30, 60, 120, 300, 600, then every 15 min) for up to 24 hours. A send that may have reached the
 provider (timeout, no answer) is never repeated automatically, because a repeat could arrive twice. The unique
 `dedupe` key ('<event id>:<channel>:<text hash>') means one alert is sent at most once per channel.
 
@@ -23,28 +23,36 @@ Delivery is reported only as far as the provider confirms it:
   delivered  WhatsApp reported it delivered (two ticks) / TextBee reported the SMS delivered
   failed     refused by the provider, or WhatsApp / TextBee reported a failure
 Notifications are informational only: they cannot change access state, and AccessEngine never waits for them.
+
+MESSAGE FORMATTING: Notifications are formatted with emoji and structured text for better readability on WhatsApp.
+Unknown visitor alerts include approval links with emoji indicators and clear status messaging.
 """
 
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
+import os
 import queue
 import re
 import sqlite3
 import threading
 import time
+import urllib.error
+import urllib.request
 from typing import Callable
 
 from .config import Settings
 from .db import Database
 from .prefs import AlertPrefs
 from .providers import SendResult, Transport, http_transport, send_sms, sms_status
+from . import perf
 
 log = logging.getLogger("shs.notify")
 
-RETRY_DELAYS_S = (30.0, 60.0, 120.0, 300.0, 600.0, 900.0)  # then every 15 min; only sends that certainly never arrived
+RETRY_DELAYS_S = (5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0)  # OPTIMIZATION: First retry 5s (was 30s), then every 15 min; only sends that certainly never arrived
 RETRY_MAX_AGE_S = 24 * 3600.0  # an alert still unsent after a day is reported failed (a day-old alert is no use)
 CHANNELS = ("whatsapp", "sms")
 NAMES = {"whatsapp": "WhatsApp", "sms": "SMS"}
@@ -310,6 +318,7 @@ class Notifier:
         return self._enqueue(key, event_id, text[:600], "Security report")
 
     def _enqueue(self, key: str, event_id: int | None, text: str, short: str) -> bool:
+        t0 = time.perf_counter()
         now = self.clock()
         cooldown = self.prefs().cooldown_seconds
         with self._enqueue_lock:  # check-then-set must be atomic: two threads must not both pass the repeat limit
@@ -318,6 +327,11 @@ class Notifier:
             last = self._last_sent.get(key)
             if last is not None and now - last < cooldown:
                 return False
+            
+            # Check if this is a visitor alert with buttons enabled
+            is_visitor_alert = key.startswith("unknown-hold:")
+            buttons_enabled = self.s.whatsapp_buttons
+            
             chans = self.targets()
             backup_now = "whatsapp" in chans and "sms" in chans and not (self.wa.ready() and self.whatsapp_configured)
             if "whatsapp" in chans and "sms" in chans and not backup_now:
@@ -325,10 +339,22 @@ class Notifier:
             if backup_now and not self.sms_configured:
                 chans = ["whatsapp"]  # TextBee is not set up: no SMS (WhatsApp waits to reconnect)
                 backup_now = False
-            jobs = [j for j in (self._new_job(event_id, text, short, c, state="pending", next_at=now) for c in chans) if j is not None]
+            
+            # If visitor alert with buttons: bypass WhatsApp Web, use Baileys directly via special marker
+            if is_visitor_alert and buttons_enabled and "whatsapp" in chans:
+                log.info(f"Visitor alert with buttons enabled: attempting direct Baileys delivery")
+                # Create a special baileys job that will be handled by _deliver with button logic
+                jobs = [j for j in (self._new_job(event_id, text, short, "whatsapp", state="pending", next_at=now) for c in ["whatsapp"]) if j is not None]
+            else:
+                jobs = [j for j in (self._new_job(event_id, text, short, c, state="pending", next_at=now) for c in chans) if j is not None]
+            
             if not jobs:
                 return False  # this exact alert already has its jobs
             self._last_sent[key] = now
+        
+        queue_ms = (time.perf_counter() - t0) * 1000
+        perf.record("alert_enqueue", "whatsapp_queue", queue_ms, {"channels": len(jobs), "event_id": event_id})
+        
         if backup_now and self.events and len(jobs) == 2:
             self.events.emit("notification_fallback", "info", "WhatsApp is not connected right now; sending the alert by SMS as well "
                              "(whichever goes out first is the only one sent)", data={"for_event": event_id, "channel": "sms", "from": "whatsapp"})
@@ -494,8 +520,9 @@ class Notifier:
         span = f"{wait // 60} minute(s)" if wait % 60 == 0 else f"{wait} seconds"
         links = (links or self._links(ev)) if outcome == "pending" else None
         rid = f"#{self._hold_id(ev)}" if self._hold_id(ev) else "-"
+        cam = ev.get("camera_id") or "the door"
+        
         if channel == "sms":
-            cam = ev.get("camera_id") or "the door"
             if outcome != "pending":
                 return (f"Smart Home Security Alert: an unknown visitor (request {rid}) came to {cam} on {date} at {when}. {self.ENDED[outcome]} "
                         "No action is needed.")
@@ -506,13 +533,58 @@ class Notifier:
                 return text + (f" APPROVE: {base}/#/approval/{links['approve']} REJECT: {base}/#/approval/{links['reject']} "
                                f"(works once, for {span}, needs your admin token).")
             return text + f" No approval link (no public address is set up): the request expires after {span} and the door stays closed."
-        lines = ["*SMART HOME SECURITY ALERT*", "", "An unknown visitor has been detected.", "Please review the attached photograph.", "",
-                 "Visitor: Unknown", f"Request ID: {rid}", f"Date: {date}", f"Time: {when}"]
+        
+        # WhatsApp formatting - improved with emoji and structured layout
         if outcome != "pending":
-            return "\n".join(lines + [f"Status: {self.ENDED[outcome]}", "", "This alert was delayed; the request is already over, so it "
-                                      "carries no approval link. No action is needed."])
-        lines += ["Status: Waiting for administrator approval.", ""]
+            lines = [
+                "🔒 SMART HOME SECURITY ALERT",
+                "",
+                "Unknown visitor request (Request ID: {}) has been completed.".format(rid),
+                f"Status: {self.ENDED[outcome]}",
+                f"Time: {when} on {date}",
+                f"Location: {cam}",
+                "",
+                "No action is needed."
+            ]
+            return "\n".join(lines)
+        
+        # Pending approval - with approval links
+        lines = [
+            "🚨 HOME ACCESS REQUEST",
+            "",
+            "An unknown visitor has been detected.",
+            "Please review the attached photograph.",
+            "",
+            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
+            "Visitor: Unknown",
+            f"Request ID: {rid}",
+            f"Date: {date}",
+            f"Time: {when}",
+            f"Location: {cam}",
+            "Status: ⏳ Waiting for administrator approval.",
+            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
+            ""
+        ]
+        
         base = (self.public_url() or "").rstrip("/")
+        if links:
+            lines += [
+                "✅ APPROVE ACCESS:",
+                links['approve'],
+                "",
+                "❌ REJECT ACCESS:",
+                links['reject'],
+                "",
+                f"⏱️ Links work for {span} and ask for your admin token.",
+                "If nobody answers, the door stays locked."
+            ]
+        else:
+            lines += [
+                "⚠️ No approval link available (no public address configured).",
+                f"The request will expire after {span} and the door stays locked."
+            ]
+        
+        return "\n".join(lines)
         if links:
             lines += [f"APPROVE ACCESS: {base}/#/approval/{links['approve']}", "", f"REJECT ACCESS: {base}/#/approval/{links['reject']}", "",
                       f"The links work once, for {span}, and ask for your admin token. If nobody answers, the door stays closed."]
@@ -521,12 +593,124 @@ class Notifier:
                       "SHS_PUBLIC_BASE_URL), so it cannot be answered.", f"The request expires after {span} and the door stays closed."]
         return "\n".join(lines)
 
+    # --- button message sending (Baileys bridge with native WhatsApp buttons)
+    def _get_button_secret(self) -> str:
+        """Get or generate BUTTON_SECRET_KEY for button ID signing."""
+        secret = os.environ.get("BUTTON_SECRET_KEY", "").strip()
+        if secret:
+            return secret
+        # Fallback: use admin token hash as secret (consistent across restarts)
+        token = getattr(self.s, "admin_token", "") or ""
+        if token:
+            return hashlib.sha256(token.encode()).hexdigest()[:32]
+        return "default-dev-secret"
+
+    def _generate_button_id(self, request_id: int, action: str) -> str:
+        """Generate signed button ID: button_{action}_{request_id}_{signature}.
+        
+        Format: button_approve_12345_a1b2c3d4... where signature is HMAC-SHA256[:16]
+        """
+        secret = self._get_button_secret()
+        base = f"button_{action}_{request_id}"
+        signature = hmac.new(secret.encode(), base.encode(), hashlib.sha256).hexdigest()[:16]
+        return f"{base}_{signature}"
+
+    def _send_button_message(self, to_jid: str, visitor_name: str, visitor_photo: bytes | None, 
+                            request_id: int, hold_timeout_s: int) -> SendResult:
+        """Send interactive message with native APPROVE/DENY buttons via Baileys bridge.
+        
+        Called when SHS_WHATSAPP_BUTTONS=1 and visitor_alert is pending.
+        """
+        try:
+            # Generate button IDs with HMAC signatures
+            button_approve_id = self._generate_button_id(request_id, "approve")
+            button_deny_id = self._generate_button_id(request_id, "deny")
+
+            # Prepare message payload
+            payload = {
+                "to_jid": to_jid,  # Format: 919876543210@s.whatsapp.net
+                "visitor_name": visitor_name or "Unknown Visitor",
+                "request_id": str(request_id),
+                "button_approve_id": button_approve_id,
+                "button_deny_id": button_deny_id,
+                "timeout_seconds": hold_timeout_s
+            }
+
+            # Save photo to temp file if present
+            photo_path = None
+            if visitor_photo:
+                from pathlib import Path
+                photos_dir = Path(self.s.snapshots_dir or "./data/snapshots")
+                photos_dir.mkdir(parents=True, exist_ok=True)
+                photo_path = photos_dir / f"button_msg_{request_id}.jpg"
+                try:
+                    photo_path.write_bytes(visitor_photo)
+                    payload["visitor_photo"] = str(photo_path)
+                except (OSError, AttributeError):
+                    log.warning("Failed to save visitor photo for button message")
+
+            # Call Baileys bridge endpoint
+            bridge_url = "http://127.0.0.1:3001/send-button-message"
+            req = urllib.request.Request(
+                bridge_url,
+                data=json.dumps(payload).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST"
+            )
+
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    result = json.loads(resp.read() or b"{}")
+                    if resp.status == 200 and result.get("success"):
+                        return SendResult(True, ref=result.get("message_id", "button-msg")[:200])
+                    else:
+                        return SendResult(False, error=f"Baileys: {result.get('error', 'unknown error')}", retry_safe=True)
+            except urllib.error.HTTPError as e:
+                try:
+                    error_data = json.loads(e.read() or b"{}")
+                    error_msg = error_data.get("error", f"HTTP {e.code}")
+                except (ValueError, json.JSONDecodeError):
+                    error_msg = f"HTTP {e.code}"
+                return SendResult(False, error=f"Baileys bridge error: {error_msg}", retry_safe=True)
+            except (OSError, urllib.error.URLError) as e:
+                return SendResult(False, error=f"Cannot reach Baileys bridge (not running?): {type(e).__name__}", 
+                                retry_safe=True)
+        except Exception as e:
+            log.error(f"Error sending button message: {e}")
+            return SendResult(False, error=f"Button message failed: {str(e)[:200]}", retry_safe=True)
+
     # --- sending
     def _deliver(self, j: dict, ev: dict | None) -> SendResult:
         who, ch = self._who(), j["channel"]
         if ch == "sms":
             text = self.visitor_message(ev, channel="sms") if visitor_alert(ev) else j["body"]
             return send_sms(self.transport, self.s, who["phone"], text)
+        
+        # Check if native buttons are enabled and this is a visitor alert
+        buttons_enabled = self.s.whatsapp_buttons
+        is_visitor = visitor_alert(ev)
+        log.info(f"DEBUG: buttons_enabled={buttons_enabled}, is_visitor={is_visitor}")
+        
+        if buttons_enabled and is_visitor:
+            # Try Baileys bridge with buttons first
+            hid = self._hold_id(ev)
+            photo = self.visitor_photo(ev)
+            hold_timeout = round(self.s.policy.hold_timeout_s)
+            
+            # Format phone number for WhatsApp (to_jid format: 919876543210@s.whatsapp.net)
+            phone = re.sub(r"[^\d]", "", who["phone"])
+            to_jid = f"{phone}@s.whatsapp.net"
+            visitor_label = (ev or {}).get("member_name") or "Unknown Visitor"
+            
+            log.info(f"DEBUG: Sending button message to {to_jid}, request_id={hid}, has_photo={photo is not None}")
+            result = self._send_button_message(to_jid, visitor_label, photo, hid, hold_timeout)
+            log.info(f"DEBUG: Button send result: ok={result.ok}, error={result.error}")
+            if result.ok:
+                return result
+            # If buttons fail, fall back to text+link
+            log.warning(f"Button message failed, falling back to text+link: {result.error}")
+        
+        # Fallback: send text + photo via whatsapp-web.js (original behavior)
         if visitor_alert(ev):
             photo = self.visitor_photo(ev)
             if getattr(self.wa, "buttons", None) is not None and self.hold_outcome(ev) == "pending":

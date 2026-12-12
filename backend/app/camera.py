@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable
 
@@ -17,6 +18,7 @@ from .vision.matcher import Gallery, InvalidEmbedding
 from .vision.tracker import IouTracker
 from .access.liveness import landmarks
 from .guests.store import get_guest
+from . import perf
 
 log = logging.getLogger("shs.camera")
 
@@ -52,6 +54,8 @@ class CameraService:
         self.active: dict[str, "CameraSession"] = {}
         self.latest: dict[str, tuple[float, bytes]] = {}
         self.monitor = None  # SecurityMonitor, set by create_app  # newest JPEG per camera, for the authenticated MJPEG view
+        # OPTIMIZATION: Use thread pool for async snapshot saving (keeps camera pipeline fast)
+        self._snapshot_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="snapshot-saver-")
 
     def latest_frame(self, camera_id: str, max_age_s: float = 5.0) -> tuple[float, bytes] | None:
         """The newest frame if the camera is still live; None for a stopped or stale camera."""
@@ -59,6 +63,29 @@ class CameraService:
         if cur is None or self.clock() - cur[0] > max_age_s or not any(s.camera_id == camera_id for s in self.active.values()):
             return None
         return cur
+
+    def save_snapshot_async(self, jpeg: bytes) -> str | None:
+        """Save snapshot asynchronously. Returns filename immediately (snapshot saves in background)."""
+        try:
+            self.snapshots_dir.mkdir(parents=True, exist_ok=True)
+            name = f"unknown-{int(self.clock())}-{uuid.uuid4().hex[:8]}.jpg"
+            filepath = self.snapshots_dir / name
+            # OPTIMIZATION: Submit to thread pool instead of blocking on I/O
+            self._snapshot_executor.submit(self._save_snapshot_file, filepath, jpeg)
+            return name
+        except Exception:
+            log.exception("could not prepare snapshot")
+            return None
+
+    def _save_snapshot_file(self, filepath: Path, jpeg: bytes) -> None:
+        """Save snapshot file (runs in background thread)."""
+        t0 = time.perf_counter()
+        try:
+            filepath.write_bytes(jpeg)
+            save_ms = (time.perf_counter() - t0) * 1000
+            perf.record("save_snapshot", "snapshot", save_ms, {"filename": filepath.name})
+        except Exception:
+            log.exception("failed to save snapshot %s", filepath)
 
     def open(self, camera_id: str, info: dict) -> "CameraSession":
         s = CameraSession(self, camera_id, info)
@@ -115,19 +142,34 @@ class CameraSession:
         if analyzer is None:
             return {"type": "detections", "seq": seq, "vision": {"ready": False, "reason": reason}, "faces": [], "latency_ms": 0}
 
+        # Measure face detection (SCRFD)
+        t_detect = time.perf_counter()
         analysis = analyzer.analyze(jpeg)  # type: ignore[attr-defined]
-        tracks, expired = self.tracker.update([f.box for f in analysis.faces], now)
+        detect_ms = (time.perf_counter() - t_detect) * 1000
+        perf.record("face_detection", "face_detection", detect_ms, {"faces_found": len(analysis.faces)})
+
+        # Single-person tracking: process only the clearest/largest primary face
+        detected_faces = analysis.faces
+        if len(detected_faces) > 1:
+            primary = max(detected_faces, key=lambda f: f.box[2] * f.box[3] * f.det_score)
+            detected_faces = [primary]
+
+        tracks, expired = self.tracker.update([f.box for f in detected_faces], now)
         for t in expired:
             svc.engine.forget_track(self.camera_id, t.id)
 
         faces_out = []
-        for face, track in zip(analysis.faces, tracks):
+        for face, track in zip(detected_faces, tracks):
             m = None
             if face.embedding is not None:
+                # Measure face recognition (embedding match)
+                t_match = time.perf_counter()
                 try:
                     m = svc.gallery.match(face.embedding)
                 except InvalidEmbedding:  # never treated as "unknown person": the frame simply does not count
                     log.warning("frame %s: face embedding unusable, frame ignored", seq)
+                match_ms = (time.perf_counter() - t_match) * 1000
+                perf.record("gallery_match", "face_recognition", match_ms, {"gallery_size": len(svc.gallery), "matched": m is not None})
             if m is not None:
                 obs = Observation(now, m.member_id, m.similarity, m.second_similarity, True, landmarks=landmarks(face.kps), guest_id=m.guest_id)
             elif face.embedding is not None:
@@ -148,7 +190,11 @@ class CameraSession:
                 svc.events.emit("face_detected", "info", "Face detected", camera_id=self.camera_id,
                                 data={"track_id": track.id, "det_score": round(face.det_score, 3)})
 
+            # Measure AccessEngine decision
+            t_decide = time.perf_counter()
             assessment, decision = svc.engine.decide(self.camera_id, track.id, track.history)
+            decide_ms = (time.perf_counter() - t_decide) * 1000
+            perf.record("engine_decide", "access_engine", decide_ms, {"status": assessment.status.value, "has_decision": decision is not None})
             if decision is not None:
                 track.state["last_decision"] = decision.to_dict()
             self._status_events(track, assessment, analysis, face)
@@ -208,12 +254,7 @@ class CameraSession:
             snapshot = None
             jpeg = analysis.crop_jpeg(face.box)
             if jpeg:
-                try:
-                    svc.snapshots_dir.mkdir(parents=True, exist_ok=True)
-                    name = f"unknown-{int(svc.clock())}-{uuid.uuid4().hex[:8]}.jpg"
-                    (svc.snapshots_dir / name).write_bytes(jpeg)
-                    snapshot = name
-                except OSError:
-                    log.exception("could not save snapshot")
-            # saved first, so the pushed event already references its evidence image
+                # OPTIMIZATION: Save snapshot asynchronously (doesn't block camera pipeline)
+                snapshot = svc.save_snapshot_async(jpeg)
+            # saved first (or queued), so the pushed event already references its evidence image
             svc.events.emit("unknown_person", "critical", "Unknown person detected", camera_id=self.camera_id, data=data, snapshot=snapshot)
