@@ -15,7 +15,7 @@ export interface DoorView {
   title: string;
   /** who / why, or "" */
   detail: string;
-  /** the pending approval request (an AccessEngine HOLD), answered only from WhatsApp */
+  /** the pending approval request (an AccessEngine HOLD) */
   holdId: number | null;
   /** when that request was made (unix seconds) */
   holdAt?: number | null;
@@ -33,8 +33,7 @@ export const DOOR_DENIED = "🔒 DOOR CLOSED – ACCESS DENIED";
 export const UNKNOWN_LABEL = "UNKNOWN PERSON DETECTED";
 export const APPROVED_LABEL = "APPROVED BY ADMIN – ACCESS GRANTED";
 export const REJECTED_LABEL = "REJECTED BY ADMIN – ACCESS DENIED";
-/** approval happens only with the WhatsApp links on the administrator's phone: no local Approve / Reject */
-export const WAITING_WHATSAPP = "WAITING FOR ADMIN APPROVAL VIA WHATSAPP";
+export const WAITING_ADMIN = "WAITING FOR ADMIN APPROVAL";
 /** " · via WhatsApp" when the administrator answered with the WhatsApp approval link */
 const via = (d: Pick<DecisionDto, "actor"> | null | undefined) => (d && /whatsapp/i.test(d.actor ?? "") ? " · via WhatsApp" : "");
 
@@ -136,8 +135,8 @@ export const PHRASES = {
   denied: "Sorry, your identity is recognized, but you are not eligible to enter. Please contact the administrator.",
   unknown: "Please wait. Your access is waiting for admin approval.",
   waiting: "Please wait while the administrator reviews your access request.",
-  approved: "The admin has approved your access. The door is open. Please enter.",
-  rejected: "Your access has been denied by the admin. Entry is not permitted.",
+  approved: "Access approved by administrator.",
+  rejected: "Your access request was rejected by the administrator.",
   expired: "Your access request has expired. The door will remain closed. Please contact the administrator.",
 } as const;
 

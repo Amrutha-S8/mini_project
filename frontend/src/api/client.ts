@@ -1,5 +1,6 @@
 import type {
   AccessDecisionRow,
+  HoldResolutionDto,
   AnalyticsFilters,
   LlmConfigDto,
   ProfileDto,
@@ -271,6 +272,9 @@ export const api = {
     return get<{ items: AccessDecisionRow[] }>(`/api/access/decisions?${q}`, signal).then((r) => r.items);
   },
   accessSettings: (signal?: AbortSignal) => get<AccessSettingsDto>("/api/access/settings", signal),
+  /** Resolve one pending HOLD through the authoritative AccessEngine. */
+  resolveHold: (id: number, action: "approve" | "reject") =>
+    admin<HoldResolutionDto>("POST", `/api/access/holds/${id}/resolve`, { action }),
   updateAccessSettings: (changes: Partial<Omit<AccessSettingsDto, "relock_seconds_range">>) => admin<AccessSettingsDto>("PATCH", "/api/access/settings", changes),
   /** Manual override: the backend's AccessEngine records the decision and decides; this only asks. */
   manualOverride: (note: string) => admin<{ door: DoorDto }>("POST", "/api/access/manual-unlock", { note }),
@@ -281,7 +285,7 @@ export const api = {
   },
   snapshotUrl: (eventId: number) => `${apiBase()}/api/events/${eventId}/snapshot`,
 
-  // Page 4: Security Events (all read-only; a HOLD is answered only with the WhatsApp link)
+  // Page 4: Security Events is read-only; pending HOLDs are resolved from Access Management or a signed WhatsApp link.
   securityEvents: (q: SecurityQuery & { page?: number; pageSize?: number }, signal?: AbortSignal) =>
     get<SecurityEventsPage>(`/api/security/events?${securityParams(q, { page: String(q.page ?? 1), page_size: String(q.pageSize ?? 7) })}`, signal),
   securitySummary: (range: SecurityRange, signal?: AbortSignal, w?: TimeWindow | null) => get<SecuritySummaryDto>(`/api/security/summary?${windowParams(range, w)}`, signal),

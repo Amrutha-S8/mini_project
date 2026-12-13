@@ -700,9 +700,9 @@ function EventDetailDialog({ id, tick, onClose, onOpen, latest, onAiChanged, onA
 
           {pendingHold && (
             <section class="se-hold rounded-8 px-12 py-10" aria-label="Waiting for approval" data-testid="se-waiting">
-              <div class="text-12 font-semibold">WAITING FOR ADMIN APPROVAL VIA WHATSAPP</div>
+              <div class="text-12 font-semibold">WAITING FOR ADMIN APPROVAL</div>
               <p class="m-0 mt-2 text-11 text-(color:--text-muted)">
-                The administrator answers with the APPROVE / REJECT link in the WhatsApp alert; AccessEngine records the decision. The door stays closed
+                Resolve this request in Access Management or use the signed WhatsApp link. AccessEngine records the decision. The door stays closed
                 until then, and the request expires {det.hold_timeout_s.toFixed(0)} s after it was created.
               </p>
             </section>

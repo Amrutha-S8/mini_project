@@ -332,7 +332,8 @@ class AccessEngine:
                                 recheck_guest=True, close_request=(request_id, "approved"))
 
     # --- HOLD handling
-    def resolve_hold(self, hold_id: int, action: Outcome, actor: str, note: str | None = None) -> Decision:
+    def resolve_hold(self, hold_id: int, action: Outcome, actor: str, note: str | None = None,
+                     relock_seconds: float | None = None) -> Decision:
         if action not in (Outcome.ALLOW, Outcome.DENY):
             raise HoldError("a HOLD can only be resolved to ALLOW or DENY")
         if action is Outcome.ALLOW and not self.settings().manual_override_enabled:
@@ -357,7 +358,8 @@ class AccessEngine:
             proposal = Proposal(action, reason, hold["member_id"], hold["similarity"], hold.get("guest_id"))
             return self._record(proposal, Kind.MANUAL, hold["camera_id"], hold["track_id"], hold_id, actor, member, close_hold="resolved",
                                 recheck_member=hold["member_id"] if action is Outcome.ALLOW else None, guest=guest,
-                                evidence=hold.get("evidence"), recheck_guest=action is Outcome.ALLOW and hold.get("guest_id") is not None)
+                                evidence=hold.get("evidence"), recheck_guest=action is Outcome.ALLOW and hold.get("guest_id") is not None,
+                                relock_seconds=relock_seconds if action is Outcome.ALLOW else None)
 
     # --- manual override (homeowner, admin token checked by the API layer)
     def manual_unlock(self, actor: str, note: str) -> Decision:
@@ -369,10 +371,10 @@ class AccessEngine:
             raise OverrideError("a reason is required for a manual unlock")
         proposal = Proposal(Outcome.ALLOW, f"manual override by {actor}: {note}", None, None)
         with self._lock:
-            # not a way around the visitor's approval: while a request waits, only its WhatsApp link can open the door
+            # not a way around the visitor's approval: resolve the pending request in Access Management first
             if self.db.one("SELECT 1 FROM access_decisions WHERE hold_state = 'pending' AND created_at > ? LIMIT 1",
                            (self.clock() - self.policy.hold_timeout_s,)):
-                raise OverrideError("a visitor is waiting for approval: answer with the WhatsApp APPROVE / REJECT link "
+                raise OverrideError("a visitor is waiting for approval: resolve the request in Access Management "
                                     "(manual unlock is available again once the request is answered or expired)")
             return self._record(proposal, Kind.MANUAL, None, None, None, actor, None)
 
@@ -395,7 +397,8 @@ class AccessEngine:
     # --- persistence + door (the only unlock path)
     def _record(self, p: Proposal, kind: Kind, camera_id, track_id, parent_id, actor, member, close_hold: str | None = None,
                 recheck_member: int | None = None, guest: dict | None = None, evidence: str | None = None,
-                recheck_guest: bool = False, close_request: tuple[int, str] | None = None) -> Decision:
+                recheck_guest: bool = False, close_request: tuple[int, str] | None = None,
+                relock_seconds: float | None = None) -> Decision:
         now = self.clock()
         name = member["name"] if member else None
         guest_name = guest["name"] if guest else None
@@ -460,7 +463,7 @@ class AccessEngine:
                 camera_id=camera_id, member_id=p.member_id, decision_id=decision_id, data=decision.to_dict(),
             )
         if decision.outcome is Outcome.ALLOW:
-            self.door.unlock(decision)
+            self.door.unlock(decision, relock_seconds)
         return decision
 
 

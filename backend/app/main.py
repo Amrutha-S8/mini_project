@@ -1128,11 +1128,23 @@ def create_app(
         since = _range_start(range)
         return {"range": range, "since": since, "until": clock(), **attempt_counts(db, since)}
 
-    @app.post("/api/access/holds/{hold_id}/resolve")
-    def resolve_hold(hold_id: int):
-        """Closed: a waiting request is answered only with the signed APPROVE / REJECT link from the WhatsApp alert
-        (POST /api/approvals/{token}, admin token required). Nothing is read or changed here, whoever calls it."""
-        raise HTTPException(410, "visitor requests are approved or rejected only with the APPROVE / REJECT link in the WhatsApp alert")
+    @app.post("/api/access/holds/{hold_id}/resolve", dependencies=[Depends(require_admin)])
+    def resolve_hold(body: ApprovalAction, hold_id: int = Path(ge=1)):
+        """Resolve a pending HOLD from the administrator's Access Management dashboard through AccessEngine."""
+        action = Outcome.ALLOW if body.action == "approve" else Outcome.DENY
+        try:
+            decision = engine.resolve_hold(
+                hold_id,
+                action,
+                actor="admin (dashboard)",
+                note="from Access Management dashboard",
+                relock_seconds=10.0,
+            )
+        except HoldError as e:
+            raise HTTPException(409, str(e))
+        message = ("Access approved by administrator." if body.action == "approve"
+                   else "Your access request was rejected by the administrator.")
+        return {"decision": decision.to_dict(), "door": door.snapshot(), "message": message}
 
     @app.post("/api/access/manual-unlock", dependencies=[Depends(require_admin)])
     def manual_unlock(body: ManualUnlock):
@@ -2004,9 +2016,8 @@ def create_app(
 
     @app.post("/api/approvals/{token}", dependencies=[Depends(require_admin_token)])
     def approval_decide(body: ApprovalAction, request: Request, token: str = Path(max_length=200)):
-        """Approve or reject the waiting visitor: the only way to answer a request. Needs the admin token (also on this
-        laptop) and a signed link for exactly this request and this action. The first decision uses up both links of
-        the request (atomic claim); AccessEngine decides and opens the door itself."""
+        """Approve or reject using a signed link for exactly this request and action. The first link decision uses up
+        both links atomically; AccessEngine validates the HOLD and decides."""
         link, hold = _approval(token)
         if body.action != link["action"]:
             raise HTTPException(403, f"this link can only {link['action']} the request")

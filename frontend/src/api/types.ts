@@ -194,6 +194,12 @@ export interface AccessDecisionRow extends DecisionDto {
 
 export type StatsRange = "today" | "week" | "month";
 
+export interface HoldResolutionDto {
+  decision: DecisionDto;
+  door: DoorDto;
+  message: string;
+}
+
 export interface AccessStatsDto {
   range: StatsRange;
   since: number;

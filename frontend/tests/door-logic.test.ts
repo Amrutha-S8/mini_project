@@ -42,8 +42,8 @@ describe("door view follows the backend only", () => {
     const ok = dec("ALLOW", { id: 12, kind: "MANUAL", parent_id: 4, actor: "admin (WhatsApp link)" });
     const v = doorView({ reachable: true, door: { ...door("UNLOCKED"), since: T - 2, last_decision_id: 12, unlocked_until: T + 5 }, pending: [], last: ok, now: T });
     expect(v).toMatchObject({ tone: "open", title: DOOR_OPEN, detail: "APPROVED BY ADMIN – ACCESS GRANTED · via WhatsApp · closes in 5 s" });
-    expect(PHRASES.approved).toBe("The admin has approved your access. The door is open. Please enter.");
-    expect(PHRASES.rejected).toBe("Your access has been denied by the admin. Entry is not permitted.");
+    expect(PHRASES.approved).toBe("Access approved by administrator.");
+    expect(PHRASES.rejected).toBe("Your access request was rejected by the administrator.");
     expect(PHRASES.unknown).toBe("Please wait. Your access is waiting for admin approval.");
   });
   test("backend unavailable: closed, never open", () => {

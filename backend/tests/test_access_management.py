@@ -203,6 +203,46 @@ def test_manual_unlock_is_recorded_then_relocks(client):
     assert client.get("/api/door").json()["state"] == "LOCKED"
 
 
+def test_dashboard_approve_uses_access_engine_and_relocks_after_ten_seconds(client):
+    assert client.patch("/api/access/settings", json={"auto_relock_enabled": False}, headers=ADMIN).status_code == 200
+    _, results = stream(client, [frame("stranger")] * 4)
+    holds = [f["decision"] for result in results for f in result["faces"] if f.get("decision")]
+    hold = next(d for d in holds if d["outcome"] == "HOLD")
+    assert client.app.state.db.one("SELECT 1 FROM approval_links WHERE hold_id = ?", (hold["id"],)) is None
+
+    r = client.post(f"/api/access/holds/{hold['id']}/resolve", json={"action": "approve"}, headers=ADMIN)
+    assert r.status_code == 200, r.text
+    result = r.json()
+    assert result["message"] == "Access approved by administrator."
+    assert result["decision"]["outcome"] == "ALLOW" and result["decision"]["kind"] == "MANUAL"
+    assert result["decision"]["actor"] == "admin (dashboard)"
+    assert result["door"]["state"] == "UNLOCKED"
+    assert result["door"]["unlocked_until"] == pytest.approx(client.clock() + 10)
+    client.clock.advance(9.999)
+    assert client.get("/api/door").json()["state"] == "UNLOCKED"
+    client.clock.advance(0.001)
+    assert client.get("/api/door").json()["state"] == "LOCKED"
+    assert len(client.app.state.db.query("SELECT id FROM access_decisions WHERE parent_id = ?", (hold["id"],))) == 1
+
+
+def test_dashboard_deny_keeps_door_locked_and_records_security_event(client):
+    _, results = stream(client, [frame("stranger")] * 4)
+    holds = [f["decision"] for result in results for f in result["faces"] if f.get("decision")]
+    hold = next(d for d in holds if d["outcome"] == "HOLD")
+
+    r = client.post(f"/api/access/holds/{hold['id']}/resolve", json={"action": "reject"}, headers=ADMIN)
+    assert r.status_code == 200, r.text
+    result = r.json()
+    assert result["message"] == "Your access request was rejected by the administrator."
+    assert result["decision"]["outcome"] == "DENY" and result["decision"]["kind"] == "MANUAL"
+    assert result["decision"]["parent_id"] == hold["id"]
+    assert result["door"]["state"] == "LOCKED"
+    events = client.get("/api/security/events?range=all&category=access").json()["items"]
+    assert any(e["decision_id"] == result["decision"]["id"] and e["data"]["outcome"] == "DENY" for e in events)
+    assert client.post(f"/api/access/holds/{hold['id']}/resolve", json={"action": "approve"}, headers=ADMIN).status_code == 409
+    assert client.get("/api/door").json()["state"] == "LOCKED"
+
+
 def test_auto_relock_off_keeps_door_open_until_locked(client):
     client.patch("/api/access/settings", json={"auto_relock_enabled": False}, headers=ADMIN)
     client.post("/api/access/manual-unlock", json={"note": "moving furniture"}, headers=ADMIN)

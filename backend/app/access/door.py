@@ -31,11 +31,13 @@ class VirtualDoor:
     # an ALLOW must reach the door right after AccessEngine records it; an old or reused decision is refused
     MAX_DECISION_AGE_S = 30.0
 
-    def unlock(self, decision: Decision) -> None:
+    def unlock(self, decision: Decision, relock_seconds: float | None = None) -> None:
         if not is_sealed(decision):
             raise DoorRefused("unlock requires a recorded AccessEngine decision")
         if decision.outcome is not Outcome.ALLOW:
             raise DoorRefused(f"unlock requires ALLOW, got {decision.outcome.value}")
+        if relock_seconds is not None and relock_seconds <= 0:
+            raise DoorRefused("relock duration must be positive")
         with self._lock:
             now = self.clock()
             self._check_recorded(decision, now)
@@ -43,7 +45,9 @@ class VirtualDoor:
             self._log("UNLOCKED", decision.id, f"ALLOW decision #{decision.id} ({decision.member_name or 'member'})", emit=False)
             was = self.state
             self.state = "UNLOCKED"
-            if was != "UNLOCKED":
+            if relock_seconds is not None:
+                self.unlocked_until = now + relock_seconds
+            elif was != "UNLOCKED":
                 self.since = now
                 # auto relock off: stays unlocked until POST /api/door/lock (locking is always allowed)
                 self.unlocked_until = now + self.unlock_seconds if self.auto_relock else None

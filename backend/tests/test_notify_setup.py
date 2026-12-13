@@ -488,19 +488,20 @@ def test_get_never_decides(client, wa):
     assert client.st.db.one("SELECT hold_state FROM access_decisions WHERE id = ?", (hold["id"],))["hold_state"] == "pending"
 
 
-def test_the_old_resolve_route_is_closed_for_everyone(client, wa):
+def test_dashboard_resolve_route_requires_admin_and_valid_action(client, wa):
     hold = unknown_visitor(client)
-    for c, h in ((client, ADMIN), (client, {}), (remote(client), ADMIN), (remote(client), {})):
-        for body in ({"action": "ALLOW"}, {"action": "DENY"}, {}):
-            r = c.post(f"/api/access/holds/{hold['id']}/resolve", json=body, headers=h)
-            assert r.status_code == 410 and "WhatsApp" in r.json()["detail"]
+    path = f"/api/access/holds/{hold['id']}/resolve"
+    assert remote(client).post(path, json={"action": "approve"}).status_code == 401
+    assert remote(client).post(path, json={"action": "approve"}, headers={"Authorization": "Bearer wrong"}).status_code == 401
+    for body in ({"action": "ALLOW"}, {"action": "DENY"}, {}):
+        assert client.post(path, json=body, headers=ADMIN).status_code == 422
     assert decisions_for(client, hold["id"]) == [] and client.get("/api/door").json()["state"] == "LOCKED"
 
 
 def test_manual_unlock_cannot_let_a_waiting_visitor_in(client, wa):
     hold = unknown_visitor(client)
     r = client.post("/api/access/manual-unlock", json={"note": "let the visitor in"}, headers=ADMIN)
-    assert r.status_code == 409 and "WhatsApp" in r.json()["detail"] and client.get("/api/door").json()["state"] == "LOCKED"
+    assert r.status_code == 409 and "Access Management" in r.json()["detail"] and client.get("/api/door").json()["state"] == "LOCKED"
     client.post(f"/api/approvals/{link(wa, 'reject')}", json={"action": "reject"}, headers=ADMIN)
     assert client.post("/api/access/manual-unlock", json={"note": "the plumber"}, headers=ADMIN).status_code == 200  # nobody waits now
     assert decisions_for(client, hold["id"])[0]["outcome"] == "DENY"

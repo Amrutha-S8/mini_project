@@ -1,10 +1,10 @@
 /**
  * The virtual door (Live Monitoring): an animated door that follows the backend's door state and the status line.
- * While an approval request waits it shows the request and "WAITING FOR ADMIN APPROVAL VIA WHATSAPP": the
- * administrator answers only with the APPROVE / REJECT link in the WhatsApp alert (there is no local Approve / Reject).
+ * While an approval request waits it shows the request and generic waiting status. The administrator resolves it
+ * from Access Management or with a signed WhatsApp approval link.
  * This component never opens anything and shows "DOOR OPEN" only when the backend reports the door unlocked.
  */
-import { WAITING_WHATSAPP } from "./logic";
+import { WAITING_ADMIN } from "./logic";
 import type { DoorStatus } from "./useDoorStatus";
 
 export function DoorPanel({ status, compact = false }: { status: DoorStatus; compact?: boolean }) {
@@ -19,8 +19,8 @@ export function DoorPanel({ status, compact = false }: { status: DoorStatus; com
         {view.detail && <div class="mt-2 text-11 leading-snug text-(color:--text-muted) [overflow-wrap:anywhere]" data-testid="door-detail">{view.detail}</div>}
         {view.holdId !== null && (
           <div class="mt-1 truncate text-10 font-semibold leading-snug" data-testid="door-waiting"
-            title={`Request #${view.holdId}${at ? ` · ${at.toLocaleString()}` : ""} · ${WAITING_WHATSAPP}`}>
-            Request #{view.holdId}{at ? ` · ${shortStamp(at)}` : ""} · {WAITING_WHATSAPP}
+            title={`Request #${view.holdId}${at ? ` · ${at.toLocaleString()}` : ""} · ${WAITING_ADMIN}`}>
+            Request #{view.holdId}{at ? ` · ${shortStamp(at)}` : ""} · {WAITING_ADMIN}
           </div>
         )}
       </div>

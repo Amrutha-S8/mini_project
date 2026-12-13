@@ -137,16 +137,33 @@ export function MemberAccessDialog({ member, onClose, onSaved }: { member: Membe
   );
 }
 
-/** Pending HOLD requests, read-only: they are answered only with the WhatsApp APPROVE / REJECT links. */
-export function PendingApprovalsDialog({ onClose }: { onClose: () => void }) {
+/** Pending HOLD requests; decisions are recorded by AccessEngine. */
+export function PendingApprovalsDialog({ onClose, onChanged }: {
+  onClose: () => void;
+  onChanged: (text: string, tone: "ok" | "warn") => void;
+}) {
   const [items, setItems] = useState<AccessDecisionRow[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<number | null>(null);
   const load = () => api.decisions({ limit: 50, pendingHolds: true }).then((x) => { setItems(x); setErr(null); }, (e) => setErr(errText(e)));
+  const resolve = async (id: number, action: "approve" | "reject") => {
+    setBusyId(id);
+    setErr(null);
+    try {
+      const result = await api.resolveHold(id, action);
+      setItems((current) => current?.filter((item) => item.id !== id) ?? null);
+      onChanged(result.message, action === "approve" ? "ok" : "warn");
+    } catch (e) {
+      setErr(errText(e));
+    } finally {
+      setBusyId(null);
+    }
+  };
   useEffect(() => { load(); }, []);
   return (
-    <Modal title="Pending approvals" icon="circlePause" onClose={onClose} wide>
+    <Modal title="Pending approvals" icon="circlePause" onClose={onClose} busy={busyId !== null} wide>
       <div class="grid gap-8 text-12" data-testid="pending-approvals">
-        <p class="m-0 text-11 text-(color:--text-muted)">Unknown visitors and faces AccessEngine could not decide on. The administrator approves or rejects each one with the link in the WhatsApp alert; the door stays closed until then. An unanswered request expires and the door stays closed.</p>
+        <p class="m-0 text-11 text-(color:--text-muted)">Unknown visitors and faces AccessEngine could not decide on. Approve or deny a request here; only AccessEngine can apply the decision. Unanswered requests expire with the door locked.</p>
         {!items ? <div>{err ? `Not available: ${err}` : "Loading…"}</div>
           : items.length === 0 ? <div data-testid="pending-empty">No pending approvals.</div>
           : (
@@ -157,11 +174,22 @@ export function PendingApprovalsDialog({ onClose }: { onClose: () => void }) {
                     <span class="block font-semibold">{h.member_name ? `Possibly ${h.member_name}` : h.guest_name ? `Possibly ${h.guest_name} (guest)` : "Unknown person"} · #{h.id}</span>
                     <span class="block truncate text-11 text-(color:--text-muted)" title={h.reason}>{formatClock(new Date(h.created_at * 1000))} · {h.reason}</span>
                   </span>
-                  <span class="shrink-0 text-10 font-semibold" data-testid="pending-whatsapp">WAITING FOR ADMIN APPROVAL VIA WHATSAPP</span>
+                  <span class="shrink-0 text-10 font-semibold" data-testid="pending-status">WAITING FOR ADMIN APPROVAL</span>
+                  <div class="flex shrink-0 gap-6">
+                    <button type="button" class="am-btn am-btn-primary" disabled={busyId !== null}
+                      aria-label={`Approve request ${h.id}`} data-testid="pending-approve" onClick={() => void resolve(h.id, "approve")}>
+                      {busyId === h.id ? "Processing…" : "APPROVE"}
+                    </button>
+                    <button type="button" class="am-btn am-btn-danger" disabled={busyId !== null}
+                      aria-label={`Deny request ${h.id}`} data-testid="pending-deny" onClick={() => void resolve(h.id, "reject")}>
+                      {busyId === h.id ? "Processing…" : "DENY"}
+                    </button>
+                  </div>
                 </li>
               ))}
             </ul>
           )}
+        {err && items && <p class="am-error m-0 rounded-8 px-10 py-6" role="alert">{err}</p>}
       </div>
     </Modal>
   );
