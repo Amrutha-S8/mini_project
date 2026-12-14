@@ -33,6 +33,20 @@ BRIDGE_DIR = Path(__file__).resolve().parent.parent / "whatsapp_bridge"
 ACK_STATE = {-1: "failed", 0: "pending", 1: "sent", 2: "delivered", 3: "read", 4: "read"}
 
 
+def _mask_to(to: str) -> str:
+    digits = "".join(ch for ch in str(to or "") if ch.isdigit())
+    return f"••••{digits[-4:]}" if len(digits) >= 4 else "••••"
+
+
+def _valid_message_id(raw_id) -> str | None:
+    if not isinstance(raw_id, str):
+        return None
+    clean = raw_id.strip()
+    if not clean or clean.lower() in ("true", "false", "null", "undefined", "none"):
+        return None
+    return clean[:200]
+
+
 class WhatsAppBridge:
     # what to run (ButtonBridge runs the Baileys bridge with its own session instead)
     bridge_dir = BRIDGE_DIR
@@ -101,11 +115,14 @@ class WhatsAppBridge:
                 return
             self.problem = None
             threading.Thread(target=self._pump, args=(self.proc,), name="whatsapp-bridge-log", daemon=True).start()
-            for _ in range(50):  # the HTTP server is up within a second; WhatsApp Web itself takes longer
+            for _ in range(100):  # wait up to 10 seconds for the HTTP server to respond
                 if self._get("/status", quiet=True) is not None or self.proc.poll() is not None:
                     break
                 time.sleep(0.1)
-            log.info("WhatsApp bridge started (%s)", "TEST DOUBLE" if self.fake else self.label)
+            if self.proc.poll() is not None:
+                self.problem = f"the WhatsApp bridge exited immediately"
+                return
+            log.info("WhatsApp bridge started (%s) on port %d", "TEST DOUBLE" if self.fake else self.label, self.port)
 
     def _extra_env(self) -> dict:
         return {}
@@ -188,8 +205,11 @@ class WhatsAppBridge:
             return SendResult(False, error="the WhatsApp bridge did not answer" + (f" ({self.problem})" if self.problem else ""),
                               retry_safe=not self.running())
         code, data = r
-        if code == 200 and data.get("id"):
-            return SendResult(True, ref=str(data["id"])[:200])
+        if code == 200:
+            msg_id = _valid_message_id(data.get("id"))
+            if msg_id:
+                return SendResult(True, ref=msg_id)
+            return SendResult(False, error="WhatsApp bridge returned a missing or invalid message id", retry_safe=False)
         why = str(data.get("error") or f"HTTP {code}")[:300]
         # not connected yet / reconnecting: nothing was sent, so waiting and trying again cannot duplicate it
         return SendResult(False, error=f"WhatsApp: {why}", retry_safe=data.get("code") == "not_ready")
@@ -228,17 +248,60 @@ class ButtonBridge(WhatsAppBridge):
 
     def send(self, to: str, text: str, image: bytes | None = None, buttons: dict | None = None) -> SendResult:
         body: dict = {"to": to, "text": text}
+        target_mask = _mask_to(to)
+
+        # Diagnostic logging - message structure (never log phone numbers or tokens)
+        msg_type = "button_message" if buttons is not None else ("image_message" if image else "text_message")
+        image_size = len(image) if image else 0
+        button_count = len([k for k in (buttons or {}).keys() if k in ("approve", "deny")]) if isinstance(buttons, dict) else 0
+
+        log.info(
+            "ButtonBridge.send() | type=%s | to=%s | has_image=%s | image_bytes=%d | button_count=%d | text_len=%d",
+            msg_type, target_mask, image is not None, image_size, button_count, len(text),
+        )
+
+        if buttons is not None:
+            if (not isinstance(buttons, dict)
+                    or not isinstance(buttons.get("approve"), str) or not buttons["approve"].strip()
+                    or not isinstance(buttons.get("deny"), str) or not buttons["deny"].strip()):
+                return SendResult(False, error="WhatsApp buttons require valid approve and deny action ids", retry_safe=False)
+            body["buttons"] = {"approve": buttons["approve"], "deny": buttons["deny"]}
+            if "template_data" in buttons:
+                body["buttons"]["template_data"] = buttons["template_data"]
+            if buttons.get("render_mode") in ("direct", "md", "view_once"):
+                body["render_mode"] = buttons["render_mode"]
+
         if image:
             body["image"] = {"mime": "image/jpeg", "data": base64.b64encode(image).decode()}
-        if buttons:
-            body["buttons"] = {"approve": buttons["approve"], "deny": buttons["deny"]}
+
         r = self._post("/send", body, timeout=60)
+
         if r is None:
+            log.error("ButtonBridge.send() | BRIDGE_NO_RESPONSE | bridge_running=%s | bridge_problem=%s",
+                      self.running(), self.problem)
             return SendResult(False, error="the WhatsApp buttons bridge did not answer", retry_safe=not self.running())
+
         code, data = r
-        if code == 200 and data.get("id"):
-            return SendResult(True, ref=str(data["id"])[:200])
-        return SendResult(False, error=f"WhatsApp buttons: {str(data.get('error') or f'HTTP {code}')[:300]}", retry_safe=data.get("code") == "not_ready")
+        if code == 200:
+            msg_id = _valid_message_id(data.get("id"))
+            if not msg_id:
+                log.error("ButtonBridge.send() | INVALID_ID | raw_type=%s", type(data.get("id")).__name__)
+                return SendResult(False, error="WhatsApp buttons bridge returned a missing or invalid message id", retry_safe=False)
+            log.info("ButtonBridge.send() | SUCCESS | message_id=%s | to=%s | buttons=%s",
+                     msg_id[:30], target_mask, data.get("buttons"))
+            return SendResult(True, ref=msg_id)
+
+        error_msg = str(data.get("error") or f"HTTP {code}")
+        log.error("ButtonBridge.send() | FAILED | code=%s | error=%s", code, error_msg[:200])
+        return SendResult(False, error=f"WhatsApp buttons: {error_msg[:300]}", retry_safe=data.get("code") == "not_ready")
+
+    def ack_errors(self, ids: list[str]) -> dict[str, str]:
+        if not ids:
+            return {}
+        from urllib.parse import quote
+
+        data = self._get("/acks?ids=" + quote(",".join(ids[:100]), safe=","), quiet=True) or {}
+        return {k: str(v)[:200] for k, v in (data.get("errors") or {}).items() if v}
 
     def replies(self) -> list[dict]:
         """Button taps received since the last call (each handed over once)."""
@@ -258,9 +321,7 @@ BUTTONS_REF = "b:"  # delivery refs of messages sent by the buttons bridge
 
 
 class CombinedWhatsApp:
-    """whatsapp-web.js (every message; the Settings page shows it) plus, when connected, the buttons bridge for visitor
-    alerts. A visitor alert goes out with buttons when the buttons bridge is ready; otherwise (or when that send fails)
-    whatsapp-web.js sends it with the signed APPROVE / REJECT links, as before."""
+    """Linked-device WhatsApp for ordinary messages and a separate provider for approval-button alerts."""
 
     def __init__(self, main, buttons: ButtonBridge):
         self.main, self.buttons = main, buttons
@@ -271,7 +332,7 @@ class CombinedWhatsApp:
 
     @property
     def has_session(self):
-        return getattr(self.main, "has_session", False)
+        return bool(getattr(self.main, "has_session", False)) or bool(getattr(self.buttons, "has_session", False))
 
     def status(self) -> dict:
         return {**self.main.status(), "buttons": self.buttons.status()}
@@ -290,29 +351,41 @@ class CombinedWhatsApp:
     def restart(self) -> None:
         self.main.restart()
 
-    def logout(self) -> None:
-        self.main.logout()  # the buttons device is unlinked from the phone (Linked devices) or by deleting its session
+    def restart_buttons(self) -> None:
+        self.buttons.restart()
 
-    def send(self, to, text, image=None, buttons=None, fallback_text=None) -> SendResult:
-        problem = None
-        if buttons and self.buttons.ready():
+    def logout(self) -> None:
+        self.main.logout()  # the buttons device is unlinked from the phone (Linked devices) or logout_buttons()
+
+    def logout_buttons(self) -> None:
+        self.buttons.logout()
+        self.buttons.start()
+
+    def send(self, to, text, image=None, buttons=None) -> SendResult:
+        if buttons is not None:
             r = self.buttons.send(to, text, image, buttons)
             if r.ok:
-                return SendResult(True, ref=BUTTONS_REF + (r.ref or ""))
-            problem = r.error
-            log.warning("visitor alert with buttons not sent (%s): sending it with the approval links instead", problem)
-        r = self.main.send(to, fallback_text if (buttons and fallback_text) else text, image)
-        if not r.ok and problem:
-            return SendResult(False, error=f"{problem}; {r.error}", retry_safe=r.retry_safe)
-        return r
+                prefix = getattr(self.buttons, "ref_prefix", BUTTONS_REF)
+                return SendResult(True, ref=prefix + (r.ref or ""))
+            log.warning("visitor alert with native buttons was not sent: %s", r.error)
+            return r
+        return self.main.send(to, text, image)
 
     def acks(self, ids: list[str]) -> dict[str, str]:
-        mine = [i[len(BUTTONS_REF):] for i in ids if i.startswith(BUTTONS_REF)]
-        rest = [i for i in ids if not i.startswith(BUTTONS_REF)]
+        prefix = getattr(self.buttons, "ref_prefix", BUTTONS_REF)
+        mine = [i[len(prefix):] for i in ids if i.startswith(prefix)]
+        rest = [i for i in ids if not i.startswith(prefix)]
         out = self.main.acks(rest) if rest else {}
-        if mine and self.buttons.running():
-            out.update({BUTTONS_REF + k: v for k, v in self.buttons.acks(mine).items()})
+        if mine:
+            out.update({prefix + k: v for k, v in self.buttons.acks(mine).items()})
         return out
+
+    def ack_errors(self, ids: list[str]) -> dict[str, str]:
+        prefix = getattr(self.buttons, "ref_prefix", BUTTONS_REF)
+        mine = [i[len(prefix):] for i in ids if i.startswith(prefix)]
+        if mine and hasattr(self.buttons, "ack_errors"):
+            return {prefix + k: v for k, v in self.buttons.ack_errors(mine).items()}
+        return {}
 
     def replies(self) -> list[dict]:
         return self.buttons.replies() if self.buttons.running() else []

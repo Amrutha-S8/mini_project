@@ -92,6 +92,31 @@ def check(s: Settings, env: dict | None = None) -> list[Item]:
             linked = (s.data_dir / "whatsapp-session").is_dir()
             add("WhatsApp (linked device)", "whatsapp_bridge", "OK" if linked else "INFO",
                 "installed; linked before (reconnects at start)" if linked else "installed; not linked yet: Settings > WhatsApp > Connect, scan the QR code")
+    if s.whatsapp_cloud_enabled:
+        cloud_required = (
+            ("SHS_WHATSAPP_CLOUD_PHONE_NUMBER_ID", s.whatsapp_cloud_phone_number_id),
+            ("SHS_WHATSAPP_CLOUD_ACCESS_TOKEN", s.whatsapp_cloud_access_token),
+            ("SHS_WHATSAPP_CLOUD_APP_SECRET", s.whatsapp_cloud_app_secret),
+            ("SHS_WHATSAPP_CLOUD_VERIFY_TOKEN", s.whatsapp_cloud_verify_token),
+            ("SHS_WHATSAPP_CLOUD_TEMPLATE_NAME", s.whatsapp_cloud_template_name),
+        )
+        cloud_missing = [name for name, value in cloud_required if not value]
+        if cloud_missing:
+            add("WhatsApp Cloud API", "Cloud credentials and template", "ERROR", "missing: " + ", ".join(cloud_missing))
+        else:
+            add("WhatsApp Cloud API", "Cloud credentials and template", "OK",
+                "values set; Meta template approval and delivery have not been checked")
+        if not s.public_base_url:
+            add("WhatsApp Cloud API", "Webhook HTTPS URL", "ERROR",
+                "set a stable SHS_PUBLIC_BASE_URL with a valid public TLS certificate; Meta must reach /api/notifications/whatsapp/cloud/webhook")
+        if not re.fullmatch(r"v\d+\.\d+", s.whatsapp_cloud_api_version):
+            add("WhatsApp Cloud API", "SHS_WHATSAPP_CLOUD_API_VERSION", "ERROR", "must look like v27.0")
+        if not re.fullmatch(r"\d{5,30}", s.whatsapp_cloud_phone_number_id or ""):
+            add("WhatsApp Cloud API", "SHS_WHATSAPP_CLOUD_PHONE_NUMBER_ID", "ERROR", "must be the numeric Cloud API phone-number ID")
+        if not re.fullmatch(r"[a-z0-9_]{1,512}", s.whatsapp_cloud_template_name or ""):
+            add("WhatsApp Cloud API", "SHS_WHATSAPP_CLOUD_TEMPLATE_NAME", "ERROR", "must be a lowercase template name")
+        if not re.fullmatch(r"[a-z]{2,3}_[A-Z]{2,3}", s.whatsapp_cloud_template_language):
+            add("WhatsApp Cloud API", "SHS_WHATSAPP_CLOUD_TEMPLATE_LANGUAGE", "ERROR", "must be a supported template language code such as en_US")
     if not s.textbee_enabled:
         add("SMS (TextBee)", "TEXTBEE_ENABLED", "INFO", "turned off (TEXTBEE_ENABLED=0): no SMS backup")
     elif not s.textbee_api_key:
@@ -171,6 +196,8 @@ def check(s: Settings, env: dict | None = None) -> list[Item]:
         try:
             ipaddress.ip_address(h)
         except ValueError:
+            if h.startswith("*.") and re.fullmatch(r"\*\.[A-Za-z0-9.-]+", h):
+                continue
             if not re.fullmatch(r"[A-Za-z0-9.-]+", h):
                 add("Network", "SHS_ALLOWED_HOSTS", "ERROR", f"'{h}' is not a host name or IP address")
     for o in s.allowed_origins:

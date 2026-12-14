@@ -14,7 +14,7 @@ import { Icon, type IconName } from "../components/Icon";
 import { api, checkHealth, offlineHelp, saveFile, subscribeEvents, type HealthDto } from "../api/client";
 import { getAdminToken, setAdminToken } from "../api/admin";
 import type { AlertLevel, AlertPrefsDto, ChannelTestResult, DeliveryStatus, IntelStatusDto, NotifyConfigDto, NotifyHistoryItem, SettingsDto,
-  SystemHealthDto, SystemLogsDto, SystemSettingKey, WhatsAppDto, WhatsAppLinkState } from "../api/types";
+  SystemHealthDto, SystemLogsDto, SystemSettingKey, TextBeeCheckDto, WhatsAppDto, WhatsAppLinkState } from "../api/types";
 import { Card, errText } from "../access/shared";
 import { Modal, Toasts, Toggle, useToasts } from "../access/ui";
 import { OverrideDialog } from "../access/sections";
@@ -709,6 +709,60 @@ function AlertsCard({ ctx, onSave }: { ctx: Ctx; onSave: (key: string, label: st
 
 /* ------------------------------------------------------------------ E. Admin & Security */
 
+function PairPhoneControl({ ctx }: { ctx: Ctx }) {
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const [pair, setPair] = useState<{ url: string; qr: string | null; expires_in_s: number; public: boolean } | null>(null);
+
+  const generate = async () => {
+    setBusy(true);
+    setErr(null);
+    try {
+      setPair(await api.createPairCode());
+    } catch (e) {
+      setErr(errText(e));
+    }
+    setBusy(false);
+  };
+
+  return (
+    <>
+      <button type="button" class="am-btn am-btn-sm shrink-0" disabled={busy || ctx.locked} onClick={generate} data-testid="st-pair-phone-btn">
+        <Icon name="keyRound" size="0.8rem" /> {busy ? "Creating…" : "Pair phone (QR code)"}</button>
+      {(pair || err) && (
+        <Modal title="Pair administrator phone" icon="keyRound" onClose={() => { setPair(null); setErr(null); }}>
+          {err && <p class="am-error m-0 rounded-8 px-10 py-6 text-12" role="alert">{err}</p>}
+          {pair && (
+            <div class="grid gap-10" data-testid="st-pair-dialog">
+              <p class="m-0 text-12 leading-relaxed text-(color:--text-muted)">
+                Scan this one-time QR code with your Android phone camera, then tap <b>Pair this phone as administrator</b>.
+                It expires in {Math.round(pair.expires_in_s / 60)} minutes and never contains <code>SHS_ADMIN_TOKEN</code>.
+              </p>
+              {!pair.public && (
+                <p class="am-error m-0 rounded-8 px-10 py-6 text-11">
+                  No Cloudflare tunnel URL is active right now, so this link points to the local address. Start the tunnel first to pair over mobile data.
+                </p>
+              )}
+              {pair.qr ? (
+                <div class="flex justify-center">
+                  <img src={pair.qr} alt="One-time phone pairing QR code" width={220} height={220} class="rounded-8 bg-white p-6" style={{ width: "220px", height: "220px" }} />
+                </div>
+              ) : (
+                <p class="m-0 text-11 text-(color:--text-muted)">QR renderer unavailable; open the one-time link below on your phone.</p>
+              )}
+              <code class="block rounded-8 p-8 text-10 [overflow-wrap:anywhere]">{pair.url}</code>
+              <div class="flex justify-end gap-8">
+                <button type="button" class="am-btn am-btn-sm" onClick={generate} disabled={busy}>{busy ? "Creating…" : "New QR code"}</button>
+                <button type="button" class="am-btn am-btn-sm am-btn-primary" onClick={() => setPair(null)}>Done</button>
+              </div>
+            </div>
+          )}
+        </Modal>
+      )}
+    </>
+  );
+}
+
 function AdminCard({ ctx }: { ctx: Ctx }) {
   const p = useProfile();
   const [open, setOpen] = useState(false);
@@ -722,8 +776,12 @@ function AdminCard({ ctx }: { ctx: Ctx }) {
           <Icon name="pencil" size="0.8rem" /> Edit</button>
       </Row>
       <Row title={<span class="flex items-center gap-8"><Icon name="keyRound" size="1rem" class="text-(color:--text-muted)" />Admin Access</span>} testid="st-local"
-        sub={!a ? <Unknown ctx={ctx} /> : ctx.local ? "This laptop has full access" : ctx.locked ? "Changes are not possible from this device" : "This device needs the admin token for changes"}>
-        {a && <State ok={ctx.local || token ? true : ctx.locked ? false : null}>{ctx.local ? "Full access" : token ? "Token entered" : ctx.locked ? "Locked" : "Token needed"}</State>}
+        sub={!a ? <Unknown ctx={ctx} /> : ctx.local ? "This laptop has full access" : ctx.locked ? "Changes are not possible from this device" : "This device needs the admin token or phone pairing"}>
+        {a && <State ok={ctx.local || token ? true : ctx.locked ? false : null}>{ctx.local ? "Full access" : token ? "Signed in" : ctx.locked ? "Locked" : "Sign-in needed"}</State>}
+      </Row>
+      <Row title={<span class="flex items-center gap-8"><Icon name="tabletDoor" size="1rem" class="text-(color:--text-muted)" />Mobile Approval Pairing</span>} testid="st-pair-phone"
+        sub="Scan once on your phone so WhatsApp approval links open without typing SHS_ADMIN_TOKEN">
+        <PairPhoneControl ctx={ctx} />
       </Row>
       {open && <ProfileDialog onClose={() => { setOpen(false); ctx.reload?.(); }} onSaved={(t) => ctx.toast?.(t)} />}
     </SCard>
@@ -839,7 +897,8 @@ const LINK_TEXT: Record<WhatsAppLinkState, string> = {
   ready: "Connected", disconnected: "Disconnected", failed: "Problem",
 };
 const HISTORY_TEXT: Partial<Record<DeliveryStatus, string>> = {
-  submitted: "Submitted", sent: "Sent", delivered: "Delivered", failed: "Failed", skipped: "Not sent", interrupted: "Not confirmed",
+  pending: "Queued", retrying: "Retrying", sending: "Sending",
+  submitted: "Submitted", sent: "Sent", delivered: "Delivered", failed: "Failed", expired: "Expired", skipped: "Not sent", interrupted: "Not confirmed",
 };
 
 function ConnectService({ ctx, save }: { ctx: Ctx; save: Save }) {
@@ -862,18 +921,35 @@ function ConnectService({ ctx, save }: { ctx: Ctx; save: Save }) {
           <b>Approval links:</b>{" "}
           {cfg.public.url ? <>the WhatsApp alert links to <code class="[overflow-wrap:anywhere]">{cfg.public.url}</code>
             {cfg.public.mode === "quick" && " (Cloudflare quick tunnel: a new address on every start, so links sent before a restart stop working)"}.
-            Each link asks for the admin token and works once, for {durationText(cfg.hold_timeout_s)}.</>
+            Each link requires a paired phone or admin sign-in and works once, for {durationText(cfg.hold_timeout_s)}.</>
             : cfg.public.problem ? <span class="am-warn-text">{cfg.public.problem}</span>
             : cfg.public.mode === "quick" ? "starting the Cloudflare tunnel…"
             : <>off. Set <code>SHS_TUNNEL=quick</code> in backend\.env (and install cloudflared) to approve visitors from anywhere. Until then the alerts have no links and visitor requests cannot be approved (they expire, door closed).</>}
         </p>
+        {cfg.public.url && (
+          <div class="mt-4 flex flex-wrap items-center gap-8">
+            <PairPhoneControl ctx={ctx} />
+            <span class="text-10 text-(color:--text-muted)">Scan once so your phone never asks for SHS_ADMIN_TOKEN.</span>
+          </div>
+        )}
         {cfg.latest_error && <p class="m-0 mt-4 text-10 text-(color:--text-muted)" data-testid="st-c-error">Latest problem ({CHANNEL_NAME[cfg.latest_error.channel] ?? cfg.latest_error.channel}): {cfg.latest_error.detail ?? cfg.latest_error.status}</p>}
+        {cfg.last_button_event && (
+          <p class="m-0 mt-4 text-10" data-testid="st-c-button-outcome">
+            <b>Latest button response:</b>{" "}
+            {cfg.last_button_event.kind === "whatsapp_button_accepted"
+              ? (cfg.last_button_event.action === "approve" ? "Approval received" : "Denial received")
+              : cfg.last_button_event.kind === "whatsapp_button_refused" ? "Button tap refused"
+              : cfg.last_button_event.kind === "whatsapp_button_failed" ? "Button action failed"
+              : "Button test reply"}{" "}
+            ({fmtFull(cfg.last_button_event.created_at * 1000)}): {cfg.last_button_event.message}
+          </p>
+        )}
         {hist && hist.length > 0 && (
           <ul class="m-0 mt-8 grid list-none gap-3 p-0" data-testid="st-c-history">
             {hist.slice(0, 8).map((h) => (
               <li key={h.id} class="flex min-w-0 items-center gap-8 text-10" data-status={h.status} title={h.label}>
                 <span class={`am-outcome shrink-0 rounded-4 px-5 font-bold ${h.status === "delivered" ? "am-outcome-allow" : h.status === "failed" ? "am-outcome-deny" : "am-outcome-hold"}`}>
-                  {h.status === "delivered" && h.read ? "Read" : HISTORY_TEXT[h.status] ?? "Pending"}</span>
+                  {h.status === "delivered" && h.read ? "Delivered · Read" : HISTORY_TEXT[h.status] ?? "Queued"}</span>
                 <span class="shrink-0 tabular-nums text-(color:--text-muted)">{fmtFull(h.created_at * 1000)}</span>
                 <span class="shrink-0">{CHANNEL_NAME[h.channel ?? "sms"] ?? "SMS"}</span>
                 <span class="truncate">{h.event_type === "test" ? "Test message" : h.text}{h.error ? ` · ${h.error}` : ""}</span>
@@ -891,11 +967,13 @@ function WhatsAppService({ cfg, onChange }: { cfg: NotifyConfigDto; onChange: ()
   const [busy, setBusy] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   useEffect(() => setW(cfg.whatsapp), [cfg.whatsapp]);
-  // while WhatsApp Web starts or waits for the QR code, ask for the state every 2 s
-  const waiting = w.state === "starting" || w.state === "qr" || w.state === "authenticating";
+  // while either bridge starts or waits for the QR code, ask for the state every 2 s
+  const nb = w.native_buttons;
+  const waiting = (w.state === "starting" || w.state === "qr" || w.state === "authenticating")
+    || (!!nb?.enabled && (nb.state === "starting" || nb.state === "qr" || nb.state === "authenticating"));
   useEffect(() => {
     if (!waiting) return;
-    const t = setInterval(() => api.whatsapp().then((x) => { setW(x); if (x.state === "ready") onChange(); }, () => {}), 2000);
+    const t = setInterval(() => api.whatsapp().then((x) => { setW(x); if (x.state === "ready" || x.native_buttons?.state === "ready") onChange(); }, () => {}), 2000);
     return () => clearInterval(t);
   }, [waiting]);
   const act = async (a: "connect" | "disconnect" | "reconnect") => {
@@ -904,12 +982,28 @@ function WhatsAppService({ cfg, onChange }: { cfg: NotifyConfigDto; onChange: ()
     try { setW(await api.whatsappAction(a)); onChange(); } catch (e) { setMsg(errText(e)); }
     setBusy(null);
   };
+  const actButtons = async (a: "reconnect" | "disconnect") => {
+    if (a === "disconnect" && !confirm("Disconnect native WhatsApp buttons and reset the Baileys session to show a fresh QR code?")) return;
+    setBusy(`btn-${a}`); setMsg(null);
+    try { setW(await api.whatsappButtonsAction(a)); onChange(); } catch (e) { setMsg(errText(e)); }
+    setBusy(null);
+  };
+  const testNative = async () => {
+    setBusy("btn-test"); setMsg("Sending native button test…");
+    try {
+      const r = await api.whatsappNativeTest();
+      setMsg(`Native test ${r.status} (door stays ${r.door}). Check your phone and tap APPROVE or DENY.`);
+      onChange();
+    } catch (e) { setMsg(errText(e)); }
+    setBusy(null);
+  };
   const test = async () => {
     setBusy("test"); setMsg("Sending…");
     try { setMsg(testText((await api.notifyTest("whatsapp")).results[0])[0]); onChange(); } catch (e) { setMsg(errText(e)); }
     setBusy(null);
   };
   const tone = w.state === "ready" ? "ok" : w.state === "failed" || w.state === "unavailable" || w.state === "disconnected" ? "bad" : "warn";
+  const nbTone = !nb?.enabled ? "warn" : nb.state === "ready" ? "ok" : nb.state === "failed" || nb.state === "disconnected" || nb.state === "unavailable" ? "bad" : "warn";
   return (
     <div class="mb-10" data-testid="st-wa">
       <h4 class="m-0 mb-4 text-12 font-semibold">WhatsApp (main) · your own WhatsApp account</h4>
@@ -919,6 +1013,44 @@ function WhatsAppService({ cfg, onChange }: { cfg: NotifyConfigDto; onChange: ()
         {" · "}{STATE_TEXT[cfg.status.whatsapp_state]}{w.test_double && " · TEST DOUBLE (not WhatsApp)"}
         {w.error && w.state !== "ready" && <span class="block text-10 am-warn-text" data-testid="st-wa-error">{w.error}</span>}
       </p>
+      {nb && (
+        <div class="mb-6" data-testid="st-wa-native-buttons" data-state={nb.state}>
+          <p class="m-0 mb-4 text-11">
+            <span class={`status-dot mr-6 inline-block h-8 w-8 rounded-full ${nbTone === "ok" ? "bg-ok text-ok" : nbTone === "bad" ? "bg-bad text-bad" : "bg-hold text-hold"}`} />
+            <b>Native APPROVE / DENY buttons ({nb.provider === "meta_cloud_api" ? "Cloud API" : "Baileys"}):</b>{" "}
+            {!nb.enabled ? "Disabled (SHS_WHATSAPP_BUTTONS=0)" :
+              nb.state === "ready" ? `Connected${nb.linked_number ? ` as ${nb.linked_number}` : ""}` :
+              nb.state === "qr" ? "Waiting for QR scan" :
+              nb.state === "starting" ? "Starting…" :
+              nb.state === "off" ? "Not started" :
+              nb.state === "disconnected" ? "Disconnected" :
+              nb.state === "failed" ? "Failed" : nb.state}
+            {nb.test_double && " · TEST DOUBLE"}
+            {nb.error && nb.state !== "ready" && <span class="block text-10 am-warn-text">{nb.error}</span>}
+            {nb.recipient_is_linked_account && nb.enabled && (
+              <span class="block text-10 am-warn-text">
+                Sender and administrator recipient use the same number (Message yourself): native quick-reply buttons often do not appear or send replies in self-chat. Link a second WhatsApp number on the buttons QR code.
+              </span>
+            )}
+          </p>
+          {nb.enabled && w.enabled && nb.provider !== "meta_cloud_api" && (
+            <div class="mb-4 flex flex-wrap items-center gap-8">
+              {nb.state !== "ready" && (
+                <button type="button" class="am-btn am-btn-sm am-btn-primary" disabled={!!busy} onClick={() => actButtons("reconnect")} data-testid="st-wa-buttons-reconnect">
+                  {busy === "btn-reconnect" ? "Reconnecting…" : "Reconnect buttons bridge"}</button>
+              )}
+              {nb.state === "ready" && (
+                <button type="button" class="am-btn am-btn-sm" disabled={!!busy} onClick={testNative} data-testid="st-wa-native-test">
+                  {busy === "btn-test" ? "Sending…" : "Send native button test"}</button>
+              )}
+              {(nb.session || nb.state === "disconnected" || nb.state === "failed" || nb.state === "ready" || nb.state === "qr") && (
+                <button type="button" class="am-btn am-btn-sm am-btn-quiet" disabled={!!busy} onClick={() => actButtons("disconnect")} data-testid="st-wa-buttons-disconnect">
+                  {busy === "btn-disconnect" ? "Resetting…" : "Disconnect & reset buttons QR"}</button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
       {w.state === "qr" && w.qr && (
         <div class="my-6 flex flex-wrap items-center gap-10" data-testid="st-wa-qr">
           <img src={w.qr} alt="WhatsApp QR code" width={180} height={180} class="rounded-8 bg-white p-6" style={{ width: "180px", height: "180px" }} />
@@ -927,6 +1059,14 @@ function WhatsAppService({ cfg, onChange }: { cfg: NotifyConfigDto; onChange: ()
             <li>Settings (iPhone) or the three-dot menu (Android) &gt; <b>Linked devices</b> &gt; <b>Link a device</b>.</li>
             <li>Point the phone at this QR code. It changes every few seconds; keep this page open.</li>
           </ol>
+        </div>
+      )}
+      {w.native_buttons?.state === "qr" && w.native_buttons.qr && (
+        <div class="my-6 flex flex-wrap items-center gap-10" data-testid="st-wa-native-qr">
+          <img src={w.native_buttons.qr} alt="Native WhatsApp buttons QR code" width={180} height={180} class="rounded-8 bg-white p-6" style={{ width: "180px", height: "180px" }} />
+          <p class="m-0 max-w-[22rem] text-11">
+            Scan this second QR with the WhatsApp account that will send native visitor alerts. It uses a separate linked device.
+          </p>
         </div>
       )}
       <div class="flex flex-wrap items-center gap-8">
@@ -957,33 +1097,58 @@ function SmsService({ ctx, cfg, save, onSaved, onTested }: {
 }) {
   const [f, setF] = useState<Record<string, string>>({});
   const [msg, setMsg] = useState<string | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [check, setCheck] = useState<TextBeeCheckDto | null>(null);
+  const [checkErr, setCheckErr] = useState<string | null>(null);
   const input = (k: string, label: string, placeholder: string, type: "text" | "password" = "text") => (
     <Field label={label} htmlFor={`st-c-${k}`}>
       <input id={`st-c-${k}`} class={fieldClass(false)} type={type as "text"} autoComplete="off" spellcheck={false} maxLength={200} placeholder={placeholder}
         value={f[k] ?? ""} data-testid={`st-c-${k}`} onInput={(e) => setF((x) => ({ ...x, [k]: (e.target as HTMLInputElement).value }))} />
     </Field>
   );
+  const st = cfg.status, tb = cfg.textbee;
   const dirty = Object.values(f).some((v) => v !== "");
-  const submit = () => save("connect", "SMS service", () => {
-    const body: Record<string, string> = {};
+  const submit = () => save("connect", "TextBee SMS service", () => {
+    const body: Record<string, string | boolean> = {};
     for (const [k, v] of Object.entries(f)) if (v !== "") body[k] = v.trim();
+    if (body.textbee_api_key && !tb.enabled) body.textbee_enabled = true;
     return api.setNotifyConfig(body as Parameters<typeof api.setNotifyConfig>[0]);
-  }, (c) => { setF({}); onSaved(c); });
+  }, (c) => { setF({}); setCheck(null); setCheckErr(null); setMsg(null); onSaved(c); });
+  const disconnect = () => {
+    if (!confirm("Disconnect TextBee SMS backup? This removes the saved API key and Device ID from backend/.env.")) return;
+    return save("disconnect_sms", "TextBee disconnected", () =>
+      api.setNotifyConfig({ textbee_api_key: "", textbee_device_id: "", textbee_enabled: false }),
+    (c) => { setF({}); setCheck(null); setCheckErr(null); setMsg(null); onSaved(c); });
+  };
   const test = async () => {
-    setMsg("Sending…");
+    setMsg("Sending test SMS…");
     try { setMsg(testText((await api.notifyTest("sms")).results[0])[0]); onTested(); } catch (e) { setMsg(errText(e)); }
   };
-  const [check, setCheck] = useState<string | null>(null);
   const checkNow = async () => {
-    setCheck("Checking…");
-    try { const r = await api.textbeeCheck(); setCheck(`${r.ok ? "OK" : "Problem"}: ${r.detail}`); } catch (e) { setCheck(errText(e)); }
+    setChecking(true);
+    setCheckErr(null);
+    try {
+      const r = await api.textbeeCheck();
+      setCheck(r);
+      onTested();
+    } catch (e) {
+      setCheckErr(errText(e));
+    }
+    setChecking(false);
   };
-  const st = cfg.status, tb = cfg.textbee;
-  const last = tb.check ? `${tb.check.ok ? "OK" : "Problem"}: ${tb.check.detail}` : null;
+  const liveCheck = check ?? tb.check;
+  const connStatus: "CONNECTED" | "DISCONNECTED" | "ERROR" =
+    !tb.enabled || !tb.api_key_set ? "DISCONNECTED"
+      : checkErr || liveCheck?.ok === false || st.sms_state === "error" ? "ERROR"
+      : liveCheck?.ok === true || st.sms_state === "ok" ? "CONNECTED"
+      : "DISCONNECTED";
+  const lastText = checkErr ? `Error: ${checkErr}` : liveCheck ? `${liveCheck.ok ? "OK" : "Problem"}: ${liveCheck.detail}` : null;
+  const devices = liveCheck?.device_list ?? [];
   return (
     <div data-testid="st-sms">
-      <div class="mb-4 flex items-center gap-8">
+      <div class="mb-4 flex flex-wrap items-center gap-8">
         <h4 class="m-0 text-12 font-semibold">SMS backup (TextBee · your Android phone)</h4>
+        <State ok={connStatus === "CONNECTED" ? true : connStatus === "ERROR" ? false : null}>{connStatus}</State>
         <span class="ml-auto"><Toggle label="TextBee SMS enabled" checked={tb.enabled} busy={ctx.busy === "textbee_enabled"}
           onChange={(v) => save("textbee_enabled", `TextBee SMS ${v ? "on" : "off"}`, () => api.setNotifyConfig({ textbee_enabled: v }), onSaved)} /></span>
       </div>
@@ -999,18 +1164,33 @@ function SmsService({ ctx, cfg, save, onSaved, onTested }: {
           tb.device_id_set ? "Saved · type to replace" : "TextBee dashboard → Devices; empty = default phone", "password")}
       </div>
       <div class="mt-8 flex flex-wrap items-center gap-8">
-        <button type="button" class="am-btn am-btn-sm am-btn-primary" disabled={!dirty || ctx.busy === "connect"} onClick={submit} data-testid="st-c-save">
-          {ctx.busy === "connect" ? "Saving…" : "Save SMS service"}</button>
-        <button type="button" class="am-btn am-btn-sm" disabled={!tb.api_key_set} onClick={checkNow} data-testid="st-c-check-textbee"
-          title="Checks the API key and that your Android phone is registered; sends nothing">Check TextBee</button>
+        <button type="button" class="am-btn am-btn-sm am-btn-primary" disabled={!dirty || !!ctx.busy} onClick={submit} data-testid="st-c-save">
+          {ctx.busy === "connect" ? "Saving…" : "Save"}</button>
+        <button type="button" class="am-btn am-btn-sm" disabled={!tb.api_key_set || checking} onClick={checkNow} data-testid="st-c-check-textbee"
+          title="Verifies the API key and lists registered Android phones (sends nothing)">
+          {checking ? "Testing…" : "Test Connection"}</button>
         <button type="button" class="am-btn am-btn-sm" disabled={!st.sms} onClick={test} data-testid="st-c-test-sms"
-          title={!st.sms_service ? "Save the TextBee API key first" : !st.phone ? "Add your phone number in Notification details" : undefined}>Send SMS test</button>
+          title={!st.sms_service ? "Save the TextBee API key first" : !st.phone ? "Add your phone number in Notification details" : undefined}>
+          Send Test SMS</button>
+        {(tb.api_key_set || tb.device_id_set) && (
+          <button type="button" class="am-btn am-btn-sm am-btn-quiet" disabled={!!ctx.busy} onClick={disconnect} data-testid="st-c-disconnect-sms">
+            {ctx.busy === "disconnect_sms" ? "Disconnecting…" : "Disconnect"}</button>
+        )}
       </div>
-      {(check ?? last) && <p class="m-0 mt-4 text-11" data-testid="st-c-textbee-check">Device: {check ?? last}</p>}
+      {lastText && <p class="m-0 mt-4 text-11" data-testid="st-c-textbee-check">Device: {lastText}</p>}
+      {devices.length > 0 && (
+        <ul class="m-0 mt-4 grid list-none gap-2 p-0 text-10 text-(color:--text-muted)" data-testid="st-c-textbee-devices">
+          {devices.map((d, i) => (
+            <li key={`${d.name}-${i}`}>
+              • {d.name}{d.id_tail ? ` (…${d.id_tail})` : ""} · {d.enabled === false ? "disabled" : "enabled"}{d.last_seen ? ` · last seen ${d.last_seen}` : ""}
+            </li>
+          ))}
+        </ul>
+      )}
       {msg && <p class="m-0 mt-4 text-11" data-testid="st-c-sms-test">{msg}</p>}
       <p class="m-0 mt-6 text-10 text-(color:--text-muted)" data-testid="st-c-webhook">
-        The SMS is sent only when WhatsApp cannot send the alert. It leaves from the SIM of the Android phone with the TextBee app,
-        which needs internet. Delivery is shown only when TextBee reports it.</p>
+        Sends an SMS automatically only when WhatsApp fails or is disconnected (deduplicated per request). Leaves from the SIM of your Android phone running TextBee.
+      </p>
     </div>
   );
 }

@@ -38,7 +38,7 @@ def wait(fn, timeout=10.0):
 
 @pytest.fixture
 def env(make_settings, clock, tmp_path):
-    s = make_settings(env_file=tmp_path / "backend.env", public_base_url="https://door.example.net")
+    s = make_settings(env_file=tmp_path / "backend.env", public_base_url="https://door.example.net", whatsapp_buttons=True)
     bb = ButtonBridge(s.data_dir, fake=True)
     wa = FakeWhatsApp()
     app = create_app(s, analyzer_factory=lambda s: (FakeAnalyzer(), None), clock=clock, background=False,
@@ -77,6 +77,23 @@ def alert(c, st, clock):
     return e["decision_id"] if e.get("decision_id") else e["data"]["id"]
 
 
+def uncertain_member_hold(st, clock):
+    member = st.db.create_member("amrutha s", "family", None)
+    with st.db.tx() as c:
+        hold = c.execute(
+            "INSERT INTO access_decisions (created_at, outcome, kind, reason, member_id, member_name, camera_id, track_id, "
+            "hold_state, actor) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (clock(), "HOLD", "AUTO", "recognition uncertain", member["id"], member["name"], "front-door", 1, "pending", "access-engine"),
+        ).lastrowid
+    st.events.emit(
+        "access_decision", "warning", "HOLD: recognition uncertain", camera_id="front-door", member_id=member["id"],
+        decision_id=hold,
+        data={"id": hold, "outcome": "HOLD", "kind": "AUTO", "member_id": member["id"], "member_name": member["name"],
+              "guest_id": None, "guest_name": None, "track_id": 1, "camera_id": "front-door"},
+    )
+    return hold
+
+
 def buttons_of(msg):
     import json
     return [json.loads(b["buttonParamsJson"]) for b in msg["message"]["interactiveMessage"]["nativeFlowMessage"]["buttons"]]
@@ -98,19 +115,46 @@ def test_one_message_with_the_photo_text_and_two_buttons_signed_for_this_request
     assert len(msgs) == 1 and wa.sent == []  # one message, sent with buttons, not by whatsapp-web.js
     m = msgs[0]
     im = m["message"]["interactiveMessage"]
+    assert "messageParamsJson" not in im["nativeFlowMessage"]
     assert m["jid"] == f"{ADMIN}@s.whatsapp.net" and m["nodes"] == ["biz", "bot"]
     assert im["header"]["hasMediaAttachment"] is True and im["header"]["imageMessage"]["fileLength"] == len(PHOTO)  # the real snapshot
     body = im["body"]["text"]
-    for line in ("SMART HOME SECURITY ALERT", "Visitor: Unknown", f"Request ID: #{hold}", "Date & Time:", "This request expires in",
-                 "WAITING FOR ADMIN APPROVAL"):
+    for line in ("HOME ACCESS REQUEST", "Unknown person detected at your entrance.", f"Request ID: #{hold}",
+                 "Visitor date and time:", "WAITING FOR ADMIN APPROVAL"):
         assert line in body, line
-    assert "C:\\" not in body and "/snapshots/" not in body  # no local paths
+    assert "http" not in body and "C:\\" not in body and "/snapshots/" not in body
     b = buttons_of(m)
     assert [x["display_text"] for x in b] == ["🟢 APPROVE", "🔴 DENY"]
     assert b[0]["id"].startswith(f"{hold}.") and b[0]["id"].split(".")[3] == "a" and b[1]["id"].split(".")[3] == "r"
     assert c.get("/api/door").json()["state"] == "LOCKED"  # the waiting request (HOLD) never opens the door
     job = st.db.one("SELECT * FROM notification_jobs WHERE channel = 'whatsapp' ORDER BY id DESC LIMIT 1")
     assert job["sid"].startswith(BUTTONS_REF)
+
+
+def test_uncertain_member_hold_uses_native_buttons_and_deny_keeps_door_locked(env):
+    c, st, bb, wa, clock = env
+    hold = uncertain_member_hold(st, clock)
+    st.notifier.drain()
+    [m] = [m for m in relayed(bb) if "interactiveMessage" in m["message"]]
+    assert wa.sent == []
+    im = m["message"]["interactiveMessage"]
+    body = im["body"]["text"]
+    assert "HOME ACCESS REQUEST" in body
+    assert "face was not recognised clearly for amrutha s" in body
+    assert f"Request ID: #{hold}" in body
+    assert "WAITING FOR ADMIN APPROVAL" in body and "http" not in body
+    buttons = buttons_of(m)
+    assert [x["display_text"] for x in buttons] == ["🟢 APPROVE", "🔴 DENY"]
+    assert all(x["id"].startswith(f"{hold}.") for x in buttons)
+    job = st.db.one("SELECT sid FROM notification_jobs WHERE channel = 'whatsapp' ORDER BY id DESC LIMIT 1")
+    assert job["sid"].startswith(BUTTONS_REF)
+    assert c.get("/api/door").json()["state"] == "LOCKED"
+
+    tap(bb, buttons[1]["id"])
+    [result] = process(st, bb)
+    assert result["accepted"] and result["action"] == "reject"
+    assert st.db.one("SELECT outcome FROM access_decisions WHERE parent_id = ?", (hold,))["outcome"] == "DENY"
+    assert c.get("/api/door").json()["state"] == "LOCKED"
 
 
 def test_approve_tap_from_the_admin_opens_the_door_through_accessengine_and_confirms(env):
@@ -196,18 +240,62 @@ def test_unauthorized_unknown_forged_and_plain_text_replies_never_decide(env):
     assert process(st, bb)[0]["accepted"]
 
 
-def test_without_the_buttons_device_the_alert_goes_by_whatsapp_web_with_the_signed_links(env):
+def test_without_the_buttons_device_does_not_send_a_plain_text_fallback(env):
     c, st, bb, wa, clock = env
     bb.stop()
-    hold = alert(c, st, clock)
-    assert len(wa.sent) == 1 and "APPROVE ACCESS: https://door.example.net/#/approval/" in wa.sent[0]["text"] and wa.sent[0]["image"] == PHOTO
-    # the signed link fallback still answers the request (admin token required, as before)
-    from conftest import whatsapp_answer
-    r = whatsapp_answer(c, hold, "DENY", headers={"Authorization": "Bearer test-admin-token"})
-    assert r.status_code == 200, r.text
-    assert st.db.one("SELECT outcome, actor FROM access_decisions WHERE parent_id = ?", (hold,)) == {"outcome": "DENY", "actor": "admin (WhatsApp link)"}
+    visitor(st.db, st.events, clock, settings=st.settings, photo=PHOTO)
+    st.notifier.drain()
+    assert wa.sent == []
+    job = st.db.one("SELECT state, last_error FROM notification_jobs WHERE channel = 'whatsapp' ORDER BY id DESC LIMIT 1")
+    assert job["state"] == "pending" and "did not answer" in job["last_error"]
     assert c.get("/api/door").json()["state"] == "LOCKED"
-    assert whatsapp_answer(c, hold, "DENY").status_code == 401  # never without the admin token
+
+
+def test_uncertain_member_hold_does_not_fall_back_to_whatsapp_text(env):
+    c, st, bb, wa, clock = env
+    bb.stop()
+    uncertain_member_hold(st, clock)
+    st.notifier.drain()
+    assert wa.sent == []
+    job = st.db.one("SELECT state, last_error FROM notification_jobs WHERE channel = 'whatsapp' ORDER BY id DESC LIMIT 1")
+    assert job["state"] == "pending" and "did not answer" in job["last_error"]
+    assert c.get("/api/door").json()["state"] == "LOCKED"
+
+
+def test_incomplete_native_button_intent_never_falls_back_to_text(env):
+    c, st, bb, wa, clock = env
+    for buttons in ({}, {"approve": "only-one-action"}):
+        result = st.notifier.wa.send(ADMIN_PHONE, "must not be sent as text", buttons=buttons)
+        assert not result.ok
+    assert wa.sent == []
+    assert relayed(bb) == []
+
+
+def test_native_button_test_replies_are_recorded_without_access_decision(env):
+    c, st, bb, wa, clock = env
+    response = c.post("/api/notifications/whatsapp/native-test")
+    assert response.status_code == 200
+    result = response.json()
+    assert result["status"] == "submitted" and result["reference"].startswith(BUTTONS_REF)
+    assert result["buttons_requested"] and result["door"] == "LOCKED"
+    [message] = [m for m in relayed(bb) if "interactiveMessage" in m["message"]]
+    interactive = message["message"]["interactiveMessage"]
+    assert "messageParamsJson" not in interactive["nativeFlowMessage"]
+    assert "not a visitor request" in interactive["body"]["text"]
+    buttons = buttons_of(message)
+    assert [b["display_text"] for b in buttons] == ["🟢 APPROVE", "🔴 DENY"]
+    assert all(b["id"].startswith("shs-test.") for b in buttons)
+
+    tap(bb, buttons[0]["id"])
+    [approve] = process(st, bb)
+    tap(bb, buttons[1]["id"])
+    [deny] = process(st, bb)
+    assert approve == {"accepted": False, "test": True, "action": "approve"}
+    assert deny == {"accepted": False, "test": True, "action": "deny"}
+    assert st.db.one("SELECT COUNT(*) AS n FROM access_decisions")["n"] == 0
+    assert c.get("/api/door").json()["state"] == "LOCKED"
+    assert st.db.one("SELECT COUNT(*) AS n FROM events WHERE data_json LIKE '%whatsapp_button_test_reply%'")["n"] == 2
+    assert wa.sent == []
 
 
 def test_the_buttons_session_is_separate_from_the_whatsapp_web_session(env):
@@ -304,3 +392,33 @@ def test_the_buttons_bridge_answers_only_with_its_secret_on_localhost(env):
 def test_buttons_are_off_by_default():
     from app.config import Settings
     assert Settings().whatsapp_buttons is False
+
+
+def test_malformed_or_boolean_message_ids_are_rejected(tmp_path):
+    from app.whatsapp import _valid_message_id
+
+    for bad in (True, False, None, "", "   ", "true", "FALSE", "null", "undefined", 123):
+        assert _valid_message_id(bad) is None
+    assert _valid_message_id("3EB09B428DAE5E42F3E006") == "3EB09B428DAE5E42F3E006"
+
+    bb = ButtonBridge(tmp_path, fake=True)
+    for bad in (True, "true", "", "null", None):
+        bb._post = lambda *a, _b=bad, **k: (200, {"id": _b, "buttons": True})
+        res = bb.send(ADMIN_PHONE, "test", buttons={"approve": "a", "deny": "d"})
+        assert not res.ok and "invalid message id" in (res.error or "")
+
+
+def test_button_outcome_and_event_lookup_in_notify_config(env):
+    c, st, bb, wa, clock = env
+    assert st.notifier._event(999999) is None
+    hold = alert(c, st, clock)
+    assert st.notifier.history()[0]["status"] == "submitted"
+    approve, _ = _ids(bb)
+    tap(bb, approve)
+    [r] = process(st, bb)
+    assert r["accepted"] and r["action"] == "approve"
+    cfg = c.get("/api/notifications/config").json()
+    assert cfg["last_button_event"]["kind"] == "whatsapp_button_accepted"
+    assert cfg["last_button_event"]["action"] == "approve"
+    assert cfg["last_button_event"]["hold_id"] == hold
+

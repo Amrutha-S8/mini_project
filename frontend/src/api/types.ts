@@ -192,13 +192,13 @@ export interface AccessDecisionRow extends DecisionDto {
   hold_state: "pending" | "resolved" | "expired" | null;
 }
 
-export type StatsRange = "today" | "week" | "month";
-
 export interface HoldResolutionDto {
   decision: DecisionDto;
   door: DoorDto;
   message: string;
 }
+
+export type StatsRange = "today" | "week" | "month";
 
 export interface AccessStatsDto {
   range: StatsRange;
@@ -693,9 +693,37 @@ export interface WhatsAppDto {
   session: boolean;
   test_double: boolean;
   enabled: boolean;
+  native_buttons: {
+    enabled: boolean;
+    provider?: string;
+    state: string;
+    qr: string | null;
+    linked_number: string | null;
+    recipient_is_linked_account?: boolean;
+    error: string | null;
+    note?: string | null;
+    session?: boolean;
+    test_double: boolean;
+  };
 }
 
-export interface TextBeeCheckDto { ok: boolean; detail: string; devices?: number; device?: string; enabled?: boolean | null; last_seen?: string | null }
+export interface TextBeeDeviceDto {
+  name: string;
+  enabled?: boolean | null;
+  id_tail?: string | null;
+  last_seen?: string | null;
+}
+
+export interface TextBeeCheckDto {
+  ok: boolean;
+  status?: "CONNECTED" | "DISCONNECTED" | "ERROR";
+  detail: string;
+  devices?: number;
+  device_list?: TextBeeDeviceDto[];
+  device?: string;
+  enabled?: boolean | null;
+  last_seen?: string | null;
+}
 
 export interface PublicAddressDto { mode: "off" | "quick" | "fixed"; url: string | null; problem: string | null; running: boolean }
 
@@ -711,6 +739,7 @@ export interface NotifyConfigDto {
   persisted_to: string | null;
   latest_error: NotifyRecord | null;
   last_delivery: (NotifyRecord & { event_id: number | null }) | null;
+  last_button_event?: { created_at: number; kind: string; action: string | null; hold_id: number | null; message: string } | null;
 }
 
 /** Approval page (#/approval/<token>): one waiting visitor, opened from the WhatsApp alert */
@@ -731,7 +760,7 @@ export interface ApprovalDto {
   decision?: DecisionDto;
 }
 
-export type DeliveryStatus = "pending" | "retrying" | "sending" | "submitted" | "sent" | "delivered" | "failed" | "skipped" | "interrupted";
+export type DeliveryStatus = "pending" | "retrying" | "sending" | "submitted" | "sent" | "delivered" | "failed" | "expired" | "skipped" | "interrupted";
 
 export interface NotifyHistoryItem {
   id: number;

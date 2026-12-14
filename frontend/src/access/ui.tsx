@@ -2,6 +2,7 @@
 import { render, type ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { Icon, type IconName } from "../components/Icon";
+import { api } from "../api/client";
 import { onTokenRequest, type TokenRequest } from "../api/admin";
 
 export function Modal({ title, icon, onClose, children, wide = false, busy = false }: {
@@ -128,33 +129,50 @@ export function Toasts({ items, dismiss }: { items: ToastMsg[]; dismiss: (id: nu
   );
 }
 
-/** Answers requestAdminToken(): asks for SHS_ADMIN_TOKEN from backend\.env. */
+/** Answers requestAdminToken(): asks for SHS_ADMIN_TOKEN from backend\.env and exchanges it for an HttpOnly session cookie. */
 export function AdminTokenDialog() {
   const [req, setReq] = useState<TokenRequest | null>(null);
   const [value, setValue] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
   useEffect(() => onTokenRequest((r) => {
     setReq(r);
     setValue("");
+    setErr(null);
+    setBusy(false);
   }), []);
   if (!req) return null;
+  const submit = async (e: Event) => {
+    e.preventDefault();
+    const token = value.trim();
+    if (!token || busy) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      await api.adminLogin(token);
+      req.resolve(token);
+    } catch (ex) {
+      setErr((ex as Error).message || "The backend rejected that token. Check it and try again.");
+      setBusy(false);
+    }
+  };
   return (
-    <Modal title="Admin token required" icon="keyRound" onClose={() => req.resolve(null)}>
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (value.trim()) req.resolve(value.trim());
-        }}
-      >
-        {req.reason === "rejected" && <p class="am-error mb-10 rounded-8 px-10 py-6 text-12">The backend rejected that token. Check it and try again.</p>}
+    <Modal title="Admin sign-in required" icon="keyRound" onClose={() => req.resolve(null)} busy={busy}>
+      <form onSubmit={submit}>
+        {(err || req.reason === "rejected") && (
+          <p class="am-error mb-10 rounded-8 px-10 py-6 text-12">{err ?? "The backend rejected that token. Check it and try again."}</p>
+        )}
         <p class="mt-0 mb-12 text-12 leading-relaxed text-(color:--text-muted)">
-          This device needs the admin token (the laptop running the backend does not). Copy the value of <code>SHS_ADMIN_TOKEN</code> from
-          <code>backend\.env</code> on that laptop. It is kept only until you close this tab.
+          <b>Easiest option on a phone:</b> open <b>Settings &gt; More settings &gt; Admin &amp; Security</b> on your laptop, click <b>Pair phone (QR code)</b>, and scan it once. No token typing is needed.
+        </p>
+        <p class="mt-0 mb-12 text-12 leading-relaxed text-(color:--text-muted)">
+          Or paste <code>SHS_ADMIN_TOKEN</code> from <code>backend\.env</code> once here. This browser remembers your session securely with an HttpOnly cookie.
         </p>
         <label class="am-label" for="am-token">Admin token</label>
         <input id="am-token" type="password" autoComplete="off" spellcheck={false} class="am-input" value={value} onInput={(e) => setValue((e.target as HTMLInputElement).value)} />
         <div class="mt-16 flex justify-end gap-10">
-          <button type="button" class="am-btn" onClick={() => req.resolve(null)}>Cancel</button>
-          <button type="submit" class="am-btn am-btn-primary" disabled={!value.trim()}>Continue</button>
+          <button type="button" class="am-btn" disabled={busy} onClick={() => req.resolve(null)}>Cancel</button>
+          <button type="submit" class="am-btn am-btn-primary" disabled={!value.trim() || busy}>{busy ? "Signing in…" : "Continue"}</button>
         </div>
       </form>
     </Modal>

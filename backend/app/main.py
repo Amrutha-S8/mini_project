@@ -11,6 +11,7 @@ import logging
 import json
 import math
 import re
+import secrets
 import sqlite3
 import struct
 import threading
@@ -49,10 +50,12 @@ from .intel.routes import register as register_intel
 from .intel.service import IntelService
 from .events import EventLog
 from .notify import Notifier
+from .admin_auth import AdminSessions, COOKIE_NAME, SESSION_TTL_S, qr_data_url
 from .approvals import request_state, stuck_claims, ACTIONS, ApprovalError, ApprovalLinks
 from .providers import Transport, http_transport
 from .tunnel import QuickTunnel, backend_port
 from .whatsapp import ButtonBridge, CombinedWhatsApp, NoWhatsApp, WhatsAppBridge
+from .whatsapp_cloud import CLOUD_REF, WhatsAppCloudAPI
 from .prefs import (ALERT_LEVELS, COOLDOWN_MAX_S, COOLDOWN_MIN_S, FRAME_RATE_MAX, FRAME_RATE_MIN, AlertPrefs, CameraPrefs,
                     PrefsStore, mask_phone)
 from .schemas import (AccessSettingsUpdate, AlertPrefsUpdate, CameraPrefsUpdate, ApprovalAction, LockRequest, ManualUnlock, MemberCreate,
@@ -214,6 +217,7 @@ def create_app(
     clock: Callable[[], float] = time.time,
     background: bool = True,
     llm_factory: Optional[Callable[[Settings], tuple]] = None,
+    whatsapp_cloud=None,
 ) -> FastAPI:
     settings = settings or load_settings()
     restored = system_settings.apply_pending_restore(settings.db_path, settings.db_path.parent, SCHEMA_VERSION)  # before opening it
@@ -256,15 +260,22 @@ def create_app(
         whatsapp = WhatsAppBridge(settings.data_dir, node=settings.whatsapp_node, chrome=settings.whatsapp_chrome)
     else:
         whatsapp = NoWhatsApp()
-    # real APPROVE / DENY buttons (SHS_WHATSAPP_BUTTONS=1): a second, separate linked device; whatsapp-web.js stays the fallback
+    cloud_api = whatsapp_cloud
+    if cloud_api is None and settings.whatsapp_cloud_enabled:
+        cloud_api = WhatsAppCloudAPI(settings)
+    # Cloud API is preferred when enabled; otherwise preserve the existing separate Baileys button bridge.
     if button_bridge is not None:
         whatsapp = CombinedWhatsApp(whatsapp, button_bridge)
+    elif cloud_api is not None:
+        whatsapp = CombinedWhatsApp(whatsapp, cloud_api)
     elif settings.whatsapp_enabled and settings.whatsapp_buttons:
         whatsapp = CombinedWhatsApp(whatsapp, ButtonBridge(settings.data_dir, node=settings.whatsapp_node))
     # public https address for the approval links: a Cloudflare quick tunnel (SHS_TUNNEL=quick) unless SHS_PUBLIC_BASE_URL is set
     if tunnel is None and settings.tunnel == "quick" and not settings.public_base_url:
         tunnel = QuickTunnel(*backend_port())
     approvals = ApprovalLinks(db, settings.data_dir, clock=clock)
+    sessions = AdminSessions(settings.data_dir, clock=clock)
+    native_button_tests: dict[str, tuple[str, float]] = {}
     notifier = Notifier(settings, db, events, transport=notifier_transport, clock=clock, prefs=alert_prefs.get, recipient=homeowner,
                         whatsapp=whatsapp, approvals=approvals)
     events.add_listener(notifier.on_event)
@@ -378,7 +389,7 @@ def create_app(
             # linked before: reconnect in the background (WhatsApp Web takes a while to open)
             threading.Thread(target=whatsapp.start, name="whatsapp-start", daemon=True).start()
         try:
-            report_stuck_claims()
+            app.state.report_stuck_claims()
         except Exception:
             log.exception("could not check unfinished WhatsApp answers")
         notifier.start()
@@ -418,7 +429,9 @@ def create_app(
                 door.tick()
                 await run_in_threadpool(engine.expire_holds)
                 if hasattr(whatsapp, "replies"):
-                    await run_in_threadpool(process_button_replies)
+                    # Call the CORRECT button reply processor from app.state (not the simple local one)
+                    # The correct one properly handles ApprovalError exceptions and calls _button_reply
+                    await run_in_threadpool(app.state.process_button_replies)
                 await run_in_threadpool(visitors.tick)
                 await run_in_threadpool(intel.tick)
                 if time.time() - last_cleanup > 3600:  # snapshot retention also applies to a long-running backend
@@ -437,6 +450,8 @@ def create_app(
     app.state.intel = intel
     app.state.visitors = visitors
     app.state.whatsapp, app.state.approvals, app.state.tunnel = whatsapp, approvals, tunnel
+    app.state.sessions = sessions
+    app.state.whatsapp_cloud = cloud_api
     app.state.alert_prefs, app.state.camera_prefs = alert_prefs, camera_prefs
     app.add_middleware(
         CORSMiddleware, allow_origins=list(settings.allowed_origins), allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
@@ -487,6 +502,41 @@ def create_app(
             log.warning("too many wrong admin tokens from %s: refusing tokens from it for %.0f s", host, throttle.window)
             events.emit("system", "warning", f"Too many wrong admin tokens from {host}; further tries are refused for 5 minutes")
 
+    def _is_https(conn) -> bool:
+        """True for HTTPS/WSS requests, including requests arriving over a Cloudflare tunnel or HTTPS reverse proxy."""
+        if conn.url.scheme in ("https", "wss"):
+            return True
+        host = (conn.headers.get("host") or "").split(":")[0].lower()
+        proto = (conn.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        return _via_public_address(conn) and (proto == "https" or host.endswith(".trycloudflare.com"))
+
+    def _cookie_ok(conn, require_csrf: bool = False) -> bool:
+        """True when the request carries a valid signed HttpOnly admin session cookie (and passes CSRF checks on writes)."""
+        if not settings.admin_token:
+            return False
+        raw = conn.cookies.get(COOKIE_NAME)
+        if not sessions.verify_cookie(raw):
+            return False
+        if require_csrf:
+            if not origin_allowed(conn, conn.headers.get("origin")):
+                return False
+            if conn.headers.get("sec-fetch-site") == "cross-site":
+                return False
+        return True
+
+    def _set_session_cookie(resp: Response, request: Request) -> int:
+        value, max_age = sessions.mint_cookie()
+        resp.set_cookie(
+            COOKIE_NAME,
+            value,
+            max_age=max_age,
+            httponly=True,
+            samesite="lax",
+            secure=_is_https(request),
+            path="/",
+        )
+        return max_age
+
     def origin_allowed(conn, origin: Optional[str]) -> bool:
         """SHS_ALLOWED_ORIGINS, or the backend's own address (the page it served itself, on whatever port or scheme).
 
@@ -497,7 +547,7 @@ def create_app(
         if origin is None or origin in settings.allowed_origins:
             return True
         host = conn.headers.get("host")
-        scheme = {"ws": "http", "wss": "https"}.get(conn.url.scheme, conn.url.scheme)
+        scheme = "https" if _is_https(conn) else {"ws": "http", "wss": "https"}.get(conn.url.scheme, conn.url.scheme)
         return bool(host) and origin == f"{scheme}://{host}"
 
     def local_changes_ok(conn) -> bool:
@@ -517,7 +567,7 @@ def create_app(
     def require_admin(request: Request):
         if local_changes_ok(request):  # this laptop: no token needed (a stale or wrong token in the tab is ignored)
             if request.method != "GET":
-                who = "admin" if _token_ok(request.headers.get("authorization")) else "local"
+                who = "admin" if _token_ok(request.headers.get("authorization")) else ("paired" if _cookie_ok(request, require_csrf=True) else "local")
                 audit(db, f"{who}@{_client(request)}", f"{request.method} {request.url.path}", clock=clock)
             return
         if not settings.admin_token:
@@ -525,25 +575,31 @@ def create_app(
         host, header = _client(request), request.headers.get("authorization")
         if throttle.blocked(host):
             raise HTTPException(429, "too many wrong admin tokens; try again in a few minutes")
-        if not _token_ok(header):
+        by_token = _token_ok(header)
+        by_cookie = (not by_token) and _cookie_ok(request, require_csrf=request.method != "GET")
+        if not (by_token or by_cookie):
             if header:  # a token was presented and it was wrong (a missing token is the normal "ask for it" case)
                 _bad_token(host)
             raise HTTPException(401, "admin token required", headers={"WWW-Authenticate": "Bearer"})
         if request.method != "GET":  # audit trail of every authorised admin change (no bodies, no tokens)
-            audit(db, f"admin@{host}", f"{request.method} {request.url.path}", clock=clock)
+            actor = "admin" if by_token else "paired"
+            audit(db, f"{actor}@{host}", f"{request.method} {request.url.path}", clock=clock)
 
     def require_admin_token(request: Request):
-        """The admin token, always: also on this laptop (a visitor decision must not come from any local program or page)."""
+        """Admin authentication always required, even on this laptop: Bearer SHS_ADMIN_TOKEN or a paired HttpOnly session cookie."""
         if not settings.admin_token:
             raise HTTPException(503, "visitor approval needs SHS_ADMIN_TOKEN in backend/.env")
         host, header = _client(request), request.headers.get("authorization")
         if throttle.blocked(host):
             raise HTTPException(429, "too many wrong admin tokens; try again in a few minutes")
-        if not _token_ok(header):
+        by_token = _token_ok(header)
+        by_cookie = (not by_token) and _cookie_ok(request, require_csrf=True)
+        if not (by_token or by_cookie):
             if header:
                 _bad_token(host)
             raise HTTPException(401, "admin token required", headers={"WWW-Authenticate": "Bearer"})
-        audit(db, f"admin@{host}", f"{request.method} {request.url.path.rsplit('/', 1)[0]}/<link>", clock=clock)  # never the token itself
+        actor = "admin" if by_token else "paired"
+        audit(db, f"{actor}@{host}", f"{request.method} {request.url.path.rsplit('/', 1)[0]}/<link>", clock=clock)  # never the token itself
 
     public_host = urlparse(settings.public_base_url).hostname if settings.public_base_url else None
 
@@ -557,9 +613,9 @@ def create_app(
         return any(conn.headers.get(h) for h in ("x-forwarded-for", "forwarded", "cf-connecting-ip", "x-real-ip", "true-client-ip"))
 
     def require_reader(request: Request):
-        """Read access: same-machine clients, or anyone presenting the admin token."""
+        """Read access: same-machine clients, anyone presenting the admin token, or a paired HttpOnly session cookie."""
         local = _loopback(request.client.host if request.client else None) and not _via_public_address(request)
-        if local or _token_ok(request.headers.get("authorization")):
+        if local or _token_ok(request.headers.get("authorization")) or _cookie_ok(request, require_csrf=False):
             return
         raise HTTPException(401, "token required for remote clients")
 
@@ -568,6 +624,8 @@ def create_app(
             return False  # blocks cross-site WebSocket hijacking from other web pages
         host = ws.client.host if ws.client else None
         if _loopback(host) and not _via_public_address(ws):
+            return True
+        if _cookie_ok(ws, require_csrf=False):
             return True
         token = ws.query_params.get("token")
         if not token or throttle.blocked(_client(ws)):
@@ -590,10 +648,12 @@ def create_app(
         # problem "backend offline"
         local = _loopback(request.client.host if request.client else None) and not _via_public_address(request)
         analyzer, reason = vision()
+        paired = _cookie_ok(request, require_csrf=False)
         return {"ok": True, "version": API_VERSION, "time": clock(), "database": database,
                 "token_for_reading": not settings.loopback_trusted, "token_for_changes": not local_changes_ok(request),
                 # can THIS client read? False = it needs (or sent a wrong) admin token: an authentication problem, not offline
-                "read_ok": local or _token_ok(request.headers.get("authorization")),
+                "read_ok": local or _token_ok(request.headers.get("authorization")) or paired,
+                "paired": paired,
                 # dependent service, reported without making the backend "offline"; no paths or secrets
                 "recognition": {"ready": analyzer is not None, "reason": reason if analyzer is None else None}}
 
@@ -1723,10 +1783,47 @@ def create_app(
     def _whatsapp_view() -> dict:
         st = whatsapp.status()
         me = st.get("me") or None
+        buttons = st.get("buttons") or {}
+        button_number = re.sub(r"\D", "", str(buttons.get("me") or "").split("@")[0].split(":")[0])
+        recipient_number = re.sub(r"\D", "", homeowner()["phone"] or "")
+        native_enabled = settings.whatsapp_buttons or settings.whatsapp_cloud_enabled
         return {"state": st.get("state"), "qr": st.get("qr") if st.get("state") == "qr" else None,
                 # the linked account's number, partly hidden (it is shown to the administrator only)
                 "linked_number": mask_phone("+" + str(me)) if me else None, "error": st.get("error"), "since": st.get("since"),
-                "session": bool(st.get("session")), "test_double": bool(st.get("test_double")), "enabled": settings.whatsapp_enabled}
+                "session": bool(st.get("session")), "test_double": bool(st.get("test_double")), "enabled": settings.whatsapp_enabled,
+                "native_buttons": {
+                    "enabled": native_enabled,
+                    "provider": buttons.get("provider") or ("meta_cloud_api" if settings.whatsapp_cloud_enabled else "baileys"),
+                    "state": buttons.get("state") or ("off" if not native_enabled else "starting"),
+                    "qr": buttons.get("qr") if buttons.get("state") == "qr" else None,
+                    "linked_number": mask_phone("+" + str(buttons.get("me"))) if buttons.get("me") else None,
+                    "recipient_is_linked_account": bool(button_number and button_number == recipient_number),
+                    "error": buttons.get("error"),
+                    "note": buttons.get("note"),
+                    "session": bool(buttons.get("session")),
+                    "test_double": bool(buttons.get("test_double")),
+                }}
+
+    def _last_button_event() -> dict | None:
+        row = db.one("SELECT created_at, message, decision_id, data_json FROM events "
+                     "WHERE data_json LIKE '%whatsapp_button_accepted%' "
+                     "OR data_json LIKE '%whatsapp_button_refused%' "
+                     "OR data_json LIKE '%whatsapp_button_failed%' "
+                     "OR data_json LIKE '%whatsapp_button_test_reply%' "
+                     "ORDER BY id DESC LIMIT 1")
+        if not row:
+            return None
+        try:
+            d = json.loads(row["data_json"] or "{}")
+        except ValueError:
+            d = {}
+        return {
+            "created_at": row["created_at"],
+            "kind": d.get("kind") or "",
+            "action": d.get("action"),
+            "hold_id": d.get("hold_id") or row["decision_id"],
+            "message": row["message"],
+        }
 
     def _notify_view() -> dict:
         s = settings
@@ -1741,6 +1838,7 @@ def create_app(
             "hold_timeout_s": s.policy.hold_timeout_s,
             "persisted_to": ".env" if s.env_file else None,
             "latest_error": notifier.latest_error(), "last_delivery": notifier.last_delivery(),
+            "last_button_event": _last_button_event(),
         }
 
     @app.get("/api/notifications/config", dependencies=[Depends(require_admin)])
@@ -1811,6 +1909,72 @@ def create_app(
     def whatsapp_state():
         return _whatsapp_view()
 
+    @app.post("/api/notifications/whatsapp/native-test", dependencies=[Depends(require_admin)])
+    def whatsapp_native_test(body: Optional[dict] = None):
+        """Send a non-actionable quick-reply test to the configured administrator."""
+        buttons = getattr(whatsapp, "buttons", None)
+        if not (settings.whatsapp_buttons or settings.whatsapp_cloud_enabled) or buttons is None:
+            raise HTTPException(409, "native WhatsApp buttons are disabled or unavailable")
+        if not buttons.ready():
+            raise HTTPException(503, "the configured WhatsApp button provider is not ready")
+        phone = homeowner()["phone"]
+        if not phone:
+            raise HTTPException(409, "configure the administrator WhatsApp number first")
+
+        payload = body if isinstance(body, dict) else {}
+        render_mode = payload.get("mode") if payload.get("mode") in ("direct", "md", "view_once") else None
+        with_photo = bool(payload.get("with_photo"))
+
+        now = clock()
+        for token, (_, expiry) in list(native_button_tests.items()):
+            if expiry < now:
+                native_button_tests.pop(token, None)
+        nonce = secrets.token_urlsafe(12)
+        approve_id, deny_id = f"shs-test.{nonce}.approve", f"shs-test.{nonce}.deny"
+        native_button_tests[approve_id] = ("approve", now + 300)
+        native_button_tests[deny_id] = ("deny", now + 300)
+        tag = f" ({render_mode})" if render_mode else ""
+        text = (f"SMART HOME SECURITY — BUTTON TEST{tag}\n\n"
+                "This is not a visitor request. Tapping either button only tests WhatsApp replies; "
+                "it cannot approve access or operate the door.")
+        image = None
+        if with_photo or getattr(buttons, "provider", None) == "meta_cloud_api":
+            snaps = sorted(settings.snapshots_dir.glob("*.jpg"), key=lambda p: p.stat().st_mtime, reverse=True) if (with_photo and settings.snapshots_dir.is_dir()) else []
+            if snaps:
+                image = snaps[0].read_bytes()
+            else:
+                import cv2
+                import numpy as np
+
+                canvas = np.full((480, 640, 3), 245, dtype=np.uint8)
+                cv2.putText(canvas, "TEST ONLY", (115, 210), cv2.FONT_HERSHEY_SIMPLEX, 1.8, (30, 30, 30), 4, cv2.LINE_AA)
+                cv2.putText(canvas, "NO VISITOR", (150, 275), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (30, 30, 30), 3, cv2.LINE_AA)
+                ok, encoded = cv2.imencode(".jpg", canvas, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                if not ok:
+                    raise HTTPException(500, "could not create the harmless Cloud API test image")
+                image = encoded.tobytes()
+        template_data = {
+            "subject": "BUTTON TEST ONLY — no visitor detected.",
+            "request_id": "TEST",
+            "date_line": f"Test date and time: {time.strftime('%d %b %Y, %H:%M:%S', time.localtime(now))}",
+            "status": "TEST ONLY — these buttons cannot approve access or operate the door.",
+        }
+        btn_payload = {"approve": approve_id, "deny": deny_id, "template_data": template_data}
+        if render_mode:
+            btn_payload["render_mode"] = render_mode
+        result = whatsapp.send(phone, text, image, buttons=btn_payload)
+        if not result.ok:
+            native_button_tests.pop(approve_id, None)
+            native_button_tests.pop(deny_id, None)
+            raise HTTPException(502, f"native WhatsApp test was not submitted: {result.error or 'unknown error'}")
+        return {
+            "status": "submitted",
+            "reference": result.ref,
+            "buttons_requested": True,
+            "door": door.snapshot()["state"],
+            "note": "submission does not confirm delivery or button rendering",
+        }
+
     @app.post("/api/notifications/whatsapp/connect", dependencies=[Depends(require_admin)])
     async def whatsapp_connect():
         """Start WhatsApp Web; when no session is saved it shows a QR code to scan (WhatsApp > Linked devices > Link a device)."""
@@ -1837,6 +2001,28 @@ def create_app(
                     data={"key": "whatsapp", "action": "disconnect"})
         return _whatsapp_view()
 
+    @app.post("/api/notifications/whatsapp/buttons/reconnect", dependencies=[Depends(require_admin)])
+    async def whatsapp_buttons_reconnect():
+        """Restart the native APPROVE / DENY buttons bridge with its saved session."""
+        if not (settings.whatsapp_enabled and settings.whatsapp_buttons):
+            raise HTTPException(409, "WhatsApp native buttons are turned off (SHS_WHATSAPP_BUTTONS=0)")
+        if hasattr(whatsapp, "restart_buttons"):
+            await run_in_threadpool(whatsapp.restart_buttons)
+        events.emit("settings", "info", "WhatsApp native buttons bridge: reconnecting",
+                    data={"key": "whatsapp_buttons", "action": "reconnect"})
+        return _whatsapp_view()
+
+    @app.post("/api/notifications/whatsapp/buttons/disconnect", dependencies=[Depends(require_admin)])
+    async def whatsapp_buttons_disconnect():
+        """Unlink the native APPROVE / DENY buttons session and generate a fresh QR code."""
+        if not (settings.whatsapp_enabled and settings.whatsapp_buttons):
+            raise HTTPException(409, "WhatsApp native buttons are turned off (SHS_WHATSAPP_BUTTONS=0)")
+        if hasattr(whatsapp, "logout_buttons"):
+            await run_in_threadpool(whatsapp.logout_buttons)
+        events.emit("settings", "warning", "WhatsApp native buttons device disconnected and reset for QR re-link",
+                    data={"key": "whatsapp_buttons", "action": "disconnect"})
+        return _whatsapp_view()
+
     @app.post("/api/notifications/test", dependencies=[Depends(require_admin)])
     def notification_test(channel: Optional[str] = Query(None, pattern="^(whatsapp|sms)$")):
         """Send test: one message on each chosen channel (or `channel`). Reports only what the provider confirmed."""
@@ -1846,8 +2032,73 @@ def create_app(
     def notification_history(limit: int = Query(30, ge=1, le=200)):
         return {"items": notifier.history(limit), "latest_error": notifier.latest_error()}
 
-    # ---- approval links (from the WhatsApp alert). The link only opens this page; the administrator token is still
-    # required (require_admin), and AccessEngine makes the decision exactly as for Live Monitoring's Approve / Reject.
+    # ---- admin session cookie & one-time phone pairing (never exposes SHS_ADMIN_TOKEN in URLs or frontend code)
+    @app.post("/api/admin/login")
+    def admin_login(request: Request, body: Optional[dict] = None):
+        """Exchange SHS_ADMIN_TOKEN for a signed 30-day HttpOnly session cookie (remembered across WhatsApp tabs)."""
+        if not settings.admin_token:
+            raise HTTPException(503, "mobile sign-in needs SHS_ADMIN_TOKEN in backend/.env")
+        if not origin_allowed(request, request.headers.get("origin")) or request.headers.get("sec-fetch-site") == "cross-site":
+            raise HTTPException(403, "cross-site sign-in is not allowed")
+        host = _client(request)
+        if throttle.blocked(host):
+            raise HTTPException(429, "too many wrong admin tokens; try again in a few minutes")
+        raw_token = body.get("token") if isinstance(body, dict) else None
+        if not isinstance(raw_token, str) or not raw_token.strip():
+            raise HTTPException(401, "admin token required", headers={"WWW-Authenticate": "Bearer"})
+        if not _token_ok("Bearer " + raw_token.strip()):
+            _bad_token(host)
+            raise HTTPException(401, "admin token rejected", headers={"WWW-Authenticate": "Bearer"})
+        resp = JSONResponse({"ok": True, "expires_in_s": SESSION_TTL_S})
+        _set_session_cookie(resp, request)
+        audit(db, f"admin@{host}", "POST /api/admin/login (session cookie set)", clock=clock)
+        return resp
+
+    @app.post("/api/admin/logout", dependencies=[Depends(require_admin)])
+    def admin_logout(request: Request):
+        """Clear the paired HttpOnly admin session cookie on this device."""
+        resp = JSONResponse({"ok": True})
+        resp.delete_cookie(COOKIE_NAME, path="/", httponly=True, samesite="lax", secure=_is_https(request))
+        return resp
+
+    @app.post("/api/admin/pair-code", dependencies=[Depends(require_admin)])
+    def admin_pair_code(request: Request):
+        """Create a 5-minute, single-use phone pairing QR code (never contains SHS_ADMIN_TOKEN)."""
+        if not settings.admin_token:
+            raise HTTPException(503, "phone pairing needs SHS_ADMIN_TOKEN in backend/.env")
+        pub = public_url()
+        if pub:
+            base = pub.rstrip("/")
+        else:
+            host_hdr = request.headers.get("host") or f"127.0.0.1:{backend_port()[0]}"
+            scheme = "https" if _is_https(request) else "http"
+            base = f"{scheme}://{host_hdr}"
+        code, expires_in_s = sessions.issue_pair_code()
+        url = f"{base}/#/pair/{code}"
+        qr = qr_data_url(url, node=settings.whatsapp_node)
+        audit(db, f"admin@{_client(request)}", "POST /api/admin/pair-code (code hash stored)", clock=clock)
+        return {"url": url, "qr": qr, "expires_in_s": expires_in_s, "public": bool(pub)}
+
+    @app.post("/api/admin/pair/{code}")
+    def admin_pair_redeem(request: Request, code: str = Path(max_length=128)):
+        """Redeem a single-use pairing code into a 30-day HttpOnly admin session cookie (POST only, never on GET)."""
+        if not settings.admin_token:
+            raise HTTPException(503, "phone pairing needs SHS_ADMIN_TOKEN in backend/.env")
+        if not origin_allowed(request, request.headers.get("origin")) or request.headers.get("sec-fetch-site") == "cross-site":
+            raise HTTPException(403, "cross-site pairing is not allowed")
+        host = _client(request)
+        if throttle.blocked(host):
+            raise HTTPException(429, "too many invalid pairing attempts; try again in a few minutes")
+        if not sessions.consume_pair_code(code):
+            _bad_token(host)
+            raise HTTPException(401, "This pairing link is invalid, expired, or was already used.")
+        resp = JSONResponse({"paired": True, "expires_in_s": SESSION_TTL_S})
+        _set_session_cookie(resp, request)
+        audit(db, f"paired@{host}", "POST /api/admin/pair/<code-redeemed>", clock=clock)
+        return resp
+
+    # ---- approval links (from the WhatsApp alert). The link only opens this page; administrator auth is still
+    # required (require_admin / require_admin_token via Bearer token or paired HttpOnly cookie), and AccessEngine decides.
     def _approval(token: str) -> tuple[dict, dict]:
         try:
             link = approvals.check(token)
@@ -1868,9 +2119,12 @@ def create_app(
         final = db.one("SELECT outcome, actor, created_at FROM access_decisions WHERE parent_id = ? ORDER BY id DESC LIMIT 1", (hold["id"],))
         if state == "pending" and remaining <= 0:
             state = "expired"
-        return {"hold_id": hold["id"], "created_at": hold["created_at"], "camera_id": hold["camera_id"], "visitor": "Unknown",
+        ev = _hold_event(hold["id"])
+        visitor_label = f"{hold['member_name']} (uncertain match)" if hold["member_name"] else "Unknown"
+        return {"hold_id": hold["id"], "created_at": hold["created_at"], "camera_id": hold["camera_id"], "visitor": visitor_label,
                 "state": state, "remaining_s": round(remaining), "timeout_s": settings.policy.hold_timeout_s,
-                "result": dict(final) if final else None, "has_photo": True, "door": door.snapshot(), "action": action}
+                "result": dict(final) if final else None, "has_photo": bool(ev and notifier.visitor_photo(ev)), "door": door.snapshot(),
+                "action": action}
 
     @app.get("/api/approvals/{token}", dependencies=[Depends(require_admin)])
     def approval_get(token: str = Path(max_length=200)):
@@ -1950,6 +2204,18 @@ def create_app(
         admin = re.sub(r"\D", "", homeowner()["phone"] or "")
         who = f"••••{sender[-4:]}" if sender else "unknown sender"
         token = str(r.get("button_id") or "")[:200]
+        native_test = native_button_tests.get(token)
+        if native_test and sender and sender == admin:
+            native_button_tests.pop(token, None)
+            action, expiry = native_test
+            if clock() > expiry:
+                events.emit("security_alert", "warning", "Native WhatsApp test button reply expired",
+                            data={"kind": "whatsapp_button_test_reply", "action": action, "expired": True})
+                return {"accepted": False, "test": True, "action": action, "reason": "test expired"}
+            events.emit("system", "info", f"Native WhatsApp test {action.upper()} button reply received",
+                        data={"kind": "whatsapp_button_test_reply", "action": action})
+            audit(db, f"whatsapp:{who}", "WhatsApp native button test", outcome="ok", detail=f"{action} test reply received", clock=clock)
+            return {"accepted": False, "test": True, "action": action}
         parsed = ApprovalLinks.parse(token)
         hold_id = parsed[0] if parsed else None
 
@@ -2013,6 +2279,60 @@ def create_app(
         return out
 
     app.state.process_button_replies = process_button_replies
+
+    @app.get("/api/notifications/whatsapp/cloud/webhook")
+    def whatsapp_cloud_verify(request: Request):
+        if not settings.whatsapp_cloud_enabled or cloud_api is None:
+            raise HTTPException(404, "WhatsApp Cloud API is disabled")
+        query = request.query_params
+        challenge = query.get("hub.challenge", "")
+        if query.get("hub.mode") != "subscribe" or not cloud_api.verify_token(query.get("hub.verify_token")) or len(challenge) > 256:
+            raise HTTPException(403, "WhatsApp webhook verification failed")
+        return Response(content=challenge, media_type="text/plain")
+
+    @app.post("/api/notifications/whatsapp/cloud/webhook")
+    async def whatsapp_cloud_webhook(request: Request):
+        if not settings.whatsapp_cloud_enabled or cloud_api is None:
+            raise HTTPException(404, "WhatsApp Cloud API is disabled")
+        raw = await request.body()
+        if not cloud_api.verify_signature(raw, request.headers.get("X-Hub-Signature-256")):
+            raise HTTPException(403, "invalid WhatsApp webhook signature")
+        try:
+            payload = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise HTTPException(400, "invalid WhatsApp webhook JSON")
+        if not isinstance(payload, dict) or payload.get("object") != "whatsapp_business_account":
+            return {"status": "ignored"}
+
+        for entry in payload.get("entry") or []:
+            for change in (entry.get("changes") or []) if isinstance(entry, dict) else []:
+                value = change.get("value") if isinstance(change, dict) else None
+                if not isinstance(value, dict):
+                    continue
+                metadata = value.get("metadata") or {}
+                if not isinstance(metadata, dict):
+                    continue
+                if str(metadata.get("phone_number_id") or "") != str(settings.whatsapp_cloud_phone_number_id or ""):
+                    continue
+                for item in value.get("statuses") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    message_id, status = item.get("id"), item.get("status")
+                    if isinstance(message_id, str) and isinstance(status, str):
+                        cloud_api.record_status(message_id, status)
+                        notifier.whatsapp_cloud_status(CLOUD_REF + message_id, status)
+                for message in value.get("messages") or []:
+                    if not isinstance(message, dict):
+                        continue
+                    reply = message.get("button") or {}
+                    token = reply.get("payload") if message.get("type") == "button" and isinstance(reply, dict) else None
+                    if not token and message.get("type") == "interactive":
+                        interactive = message.get("interactive") or {}
+                        button_reply = interactive.get("button_reply") if isinstance(interactive, dict) else None
+                        token = button_reply.get("id") if isinstance(button_reply, dict) else None
+                    if isinstance(token, str):
+                        _button_reply({"sender": message.get("from"), "button_id": token})
+        return {"status": "ok"}
 
     @app.post("/api/approvals/{token}", dependencies=[Depends(require_admin_token)])
     def approval_decide(body: ApprovalAction, request: Request, token: str = Path(max_length=200)):

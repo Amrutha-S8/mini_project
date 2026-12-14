@@ -24,7 +24,7 @@ import urllib.request
 from typing import Callable
 
 TEXTBEE_BASE_URL = "https://api.textbee.dev/api/v1"
-SMS_MAX = 600  # long alerts are cut (several SMS parts at most)
+SMS_MAX = 800  # long alerts are cut (several SMS parts at most; keeps approval URLs intact)
 
 # transport(method, url, json body or None, headers) -> (HTTP status, response text). Tests pass a fake.
 Transport = Callable[[str, str, "dict | None", dict], tuple[int, str]]
@@ -166,27 +166,42 @@ def sms_status(transport: Transport, s, batch_id: str) -> tuple[str | None, str 
 def check_devices(transport: Transport, s) -> dict:
     """Settings > Check TextBee: is the key accepted, and is the phone registered (and, when TextBee says, enabled)?"""
     if not s.textbee_api_key:
-        return {"ok": False, "detail": "TextBee API key missing"}
+        return {"ok": False, "status": "DISCONNECTED", "detail": "TextBee API key missing"}
     try:
         status, raw = transport("GET", f"{_base(s)}/gateway/devices", None, _headers(s))
     except Exception as e:
-        return {"ok": False, "detail": "TextBee could not be reached (" + ("no internet connection" if _never_reached(e) else type(getattr(e, "reason", e)).__name__) + ")"}
+        return {"ok": False, "status": "ERROR", "detail": "TextBee could not be reached (" + ("no internet connection" if _never_reached(e) else type(getattr(e, "reason", e)).__name__) + ")"}
     info = _json(raw)
     if not 200 <= status < 300:
-        return {"ok": False, "detail": explain_textbee(status, _message(info, raw), s.textbee_device_id)}
+        return {"ok": False, "status": "ERROR", "detail": explain_textbee(status, _message(info, raw), s.textbee_device_id)}
     data = info.get("data", info) if isinstance(info, dict) else info
     devices = [d for d in (data if isinstance(data, list) else []) if isinstance(d, dict)]
     if not devices:
-        return {"ok": False, "devices": 0, "detail": "The API key works, but no Android phone is registered: sign in to the TextBee app on the phone"}
+        return {"ok": False, "status": "ERROR", "devices": 0, "device_list": [],
+                "detail": "The API key works, but no Android phone is registered: sign in to the TextBee app on the phone"}
+    device_list = []
+    for d in devices[:10]:
+        dname = " ".join(str(x) for x in (d.get("brand"), d.get("model")) if x) or d.get("name") or "Android phone"
+        dseen = next((d[k] for k in ("lastHeartbeat", "heartbeatAt", "lastSeen", "updatedAt") if d.get(k)), None)
+        did = str(d.get("_id") or d.get("id") or "")
+        device_list.append({
+            "name": str(dname)[:60],
+            "enabled": d.get("enabled"),
+            "id_tail": did[-4:] if len(did) >= 4 else None,
+            "last_seen": str(dseen)[:40] if dseen else None,
+        })
     pick = devices[0]
     if s.textbee_device_id:
         pick = next((d for d in devices if s.textbee_device_id in (str(d.get("_id")), str(d.get("id")))), None)
         if pick is None:
-            return {"ok": False, "devices": len(devices), "detail": "The API key works, but TEXTBEE_DEVICE_ID is not one of your registered phones"}
+            return {"ok": False, "status": "ERROR", "devices": len(devices), "device_list": device_list,
+                    "detail": "The API key works, but TEXTBEE_DEVICE_ID is not one of your registered phones"}
     enabled = pick.get("enabled")
     seen = next((pick[k] for k in ("lastHeartbeat", "heartbeatAt", "lastSeen", "updatedAt") if pick.get(k)), None)
     name = " ".join(str(x) for x in (pick.get("brand"), pick.get("model")) if x) or pick.get("name") or "Android phone"
-    out = {"ok": enabled is not False, "devices": len(devices), "device": str(name)[:60], "enabled": enabled, "last_seen": str(seen)[:40] if seen else None}
+    ok = enabled is not False
+    out = {"ok": ok, "status": "CONNECTED" if ok else "ERROR", "devices": len(devices), "device_list": device_list,
+           "device": str(name)[:60], "enabled": enabled, "last_seen": str(seen)[:40] if seen else None}
     out["detail"] = (f"Connected: {out['device']}" + (f", last seen {out['last_seen']}" if out["last_seen"] else "")
-                     if out["ok"] else f"{out['device']} is disabled in TextBee: enable it in the TextBee app")
+                     if ok else f"{out['device']} is disabled in TextBee: enable it in the TextBee app")
     return out

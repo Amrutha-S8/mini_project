@@ -31,12 +31,15 @@ class QuickTunnel:
         self.problem: str | None = None
         self.proc: subprocess.Popen | None = None
         self._ready = threading.Event()
+        self._stopping = False
+        self._restarts = 0
 
     def installed(self) -> bool:
         return shutil.which(self.binary) is not None or os.path.isfile(self.binary)
 
     def start(self) -> None:
-        if self.proc is not None:
+        self._stopping = False
+        if self.proc is not None and self.proc.poll() is None:
             return
         if not self.installed():
             self.problem = ("cloudflared is not installed: on Windows run  winget install --id Cloudflare.cloudflared  then restart "
@@ -65,14 +68,24 @@ class QuickTunnel:
         code = proc.wait()
         if self.proc is proc:
             self.url = None
-            self.problem = f"the Cloudflare tunnel stopped (exit code {code}); restart the backend for a new address"
+            if self._stopping:
+                return
+            self._restarts += 1
+            delay = min(30.0, 3.0 * (2 ** min(self._restarts - 1, 3)))
+            self.problem = f"the Cloudflare tunnel stopped (exit code {code}); restarting in {delay:.0f} s"
             log.warning("tunnel: %s", self.problem)
+            self._ready.clear()
+            self.proc = None
+            timer = threading.Timer(delay, self.start)
+            timer.daemon = True
+            timer.start()
 
     def wait(self, timeout: float = 20.0) -> str | None:
         self._ready.wait(timeout)
         return self.url
 
     def stop(self) -> None:
+        self._stopping = True
         p, self.proc = self.proc, None
         if p and p.poll() is None:
             p.terminate()

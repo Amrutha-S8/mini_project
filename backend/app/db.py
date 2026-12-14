@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS members (
@@ -84,6 +84,21 @@ CREATE TABLE IF NOT EXISTS notifications (
   detail TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_notifications_time ON notifications(created_at);
+CREATE TABLE IF NOT EXISTS button_responses (
+  id INTEGER PRIMARY KEY,
+  created_at REAL NOT NULL,
+  request_id INTEGER,
+  button_id TEXT NOT NULL,
+  action TEXT NOT NULL,
+  admin_jid TEXT,
+  button_signature TEXT,
+  whatsapp_message_timestamp INTEGER,
+  validation_status TEXT NOT NULL,
+  validation_detail TEXT,
+  access_decision_id INTEGER
+);
+CREATE INDEX IF NOT EXISTS ix_button_responses_request ON button_responses(request_id);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_button_responses_id ON button_responses(button_id);
 CREATE TABLE IF NOT EXISTS door_state_log (
   id INTEGER PRIMARY KEY,
   created_at REAL NOT NULL,
@@ -180,7 +195,13 @@ CREATE TABLE IF NOT EXISTS notification_jobs (
   channel TEXT,                       -- 'whatsapp' (linked device) or 'sms' (TextBee, an Android phone)
   sid TEXT,                           -- provider reference: WhatsApp message id / TextBee smsBatchId (for the delivery status)
   tried TEXT NOT NULL DEFAULT '',     -- channels tried for this job
-  last_error TEXT
+  last_error TEXT,
+  short TEXT,                         -- short title of the alert
+  provider_state TEXT,                -- what the provider reported: 'sent' (WhatsApp server) / 'read'
+  provider TEXT,                      -- which service took the message ('whatsapp', 'textbee')
+  checked_at REAL,                    -- when delivery status was last asked (TextBee polling)
+  approve_id TEXT,                    -- signed approval token (created at job enqueue time, not send time)
+  deny_id TEXT                        -- signed denial token (created at job enqueue time, not send time)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_jobs_dedupe ON notification_jobs(dedupe) WHERE dedupe IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ix_jobs_state ON notification_jobs(state, next_at);
@@ -326,6 +347,11 @@ class Database:
             self._conn.execute("ALTER TABLE notification_jobs ADD COLUMN provider TEXT")
         if "checked_at" not in have:
             self._conn.execute("ALTER TABLE notification_jobs ADD COLUMN checked_at REAL")
+        # Approval button tokens: stored at job creation time (not later) so tokens persist even if HOLD expires
+        if "approve_id" not in have:
+            self._conn.execute("ALTER TABLE notification_jobs ADD COLUMN approve_id TEXT")
+        if "deny_id" not in have:
+            self._conn.execute("ALTER TABLE notification_jobs ADD COLUMN deny_id TEXT")
         # left from the removed one-time-code SMS (unused; kept so older databases keep their columns)
         have = {r["name"] for r in self._conn.execute("PRAGMA table_info(visitor_requests)").fetchall()}
         for col in ("otp_sid", "otp_delivery"):

@@ -390,7 +390,7 @@ def test_internet_back_whatsapp_first_wins(settings, clock):
 
 
 def test_retry_backoff_and_give_up_after_a_day(settings, clock):
-    assert [retry_delay(a) for a in range(8)] == [30, 60, 120, 300, 600, 900, 900, 900]
+    assert [retry_delay(a) for a in range(8)] == [5, 10, 30, 60, 120, 300, 600, 900]
     t = FakeTextBee()
     t.offline = True
     db, ev, n = make(settings, clock, sms=t)
@@ -652,3 +652,41 @@ def test_msg91_email_and_meta_cloud_api_are_gone():
     fields = set(Settings.__dataclass_fields__)
     assert not {f for f in fields if f.startswith(("smtp_", "msg91_"))} and "homeowner_email" not in fields
     assert {"textbee_enabled", "textbee_api_key", "textbee_device_id"} <= fields
+
+
+def test_uncertain_member_hold_in_one_number_mode_sends_photo_and_approval_links(settings, clock):
+    wa = FakeWhatsApp()
+    db, ev, n = make(settings, clock, wa=wa, whatsapp=True, method="none")
+    member = db.create_member("Amrutha S", "family", None)
+    with db.tx() as c:
+        hold = c.execute(
+            "INSERT INTO access_decisions (created_at, outcome, kind, reason, member_id, member_name, camera_id, track_id, "
+            "hold_state, actor) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (clock(), "HOLD", "AUTO", "recognition uncertain", member["id"], member["name"], "front-door", 7, "pending", "access-engine"),
+        ).lastrowid
+    settings.snapshots_dir.mkdir(parents=True, exist_ok=True)
+    snap_name = f"unknown-{hold}.jpg"
+    (settings.snapshots_dir / snap_name).write_bytes(PHOTO)
+    ev.emit("recognition_uncertain", "warning", "Recognition uncertain", camera_id="front-door",
+            data={"track_id": 7}, snapshot=snap_name)
+    ev.emit("access_decision", "warning", "HOLD: recognition uncertain", camera_id="front-door", decision_id=hold,
+            data={"id": hold, "outcome": "HOLD", "kind": "AUTO", "member_id": 1, "member_name": "Amrutha S",
+                  "guest_id": None, "track_id": 7, "camera_id": "front-door"})
+    n.drain()
+    assert len(wa.sent) == 1
+    msg = wa.sent[0]
+    assert msg["image"] == PHOTO
+    for snippet in ("HOME ACCESS REQUEST", "Amrutha S", f"Request ID: #{hold}", "WAITING FOR ADMIN APPROVAL", "APPROVE ACCESS:", "REJECT ACCESS:"):
+        assert snippet in msg["text"]
+
+
+def test_expired_pending_hold_job_reports_expired_in_history(settings, clock):
+    wa = FakeWhatsApp(state="disconnected")
+    wa.has_session = True
+    db, ev, n = make(settings, clock, wa=wa, whatsapp=True, method="none")
+    e = visitor(db, ev, clock, settings=settings)
+    n.drain()
+    expire(db, e["decision_id"])
+    item = n.history()[0]
+    assert item["status"] == "expired" and "Expired" in item["label"]
+

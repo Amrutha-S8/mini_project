@@ -115,6 +115,15 @@ class Settings:
     # visitor alerts with real APPROVE / DENY buttons through a SEPARATE linked device (Baileys, backend/baileys_bridge).
     # UNOFFICIAL and off by default; whatsapp-web.js with the signed links stays the fallback.
     whatsapp_buttons: bool = False
+    # Official WhatsApp Business Cloud API for image-header approval templates and signed quick replies.
+    whatsapp_cloud_enabled: bool = False
+    whatsapp_cloud_phone_number_id: str | None = None
+    whatsapp_cloud_access_token: str | None = None
+    whatsapp_cloud_app_secret: str | None = None
+    whatsapp_cloud_verify_token: str | None = None
+    whatsapp_cloud_template_name: str | None = None
+    whatsapp_cloud_template_language: str = "en_US"
+    whatsapp_cloud_api_version: str = "v27.0"
     # recipients when the homeowner profile has none (older installs kept them in .env)
     homeowner_phone: str | None = None
 
@@ -219,6 +228,14 @@ def load_settings() -> Settings:
         whatsapp_node=(os.environ.get("SHS_WHATSAPP_NODE") or "").strip() or "node",
         whatsapp_chrome=(os.environ.get("SHS_WHATSAPP_CHROME") or "").strip() or None,
         whatsapp_buttons=(os.environ.get("SHS_WHATSAPP_BUTTONS", "0").strip().lower() in ("1", "true", "yes", "on")),
+        whatsapp_cloud_enabled=(os.environ.get("SHS_WHATSAPP_CLOUD", "0").strip().lower() in ("1", "true", "yes", "on")),
+        whatsapp_cloud_phone_number_id=(os.environ.get("SHS_WHATSAPP_CLOUD_PHONE_NUMBER_ID") or "").strip() or None,
+        whatsapp_cloud_access_token=(os.environ.get("SHS_WHATSAPP_CLOUD_ACCESS_TOKEN") or "").strip() or None,
+        whatsapp_cloud_app_secret=(os.environ.get("SHS_WHATSAPP_CLOUD_APP_SECRET") or "").strip() or None,
+        whatsapp_cloud_verify_token=(os.environ.get("SHS_WHATSAPP_CLOUD_VERIFY_TOKEN") or "").strip() or None,
+        whatsapp_cloud_template_name=(os.environ.get("SHS_WHATSAPP_CLOUD_TEMPLATE_NAME") or "shs_home_access_request").strip() or None,
+        whatsapp_cloud_template_language=(os.environ.get("SHS_WHATSAPP_CLOUD_TEMPLATE_LANGUAGE") or "en_US").strip(),
+        whatsapp_cloud_api_version=(os.environ.get("SHS_WHATSAPP_CLOUD_API_VERSION") or "v27.0").strip(),
         visitor_host_hourly_limit=int(_bounded("SHS_VISITOR_HOST_HOURLY_LIMIT", 10, 1, 100)),
         visitor_approval_timeout_s=_bounded("SHS_VISITOR_APPROVAL_TIMEOUT_S", 1800.0, 60.0, 86400.0),
     )

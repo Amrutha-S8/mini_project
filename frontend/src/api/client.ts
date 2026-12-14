@@ -115,13 +115,13 @@ function readHeaders(accept = "application/json"): Record<string, string> {
   return t ? { Accept: accept, Authorization: `Bearer ${t}` } : { Accept: accept };
 }
 
-/** Fetch a read endpoint; on 401 (another device, or SHS_LOOPBACK_TRUSTED=0) ask for the token once and retry. */
+/** Fetch a read endpoint; sends HttpOnly admin cookie when same-origin. On 401 ask for the token once and retry. */
 async function readFetch(path: string, accept: string, signal?: AbortSignal): Promise<Response> {
-  let res = await fetch(apiBase() + path, { signal, headers: readHeaders(accept) });
+  let res = await fetch(apiBase() + path, { signal, credentials: "same-origin", headers: readHeaders(accept) });
   if (res.status === 401 && !signal?.aborted) {
     setAdminToken(null);
     const t = await requestReadToken();
-    if (t) res = await fetch(apiBase() + path, { signal, headers: readHeaders(accept) });
+    if (t) res = await fetch(apiBase() + path, { signal, credentials: "same-origin", headers: readHeaders(accept) });
   }
   return res;
 }
@@ -206,7 +206,7 @@ async function admin<T>(method: string, path: string, body?: unknown, extra?: Re
     }
     let res: Response;
     try {
-      res = await fetch(apiBase() + path, { method, headers, body: payload });
+      res = await fetch(apiBase() + path, { method, credentials: "same-origin", headers, body: payload });
     } catch {
       throw new ApiError(0, "Backend unreachable. Is it running at " + apiBase() + "?");
     }
@@ -311,11 +311,42 @@ export const api = {
   updateAlertPrefs: (changes: Partial<Omit<AlertPrefsDto, "levels" | "cooldown_seconds_range">>) => admin<AlertPrefsDto>("PATCH", "/api/settings/alerts", changes),
   updateCameraPrefs: (changes: { frame_rate: number }) => admin<CameraPrefsDto>("PATCH", "/api/settings/camera", changes),
   adminCheck: () => admin<{ ok: true }>("GET", "/api/settings/admin-check"),
+  adminLogin: async (token: string) => {
+    let res: Response;
+    try {
+      res = await fetch(apiBase() + "/api/admin/login", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { Accept: "application/json", "Content-Type": "application/json" },
+        body: JSON.stringify({ token }),
+      });
+    } catch {
+      throw new ApiError(0, "Backend unreachable. Is it running at " + apiBase() + "?");
+    }
+    if (!res.ok) throw new ApiError(res.status, await errorDetail(res));
+    return (await res.json()) as { ok: true; expires_in_s: number };
+  },
+  adminLogout: () => admin<{ ok: true }>("POST", "/api/admin/logout"),
+  createPairCode: () => admin<{ url: string; qr: string | null; expires_in_s: number; public: boolean }>("POST", "/api/admin/pair-code"),
+  redeemPairCode: async (code: string) => {
+    let res: Response;
+    try {
+      res = await fetch(apiBase() + `/api/admin/pair/${encodeURIComponent(code)}`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { Accept: "application/json" },
+      });
+    } catch {
+      throw new ApiError(0, "Backend unreachable. Check your internet connection and try again.");
+    }
+    if (!res.ok) throw new ApiError(res.status, await errorDetail(res));
+    return (await res.json()) as { paired: true; expires_in_s: number };
+  },
   updateSystemSettings: (changes: Partial<Record<SystemSettingKey, number>>) => admin<SettingsDto["system"]>("PATCH", "/api/settings/system", changes),
   /** admin() is JSON; the backup is a file, so it is fetched with the same token rules here */
   backup: async () => {
     const t = getAdminToken();
-    const res = await fetch(apiBase() + "/api/system/backup", { headers: t ? { Authorization: `Bearer ${t}` } : {} });
+    const res = await fetch(apiBase() + "/api/system/backup", { credentials: "same-origin", headers: t ? { Authorization: `Bearer ${t}` } : {} });
     if (res.status === 401) throw new ApiError(401, "Admin token required on this device");
     if (!res.ok) throw new ApiError(res.status, await errorDetail(res));
     const cd = res.headers.get("content-disposition") ?? "";
@@ -343,6 +374,10 @@ export const api = {
   /** WhatsApp through your own account (linked device): status with the QR code while it waits to be scanned */
   whatsapp: () => admin<WhatsAppDto>("GET", "/api/notifications/whatsapp"),
   whatsappAction: (action: "connect" | "disconnect" | "reconnect") => admin<WhatsAppDto>("POST", `/api/notifications/whatsapp/${action}`),
+  whatsappButtonsAction: (action: "reconnect" | "disconnect") =>
+    admin<WhatsAppDto>("POST", `/api/notifications/whatsapp/buttons/${action}`),
+  whatsappNativeTest: () =>
+    admin<{ status: string; reference?: string; door: string; note?: string }>("POST", "/api/notifications/whatsapp/native-test"),
   /** Approval page (from the WhatsApp alert's link). The admin token is required on other devices. */
   approval: (token: string) => admin<ApprovalDto>("GET", `/api/approvals/${encodeURIComponent(token)}`),
   decideApproval: (token: string, action: "approve" | "reject") => admin<ApprovalDto>("POST", `/api/approvals/${encodeURIComponent(token)}`, { action }),
@@ -403,6 +438,8 @@ export interface HealthDto {
   read_ok?: boolean;
   /** true: changes from this client need the admin token */
   token_for_changes?: boolean;
+  /** true: this browser holds a valid signed HttpOnly admin session cookie */
+  paired?: boolean;
   /** face recognition service (a dependent service: never makes the backend "offline") */
   recognition?: { ready: boolean; reason: string | null };
 }
@@ -413,7 +450,7 @@ export async function checkHealth(timeoutMs = 4000): Promise<HealthDto | null> {
   const t = window.setTimeout(() => ctl.abort(), timeoutMs);
   try {
     // the stored token goes along, so the answer says whether THIS tab can read (another device needs it)
-    const res = await fetch(apiBase() + "/api/health", { cache: "no-store", signal: ctl.signal, headers: readHeaders() });
+    const res = await fetch(apiBase() + "/api/health", { cache: "no-store", credentials: "same-origin", signal: ctl.signal, headers: readHeaders() });
     if (!res.ok) return null;
     // another web server (e.g. one serving the frontend files) may answer 200 with its own page: not the backend
     const body = await res.json().catch(() => null);

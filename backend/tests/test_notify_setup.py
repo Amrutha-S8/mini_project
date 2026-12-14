@@ -183,14 +183,24 @@ def test_a_save_that_cannot_be_written_changes_nothing(client, monkeypatch):
 
 def test_textbee_check_in_settings(client, sms):
     r = client.post("/api/notifications/textbee/check", headers=ADMIN).json()
-    assert r["ok"] and "Connected: samsung SM-A146B" in r["detail"] and [c[0] for c in sms.calls] == ["GET"] and sms.sms == []
+    assert r["ok"] and r["status"] == "CONNECTED" and "Connected: samsung SM-A146B" in r["detail"]
+    assert r["device_list"] and DEVICE not in str(r["device_list"]) and r["device_list"][0]["id_tail"] == DEVICE[-4:]
+    assert [c[0] for c in sms.calls] == ["GET"] and sms.sms == []
     assert client.get("/api/notifications/config", headers=ADMIN).json()["textbee"]["check"]["ok"] is True
     sms.offline = True
-    assert "no internet connection" in client.post("/api/notifications/textbee/check", headers=ADMIN).json()["detail"]
+    err_r = client.post("/api/notifications/textbee/check", headers=ADMIN).json()
+    assert err_r["status"] == "ERROR" and "no internet connection" in err_r["detail"]
     sms.offline = False
     client.put("/api/notifications/config", json={"textbee_api_key": "tbk_wrong_key_0000000000000"}, headers=ADMIN)
     assert client.get("/api/notifications/config", headers=ADMIN).json()["textbee"]["check"] is None  # new key: old result dropped
-    assert "rejected the API key" in client.post("/api/notifications/textbee/check", headers=ADMIN).json()["detail"]
+    bad_r = client.post("/api/notifications/textbee/check", headers=ADMIN).json()
+    assert bad_r["status"] == "ERROR" and "rejected the API key" in bad_r["detail"]
+    # Disconnect clears the saved TextBee credentials in backend/.env cleanly
+    disc = client.put("/api/notifications/config", json={"textbee_api_key": "", "textbee_device_id": "", "textbee_enabled": False}, headers=ADMIN)
+    assert disc.status_code == 200
+    tb = disc.json()["textbee"]
+    assert tb["enabled"] is False and tb["api_key_set"] is False and tb["device_id_set"] is False
+    assert client.post("/api/notifications/textbee/check", headers=ADMIN).json()["status"] == "DISCONNECTED"
 
 
 def test_missing_service_is_reported_plainly(make_settings, clock, tmp_path, sms):
@@ -298,9 +308,11 @@ def test_unknown_face_sends_one_whatsapp_with_photo_and_no_sms(client, sms, wa):
 
 def test_whatsapp_disconnected_the_visitor_alert_goes_by_sms_with_one_link(client, sms, wa):
     wa.state = "disconnected"  # linked, but the connection dropped
-    unknown_visitor(client)
+    hold = unknown_visitor(client)
     assert wa.sent == [] and len(sms.sms) == 1 and sms.calls[0][3] == {"x-api-key": KEY}  # the key travels in the header only
-    assert "Unknown visitor detected at front-door" in sms.sms[0]["text"] and "https://door.example.net/#/approval/" in sms.sms[0]["text"]
+    txt = sms.sms[0]["text"]
+    assert "Unknown visitor detected at front-door" in txt and f"REQ-{hold['id']}" in txt
+    assert "WAITING FOR ADMIN APPROVAL" in txt and "https://door.example.net/#/approval/" in txt
     by = {i["channel"]: i for i in client.get("/api/notifications/history", headers=ADMIN).json()["items"]}
     assert by["sms"]["status"] == "submitted" and by["whatsapp"]["status"] == "skipped"
     assert any(e["type"] == "notification_fallback" for e in client.get("/api/events?limit=50").json()["items"])

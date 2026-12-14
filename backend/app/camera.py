@@ -64,6 +64,18 @@ class CameraService:
             return None
         return cur
 
+    def save_snapshot_sync(self, jpeg: bytes) -> str | None:
+        """Save a small cropped visitor JPEG before emitting the event so WhatsApp attaches it immediately."""
+        try:
+            self.snapshots_dir.mkdir(parents=True, exist_ok=True)
+            name = f"unknown-{int(self.clock())}-{uuid.uuid4().hex[:8]}.jpg"
+            filepath = self.snapshots_dir / name
+            self._save_snapshot_file(filepath, jpeg)
+            return name if filepath.is_file() else None
+        except Exception:
+            log.exception("could not save snapshot")
+            return None
+
     def save_snapshot_async(self, jpeg: bytes) -> str | None:
         """Save snapshot asynchronously. Returns filename immediately (snapshot saves in background)."""
         try:
@@ -150,6 +162,7 @@ class CameraSession:
 
         # Single-person tracking: process only the clearest/largest primary face
         detected_faces = analysis.faces
+        multiple_faces = len(detected_faces) > 1
         if len(detected_faces) > 1:
             primary = max(detected_faces, key=lambda f: f.box[2] * f.box[3] * f.det_score)
             detected_faces = [primary]
@@ -161,7 +174,7 @@ class CameraSession:
         faces_out = []
         for face, track in zip(detected_faces, tracks):
             m = None
-            if face.embedding is not None:
+            if face.embedding is not None and not multiple_faces:
                 # Measure face recognition (embedding match)
                 t_match = time.perf_counter()
                 try:
@@ -170,7 +183,10 @@ class CameraSession:
                     log.warning("frame %s: face embedding unusable, frame ignored", seq)
                 match_ms = (time.perf_counter() - t_match) * 1000
                 perf.record("gallery_match", "face_recognition", match_ms, {"gallery_size": len(svc.gallery), "matched": m is not None})
-            if m is not None:
+            if multiple_faces:
+                obs = Observation(now, None, -1.0, -1.0, True,
+                                   "multiple faces detected: keep only one person in view")
+            elif m is not None:
                 obs = Observation(now, m.member_id, m.similarity, m.second_similarity, True, landmarks=landmarks(face.kps), guest_id=m.guest_id)
             elif face.embedding is not None:
                 obs = Observation(now, None, -1.0, -1.0, False, "face could not be compared")
@@ -249,12 +265,15 @@ class CameraSession:
             svc.events.emit("member_recognized", "info", f"Recognized: {name}", camera_id=self.camera_id,
                             member_id=assessment.member_id, data={**data, "member_name": name})
         elif st is FaceStatus.UNCERTAIN:
-            svc.events.emit("recognition_uncertain", "warning", "Recognition uncertain", camera_id=self.camera_id, data=data)
+            snapshot = None
+            jpeg = analysis.crop_jpeg(face.box)
+            if jpeg:
+                snapshot = svc.save_snapshot_sync(jpeg)
+            svc.events.emit("recognition_uncertain", "warning", "Recognition uncertain", camera_id=self.camera_id, data=data, snapshot=snapshot)
         elif st is FaceStatus.UNKNOWN:
             snapshot = None
             jpeg = analysis.crop_jpeg(face.box)
             if jpeg:
-                # OPTIMIZATION: Save snapshot asynchronously (doesn't block camera pipeline)
-                snapshot = svc.save_snapshot_async(jpeg)
-            # saved first (or queued), so the pushed event already references its evidence image
+                snapshot = svc.save_snapshot_sync(jpeg)
+            # saved first, so the pushed event and WhatsApp notifier immediately find the evidence image
             svc.events.emit("unknown_person", "critical", "Unknown person detected", camera_id=self.camera_id, data=data, snapshot=snapshot)

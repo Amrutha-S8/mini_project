@@ -66,7 +66,6 @@ export function interactiveContent({ imageMessage, text, footer, approveId, deny
           { name: "quick_reply", buttonParamsJson: JSON.stringify({ display_text: "🟢 APPROVE", id: approveId }) },
           { name: "quick_reply", buttonParamsJson: JSON.stringify({ display_text: "🔴 DENY", id: denyId }) },
         ],
-        messageParamsJson: "",
       },
     },
   };

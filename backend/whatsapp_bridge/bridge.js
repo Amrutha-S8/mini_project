@@ -33,6 +33,7 @@ if (!PORT || SECRET.length < 24) {
 
 const st = { state: "starting", qr: null, me: null, error: null, since: Date.now() / 1000 };
 const acks = new Map(); // message id -> ack (kept for the last 500 messages)
+const numberCache = new Map(); // digits -> { id: WhatsApp wid, exp: ms } (avoids slow RPC per alert)
 const set = (state, extra = {}) => {
   Object.assign(st, { state, since: Date.now() / 1000, error: null }, extra);
   console.log(`bridge: ${state}${st.error ? `: ${st.error}` : ""}`);
@@ -58,6 +59,58 @@ try {
 
 let client = null;
 let stopping = false;
+
+// ============================================================================
+// SAFE WHATSAPP BROWSER-CLIENT RECOVERY: Detect and handle detached frames
+// ============================================================================
+function isWhatsAppPageUsable(c) {
+  if (FAKE) return Boolean(c);
+  try {
+    const page = c && c.pupPage;
+    if (!page) return false;
+    if (page.isClosed && page.isClosed()) return false;
+    const frame = page.mainFrame && page.mainFrame();
+    if (!frame) return false;
+    const detached = frame.isDetached && frame.isDetached();
+    return detached === false; // explicitly false, not just falsy
+  } catch (error) {
+    console.error("[WhatsApp] Page usability check failed:", error.message);
+    return false;
+  }
+}
+
+async function sendWithRecovery(sendOperation) {
+  if (!client) {
+    throw new Error("[WhatsApp] Client is unavailable");
+  }
+
+  if (!isWhatsAppPageUsable(client)) {
+    console.error("[WhatsApp] Browser page is detached or unavailable - recovery required");
+    throw new Error("[WhatsApp] Browser session became invalid - reconnection required");
+  }
+
+  try {
+    return await sendOperation();
+  } catch (error) {
+    const message = String((error && error.message) || error || "");
+
+    // Detect frame/session errors that require reconnection
+    if (
+      message.includes("detached Frame") ||
+      message.includes("Target closed") ||
+      message.includes("Session closed") ||
+      message.includes("Execution context was destroyed") ||
+      message.includes("Page crashed")
+    ) {
+      console.error("[WhatsApp] Browser session became invalid:", message);
+      // Do not retry with the same client - force reconnection
+      throw new Error("[WhatsApp] Browser session invalid - reconnection required before retry");
+    }
+
+    throw error;
+  }
+}
+
 function start() {
   if (!lib) return;
   const { Client, LocalAuth } = lib;
@@ -70,6 +123,7 @@ function start() {
   client.on("auth_failure", (msg) => set("failed", { error: `login failed: ${msg}. Disconnect, then scan a new QR code` }));
   client.on("ready", () => set("ready", { qr: null, me: client.info && client.info.wid ? client.info.wid.user : null }));
   client.on("disconnected", (reason) => {
+    numberCache.clear();
     set("disconnected", { qr: null, error: `WhatsApp disconnected this device (${reason})` });
     if (reason === "LOGOUT" || stopping) return; // unlinked: a new QR code only when the administrator presses Connect
     // connection lost: start again in 15 s (with a valid session no new QR code is needed)
@@ -89,24 +143,46 @@ function start() {
 
 async function send({ to, text, image }) {
   if (st.state !== "ready") return [409, { error: `WhatsApp is not connected (${st.state})`, code: "not_ready" }];
-  const digits = String(to || "").replace(/\D/g, "");
-  if (digits.length < 8 || digits.length > 15) return [422, { error: "the phone number needs the country code, e.g. +91 98123 45678", code: "bad_number" }];
-  const number = await client.getNumberId(digits);
-  if (!number) return [422, { error: `${"+" + digits.slice(0, 3)}… is not a WhatsApp number`, code: "not_on_whatsapp" }];
-  let content = String(text || "").slice(0, 3500);
-  let options = {};
-  if (image && image.data) {
-    content = new lib.MessageMedia(image.mime || "image/jpeg", image.data, image.filename || "visitor.jpg");
-    options = { caption: String(text || "").slice(0, 1000) };
+  
+  // Use recovery wrapper to detect and handle detached frames
+  try {
+    return await sendWithRecovery(async () => {
+      const digits_str = String(to || "").replace(/\D/g, "");
+      if (digits_str.length < 8 || digits_str.length > 15) return [422, { error: "the phone number needs the country code, e.g. +91 98123 45678", code: "bad_number" }];
+      const cached = !FAKE && numberCache.get(digits_str);
+      let number = cached && cached.exp > Date.now() ? cached.id : null;
+      if (!number) {
+        number = await client.getNumberId(digits_str);
+        if (!number) return [422, { error: `${"+" + digits_str.slice(0, 3)}… is not a WhatsApp number`, code: "not_on_whatsapp" }];
+        if (!FAKE) {
+          numberCache.set(digits_str, { id: number, exp: Date.now() + 30 * 60 * 1000 });
+          if (numberCache.size > 100) numberCache.delete(numberCache.keys().next().value);
+        }
+      }
+      let content = String(text || "").slice(0, 3500);
+      let options = {};
+      if (image && image.data) {
+        content = new lib.MessageMedia(image.mime || "image/jpeg", image.data, image.filename || "visitor.jpg");
+        options = { caption: String(text || "").slice(0, 1000) };
+      }
+      const msg = await client.sendMessage(number._serialized, content, options);
+      const id = msg && msg.id ? msg.id._serialized : null;
+      if (!id) return [502, { error: "WhatsApp Web did not return a message id", code: "no_id" }];
+      acks.set(id, typeof msg.ack === "number" ? msg.ack : 0);
+      return [200, { id }];
+    });
+  } catch (error) {
+    const message = String((error && error.message) || error || "");
+    if (message.includes("reconnection required")) {
+      // Browser session is invalid - do not retry, signal that reconnection is needed
+      return [502, { error: message, code: "session_invalid" }];
+    }
+    throw error;
   }
-  const msg = await client.sendMessage(number._serialized, content, options);
-  const id = msg && msg.id ? msg.id._serialized : null;
-  if (!id) return [502, { error: "WhatsApp Web did not return a message id", code: "no_id" }];
-  acks.set(id, typeof msg.ack === "number" ? msg.ack : 0);
-  return [200, { id }];
 }
 
 async function logout() {
+  numberCache.clear();
   try {
     if (client) await client.logout();
   } catch { /* already gone */ }
