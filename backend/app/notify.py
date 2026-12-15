@@ -345,6 +345,42 @@ class Notifier:
             return None
         if etype in ("visitor", "guest") and prefs.notify_guests:
             step = d.get("step")
+            if step == "trusted_scan_started":
+                label = d.get("visitor_name") or (f"Request #{d.get('hold_id')}" if d.get("hold_id") else "visitor")
+                return (
+                    f"trusted:scan_started:{d.get('enrollment_id')}:{int(event['created_at'])}",
+                    f"{hi}Smart Home Security: Trusted Friend face scanning started for {label} ({at}). "
+                    "Please open Live Monitoring to complete the face scan. The door stays locked.",
+                    "Trusted Friend scan started",
+                )
+            if step == "trusted_registered":
+                return (
+                    f"trusted:registered:{d.get('enrollment_id')}:{d.get('guest_id')}",
+                    event["message"],
+                    "Trusted Friend registered",
+                )
+            if step == "trusted_scan_failed":
+                why = d.get("reason") or "face enrollment did not complete"
+                who_lbl = d.get("visitor_name") or (f"Request #{d.get('hold_id')}" if d.get("hold_id") else "visitor")
+                return (
+                    f"trusted:scan_failed:{d.get('enrollment_id')}:{int(event['created_at'])}",
+                    f"{hi}Smart Home Security: Trusted Friend face enrollment failed for {who_lbl}: {why} ({at}). "
+                    "The visitor was NOT saved as trusted and the door stays locked. You can retry enrollment.",
+                    "Trusted Friend scan failed",
+                )
+            if step == "trusted_one_time_approved":
+                return (
+                    f"trusted:once:{d.get('hold_id')}",
+                    f"{hi}Smart Home Security: Request #{d.get('hold_id')} APPROVED ONCE ({at}). "
+                    "The door opened for one-time entry and relocks automatically. Visitor was NOT saved as a Trusted Friend.",
+                    "One-time access approved",
+                )
+            if step == "trusted_denied":
+                return (
+                    f"trusted:denied:{d.get('hold_id')}",
+                    f"{hi}Smart Home Security: Request #{d.get('hold_id')} DENIED ({at}). The door stays locked.",
+                    "Access denied",
+                )
             short = {"requested": "New visitor at door", "approval_needed": "Visitor needs approval", "approved": "Guest approved",
                      "rejected": "Visitor rejected", "revoked": "Guest access revoked"}
             if step in short:

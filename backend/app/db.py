@@ -211,7 +211,7 @@ CREATE INDEX IF NOT EXISTS ix_jobs_sid ON notification_jobs(sid);
 CREATE TABLE IF NOT EXISTS guests (
   id INTEGER PRIMARY KEY,
   name TEXT NOT NULL,
-  phone TEXT NOT NULL UNIQUE,         -- E.164, given by the visitor
+  phone TEXT UNIQUE,                  -- E.164 for phone-registered visitors; NULL for WhatsApp Trusted Friends
   purpose TEXT,
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','deactivated','revoked')),
   access_mode TEXT NOT NULL CHECK (access_mode IN ('once','recurring')),
@@ -229,9 +229,32 @@ CREATE TABLE IF NOT EXISTS guests (
   revoke_reason TEXT,
   expired_notified_at REAL,
   last_visit_at REAL,
+  is_trusted INTEGER NOT NULL DEFAULT 0,
+  photo TEXT,
+  photo_updated_at REAL,
+  source_hold_id INTEGER REFERENCES access_decisions(id) ON DELETE SET NULL,
+  registered_by TEXT,
   created_at REAL NOT NULL,
   updated_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS trusted_enrollments (
+  id INTEGER PRIMARY KEY,
+  hold_id INTEGER REFERENCES access_decisions(id) ON DELETE CASCADE,
+  guest_id INTEGER REFERENCES guests(id) ON DELETE CASCADE,
+  mode TEXT NOT NULL CHECK (mode IN ('register','re_enroll')),
+  visitor_name TEXT,
+  state TEXT NOT NULL CHECK (state IN ('scanning','completed','failed','cancelled')),
+  step TEXT NOT NULL DEFAULT 'front',
+  completed_steps TEXT NOT NULL DEFAULT '',
+  reason TEXT,
+  photo TEXT,
+  approved_by TEXT,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  expires_at REAL NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_trusted_hold ON trusted_enrollments(hold_id) WHERE hold_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_trusted_state ON trusted_enrollments(state, updated_at);
 CREATE TABLE IF NOT EXISTS guest_faces (
   id INTEGER PRIMARY KEY,
   guest_id INTEGER NOT NULL REFERENCES guests(id) ON DELETE CASCADE,
@@ -357,6 +380,70 @@ class Database:
         for col in ("otp_sid", "otp_delivery"):
             if col not in have:
                 self._conn.execute(f"ALTER TABLE visitor_requests ADD COLUMN {col} TEXT")
+        # Trusted Friend columns on guests (and nullable phone for WhatsApp-registered Trusted Friends)
+        gcols = self._conn.execute("PRAGMA table_info(guests)").fetchall()
+        ghave = {r["name"] for r in gcols}
+        phone_notnull = any(r["name"] == "phone" and r["notnull"] for r in gcols)
+        if phone_notnull:
+            self._conn.execute("PRAGMA foreign_keys = OFF")
+            try:
+                self._conn.executescript("""
+                    CREATE TABLE guests_new (
+                      id INTEGER PRIMARY KEY,
+                      name TEXT NOT NULL,
+                      phone TEXT UNIQUE,
+                      purpose TEXT,
+                      status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','deactivated','revoked')),
+                      access_mode TEXT NOT NULL CHECK (access_mode IN ('once','recurring')),
+                      valid_from REAL NOT NULL,
+                      valid_until REAL,
+                      schedule_json TEXT,
+                      uses INTEGER NOT NULL DEFAULT 0,
+                      face_consent TEXT NOT NULL DEFAULT 'pending' CHECK (face_consent IN ('pending','given','declined')),
+                      face_consent_at REAL,
+                      face_registered_at REAL,
+                      approved_by TEXT,
+                      approved_at REAL,
+                      revoked_at REAL,
+                      revoked_by TEXT,
+                      revoke_reason TEXT,
+                      expired_notified_at REAL,
+                      last_visit_at REAL,
+                      is_trusted INTEGER NOT NULL DEFAULT 0,
+                      photo TEXT,
+                      photo_updated_at REAL,
+                      source_hold_id INTEGER REFERENCES access_decisions(id) ON DELETE SET NULL,
+                      registered_by TEXT,
+                      created_at REAL NOT NULL,
+                      updated_at REAL NOT NULL
+                    );
+                    INSERT INTO guests_new (
+                      id, name, phone, purpose, status, access_mode, valid_from, valid_until, schedule_json,
+                      uses, face_consent, face_consent_at, face_registered_at, approved_by, approved_at,
+                      revoked_at, revoked_by, revoke_reason, expired_notified_at, last_visit_at,
+                      created_at, updated_at
+                    )
+                    SELECT
+                      id, name, phone, purpose, status, access_mode, valid_from, valid_until, schedule_json,
+                      uses, face_consent, face_consent_at, face_registered_at, approved_by, approved_at,
+                      revoked_at, revoked_by, revoke_reason, expired_notified_at, last_visit_at,
+                      created_at, updated_at
+                    FROM guests;
+                    DROP TABLE guests;
+                    ALTER TABLE guests_new RENAME TO guests;
+                """)
+            finally:
+                self._conn.execute("PRAGMA foreign_keys = ON")
+        else:
+            for col, decl in (
+                ("is_trusted", "INTEGER NOT NULL DEFAULT 0"),
+                ("photo", "TEXT"),
+                ("photo_updated_at", "REAL"),
+                ("source_hold_id", "INTEGER REFERENCES access_decisions(id) ON DELETE SET NULL"),
+                ("registered_by", "TEXT"),
+            ):
+                if col not in ghave:
+                    self._conn.execute(f"ALTER TABLE guests ADD COLUMN {col} {decl}")
 
     def close(self) -> None:
         with self._lock:

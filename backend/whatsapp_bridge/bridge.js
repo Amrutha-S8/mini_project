@@ -59,6 +59,30 @@ try {
 
 let client = null;
 let stopping = false;
+let authWatchdog = null;
+const AUTH_STALL_MS = 60_000;
+
+function armWatchdog(cur) {
+  if (authWatchdog) clearTimeout(authWatchdog);
+  if (FAKE) return;
+  authWatchdog = setTimeout(async () => {
+    if (client !== cur || stopping) return;
+    if (st.state === "starting" || st.state === "authenticating") {
+      console.log(`bridge: stalled in ${st.state} for ${AUTH_STALL_MS / 1000}s; restarting client cleanly`);
+      set("disconnected", { qr: null, error: "WhatsApp Web stalled while connecting; reconnecting automatically" });
+      try { await cur.destroy(); } catch { /* already gone */ }
+      if (!stopping && client === cur) start();
+    }
+  }, AUTH_STALL_MS);
+  if (typeof authWatchdog.unref === "function") authWatchdog.unref();
+}
+
+function clearWatchdog() {
+  if (authWatchdog) {
+    clearTimeout(authWatchdog);
+    authWatchdog = null;
+  }
+}
 
 // ============================================================================
 // SAFE WHATSAPP BROWSER-CLIENT RECOVERY: Detect and handle detached frames
@@ -117,12 +141,15 @@ function start() {
   const puppeteer = { headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] };
   if (process.env.CHROME_PATH) puppeteer.executablePath = process.env.CHROME_PATH;
   client = new Client({ authStrategy: new LocalAuth({ dataPath: SESSION_DIR }), puppeteer });
+  const cur = client;
   set("starting", { qr: null, me: null });
-  client.on("qr", async (qr) => set("qr", { qr: await toDataUrl(qr) }));
-  client.on("authenticated", () => set("authenticating", { qr: null }));
-  client.on("auth_failure", (msg) => set("failed", { error: `login failed: ${msg}. Disconnect, then scan a new QR code` }));
-  client.on("ready", () => set("ready", { qr: null, me: client.info && client.info.wid ? client.info.wid.user : null }));
+  armWatchdog(cur);
+  client.on("qr", async (qr) => { clearWatchdog(); set("qr", { qr: await toDataUrl(qr) }); });
+  client.on("authenticated", () => { set("authenticating", { qr: null }); armWatchdog(cur); });
+  client.on("auth_failure", (msg) => { clearWatchdog(); set("failed", { error: `login failed: ${msg}. Disconnect, then scan a new QR code` }); });
+  client.on("ready", () => { clearWatchdog(); set("ready", { qr: null, me: client.info && client.info.wid ? client.info.wid.user : null }); });
   client.on("disconnected", (reason) => {
+    clearWatchdog();
     numberCache.clear();
     set("disconnected", { qr: null, error: `WhatsApp disconnected this device (${reason})` });
     if (reason === "LOGOUT" || stopping) return; // unlinked: a new QR code only when the administrator presses Connect
@@ -182,6 +209,7 @@ async function send({ to, text, image }) {
 }
 
 async function logout() {
+  clearWatchdog();
   numberCache.clear();
   try {
     if (client) await client.logout();
@@ -233,6 +261,7 @@ server.listen(PORT, "127.0.0.1", () => {
 });
 const stop = async () => {
   stopping = true;
+  clearWatchdog();
   try { if (client) await client.destroy(); } catch { /* exiting */ }
   process.exit(0);
 };

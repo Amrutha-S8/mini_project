@@ -742,6 +742,54 @@ export interface NotifyConfigDto {
   last_button_event?: { created_at: number; kind: string; action: string | null; hold_id: number | null; message: string } | null;
 }
 
+/** Trusted Friend enrollment session (Live Monitoring guided face scan). */
+export interface TrustedEnrollmentDto {
+  id: number;
+  hold_id: number | null;
+  guest_id: number | null;
+  mode: "register" | "re_enroll";
+  visitor_name: string | null;
+  state: "scanning" | "completed" | "failed" | "cancelled";
+  step: string;
+  completed_steps: string[];
+  progress: number;
+  total: number;
+  reason: string | null;
+  has_photo: boolean;
+  approved_by: string | null;
+  created_at: number;
+  updated_at: number;
+  expires_at: number;
+}
+
+/** Registered Trusted Friend (Access Management). */
+export interface TrustedFriendDto {
+  id: number;
+  name: string;
+  is_trusted: boolean;
+  status: "active" | "deactivated" | "revoked";
+  permission: string;
+  describe: string;
+  access_mode: "once" | "recurring";
+  valid_from: number;
+  valid_until: number | null;
+  face_registered: boolean;
+  face_count: number;
+  face_registered_at: number | null;
+  has_photo: boolean;
+  photo_updated_at: number | null;
+  registered_at: number;
+  registered_by: string | null;
+  last_visit_at: number | null;
+  uses: number;
+  revoked_at: number | null;
+  revoke_reason: string | null;
+  source_hold_id: number | null;
+  created_at: number;
+  updated_at: number;
+  visits?: { id: number; created_at: number; outcome: string; kind: string; reason: string; evidence: string | null }[];
+}
+
 /** Approval page (#/approval/<token>): one waiting visitor, opened from the WhatsApp alert */
 export interface ApprovalDto {
   hold_id: number;
@@ -756,6 +804,7 @@ export interface ApprovalDto {
   used: boolean;
   /** the one action this link can take (signed into the link) */
   action: "approve" | "reject";
+  trusted_enrollment?: TrustedEnrollmentDto | null;
   detail?: string;
   decision?: DecisionDto;
 }

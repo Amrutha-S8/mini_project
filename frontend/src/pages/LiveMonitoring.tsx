@@ -11,7 +11,6 @@ import { eventToActivity, fmtStamp, fmtTime, lowLightText, ACTIVITY_TYPES } from
 import { useBackendFeed } from "../live/useBackendFeed";
 import { useCamera } from "../live/useCamera";
 import { useRecognition } from "../live/useRecognition";
-import { VisitorDialog } from "../guests/VisitorDialog";
 import { DoorPanel } from "../door/DoorPanel";
 import { EntranceScene } from "../live/EntranceScene";
 import { FaceVisibility, mainFace } from "../live/FaceVisibility";
@@ -43,9 +42,7 @@ export function LiveMonitoring() {
   const stageRef = useRef<HTMLDivElement>(null);
   const cam = useCamera(videoRef);
   const live = cam.state.status === "live";
-  const [visitor, setVisitor] = useState(false);
-  // paused while a visitor registers: their own frames would only add repeated "unknown person" decisions
-  const rec = useRecognition(videoRef, live && !visitor, { label: cam.state.label, width: cam.state.width, height: cam.state.height });
+  const rec = useRecognition(videoRef, live, { label: cam.state.label, width: cam.state.width, height: cam.state.height });
   const feed = useBackendFeed();
   const doorStatus = useDoorStatus();
   const now = useClock();
@@ -64,7 +61,7 @@ export function LiveMonitoring() {
   return (
     <>
       <div class="live-left flex min-h-0 flex-col gap-12">
-        <CameraCard cam={cam} rec={rec} videoRef={videoRef} stageRef={stageRef} now={now.getTime()} onVisitor={() => setVisitor(true)} door={doorStatus} />
+        <CameraCard cam={cam} rec={rec} videoRef={videoRef} stageRef={stageRef} now={now.getTime()} door={doorStatus} />
         <ActivityCard events={feed.events} reachable={feed.reachable} />
       </div>
       <div class="live-right flex min-h-0 flex-col gap-12">
@@ -79,21 +76,19 @@ export function LiveMonitoring() {
         />
         <AlertCard event={latestUnknown} reachable={feed.reachable} />
       </div>
-      {visitor && <VisitorDialog onClose={() => setVisitor(false)} />}
     </>
   );
 }
 
 /* ------------------------------------------------------------------ camera */
 
-function CameraCard({ cam, rec, videoRef, stageRef, now, onVisitor, door }: {
+function CameraCard({ cam, rec, videoRef, stageRef, now, door }: {
   door: DoorStatus;
   cam: ReturnType<typeof useCamera>;
   rec: ReturnType<typeof useRecognition>;
   videoRef: { current: HTMLVideoElement | null };
   stageRef: { current: HTMLDivElement | null };
   now: number;
-  onVisitor: () => void;
 }) {
   const live = cam.state.status === "live";
   const [flash, setFlash] = useState(false);
@@ -151,15 +146,6 @@ function CameraCard({ cam, rec, videoRef, stageRef, now, onVisitor, door }: {
               {fmtStamp(now)}
             </div>
           )}
-          {live && (
-            // the door screen's way in for visitors who were not recognised (first visit: name and phone, then the homeowner approves)
-            <button type="button" data-testid="visitor-open" onClick={onVisitor}
-              class={`visitor-chip live-stamp absolute right-8 flex h-26 cursor-pointer items-center gap-6 rounded-6 px-10 text-11 font-semibold ${
-                faces.some((f) => f.status === "unknown" || f.status === "uncertain") ? "visitor-chip-alert" : ""}`}>
-              <Icon name="userPlus" size="0.9rem" strokeWidth={2.2} />
-              {faces.some((f) => f.status === "unknown" || f.status === "uncertain") ? "Not recognised? Visitor check-in" : "Visitor check-in"}
-            </button>
-          )}
         </div>
         <FaceVisibility videoRef={videoRef} faces={faces} frame={det?.frame} door={door} live={live}
           badge={<LiveChip status={cam.state.status} />}
@@ -216,7 +202,7 @@ function LiveChip({ status }: { status: string }) {
   const live = status === "live";
   return (
     <span
-      class={`flex h-22 items-center gap-6 rounded-full border px-10 text-11 font-semibold tracking-[0.04em] ${
+      class={`flex h-22 shrink-0 items-center gap-6 rounded-full border px-10 text-11 font-semibold tracking-[0.04em] whitespace-nowrap ${
         live ? "border-[rgba(32,245,160,0.7)] bg-[rgba(32,245,160,0.1)] text-ok shadow-[0_0_0.6rem_rgba(32,245,160,0.35)]" : "border-(color:--card-border) text-(color:--text-muted)"
       }`}
     >

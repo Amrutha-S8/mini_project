@@ -1,4 +1,5 @@
 import { AdminTokenDialog } from "./access/ui";
+import { TrustedScanBanner } from "./access/TrustedScanBanner";
 import { Sidebar } from "./components/Sidebar";
 import { Header } from "./components/Header";
 import { useVoiceAnnouncer } from "./voice/useVoice";
@@ -68,6 +69,7 @@ export function App() {
         </main>
       </div>
       {/* last in the page, so it stays above any open dialog that asked for the token */}
+      <TrustedScanBanner route={route} />
       <AdminTokenDialog />
     </div>
   );

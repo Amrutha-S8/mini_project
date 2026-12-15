@@ -223,7 +223,9 @@ class CameraSession:
             if assessment.status is FaceStatus.RECOGNIZED and assessment.guest_id is not None:
                 g = get_guest(svc.db, assessment.guest_id)
                 if g:
-                    guest = {"id": g["id"], "name": g["name"]}  # returning guest; the decision says whether they may enter
+                    guest = {"id": g["id"], "name": g["name"]}
+                    if g.get("is_trusted"):
+                        guest["is_trusted"] = True
             faces_out.append({
                 "track_id": track.id,
                 "box": list(face.box),
@@ -257,8 +259,11 @@ class CameraSession:
         if st is FaceStatus.RECOGNIZED and assessment.guest_id is not None:
             g = get_guest(svc.db, assessment.guest_id)
             name = g["name"] if g else f"guest #{assessment.guest_id}"
-            svc.events.emit("guest", "info", f"Returning guest recognized: {name}", camera_id=self.camera_id,
-                            data={**data, "guest_id": assessment.guest_id, "guest_name": name, "step": "recognized"})
+            is_trusted = bool(g and g.get("is_trusted"))
+            label = f"Trusted Friend recognized: {name}" if is_trusted else f"Returning guest recognized: {name}"
+            svc.events.emit("guest", "info", label, camera_id=self.camera_id,
+                            data={**data, "guest_id": assessment.guest_id, "guest_name": name, "step": "recognized",
+                                  "is_trusted": is_trusted})
         elif st is FaceStatus.RECOGNIZED:
             row = svc.db.get_member(assessment.member_id) if assessment.member_id else None
             name = row["name"] if row else f"member #{assessment.member_id}"

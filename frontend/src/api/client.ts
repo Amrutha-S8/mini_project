@@ -41,6 +41,8 @@ import type {
   WhatsAppDto,
   TextBeeCheckDto,
   ApprovalDto,
+  TrustedEnrollmentDto,
+  TrustedFriendDto,
   NotifyTestDto,
   NotifyHistoryItem,
   NotifyRecord,
@@ -381,7 +383,47 @@ export const api = {
   /** Approval page (from the WhatsApp alert's link). The admin token is required on other devices. */
   approval: (token: string) => admin<ApprovalDto>("GET", `/api/approvals/${encodeURIComponent(token)}`),
   decideApproval: (token: string, action: "approve" | "reject") => admin<ApprovalDto>("POST", `/api/approvals/${encodeURIComponent(token)}`, { action }),
+  startTrustedFromApproval: (token: string, name?: string) =>
+    admin<{ enrollment: TrustedEnrollmentDto; hold_id: number; door: DoorDto }>("POST", `/api/approvals/${encodeURIComponent(token)}/trust`, name ? { name } : {}),
+  startTrustedFromHold: (holdId: number, name?: string) =>
+    admin<{ enrollment: TrustedEnrollmentDto; hold_id: number; door: DoorDto }>("POST", `/api/access/holds/${holdId}/trust`, name ? { name } : {}),
   approvalPhotoPath: (token: string) => `/api/approvals/${encodeURIComponent(token)}/photo`,
+  /* ---- Trusted Friends (WhatsApp-based) ---- */
+  trustedFriends: (signal?: AbortSignal) =>
+    get<{ items: TrustedFriendDto[]; active_enrollment: TrustedEnrollmentDto | null }>("/api/trusted-friends", signal),
+  trustedFriend: (id: number, signal?: AbortSignal) => get<TrustedFriendDto>(`/api/trusted-friends/${id}`, signal),
+  trustedPhotoUrl: (id: number, v: number | null) => `${apiBase()}/api/trusted-friends/${id}/photo?v=${v ?? 0}`,
+  activeTrustedEnrollment: (signal?: AbortSignal) =>
+    get<{ enrollment: TrustedEnrollmentDto | null }>("/api/trusted-friends/enrollments/active", signal).then((r) => r.enrollment),
+  cancelTrustedEnrollment: (eid: number, reason?: string) =>
+    admin<{ enrollment: TrustedEnrollmentDto }>("POST", `/api/trusted-friends/enrollments/${eid}/cancel`, reason ? { reason } : {}),
+  retryTrustedEnrollment: (eid: number, name?: string) =>
+    admin<{ enrollment: TrustedEnrollmentDto }>("POST", `/api/trusted-friends/enrollments/${eid}/retry`, name ? { name } : {}),
+  failTrustedEnrollment: (eid: number, reason: string) =>
+    admin<{ enrollment: TrustedEnrollmentDto }>("POST", `/api/trusted-friends/enrollments/${eid}/fail`, { reason }),
+  completeTrustedFaceScan: (
+    eid: number,
+    frames: { front: Blob; extraFrames?: Blob[]; left?: Blob; right?: Blob; front_return?: Blob; up?: Blob; down?: Blob },
+    name?: string,
+  ) => {
+    const fd = new FormData();
+    fd.append("front", frames.front, "front.jpg");
+    for (const [idx, b] of (frames.extraFrames ?? []).entries()) {
+      fd.append("extra_frames", b, `front-${idx + 2}.jpg`);
+    }
+    if (frames.left) fd.append("left", frames.left, "left.jpg");
+    if (frames.right) fd.append("right", frames.right, "right.jpg");
+    if (frames.front_return) fd.append("front_return", frames.front_return, "front_return.jpg");
+    if (frames.up) fd.append("up", frames.up, "up.jpg");
+    if (frames.down) fd.append("down", frames.down, "down.jpg");
+    if (name?.trim()) fd.append("name", name.trim());
+    return admin<{ trusted_friend: TrustedFriendDto; enrollment: TrustedEnrollmentDto }>("PUT", `/api/trusted-friends/enrollments/${eid}/face-scan`, fd);
+  },
+  updateTrustedFriend: (id: number, changes: { name?: string; status?: "active" | "deactivated" | "revoked"; reason?: string }) =>
+    admin<TrustedFriendDto>("PATCH", `/api/trusted-friends/${id}`, changes),
+  reEnrollTrustedFriend: (id: number) =>
+    admin<{ enrollment: TrustedEnrollmentDto }>("POST", `/api/trusted-friends/${id}/re-enroll`),
+  deleteTrustedFriend: (id: number) => admin<void>("DELETE", `/api/trusted-friends/${id}`),
   systemHealth: (signal?: AbortSignal) => get<SystemHealthDto>("/api/system/health", signal),
   systemLogs: () => admin<SystemLogsDto>("GET", "/api/system/logs?limit=100"),
 

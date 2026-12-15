@@ -53,9 +53,9 @@ export function Sidebar({ active }: { active: RouteId }) {
       </div>
 
       <nav class="mt-22">
-        <ul class="m-0 flex list-none flex-col p-0">
-          {routes.map((r, i) => (
-            <li key={r.id} class={i === 0 ? "mb-10" : ""}>
+        <ul class="m-0 flex list-none flex-col gap-4 p-0">
+          {routes.map((r) => (
+            <li key={r.id}>
               <a
                 href={`#/${r.id}`}
                 aria-current={active === r.id ? "page" : undefined}
@@ -63,7 +63,7 @@ export function Sidebar({ active }: { active: RouteId }) {
                   e.preventDefault();
                   navigate(r.id);
                 }}
-                class="nav-item flex h-34 items-center gap-10 rounded-8 pr-6 pl-9 text-11 font-medium no-underline"
+                class="nav-item flex h-34 items-center gap-8 rounded-8 px-9 text-11 font-medium no-underline"
               >
                 <Icon name={navIcons[r.id]} class="nav-icon shrink-0" size="1.125rem" strokeWidth={2.2} />
                 <span class="whitespace-nowrap">{r.label}</span>

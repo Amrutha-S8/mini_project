@@ -363,8 +363,9 @@ def test_door_and_access_engine_work_without_any_provider(make_settings, clock, 
 # ---------------------------------------------------------------- approval links (WhatsApp) -> AccessEngine
 def link(wa, act="approve", n=-1):
     """The signed token of the APPROVE (or REJECT) link in the WhatsApp alert."""
-    text = wa.sent[n]["text"]
     key = "APPROVE ACCESS: " if act == "approve" else "REJECT ACCESS: "
+    msgs = [m["text"] for m in wa.sent if any(x.startswith(key) for x in m["text"].splitlines())]
+    text = msgs[n]
     url = [x for x in text.splitlines() if x.startswith(key)][0].split(": ", 1)[1]
     return url.split("/#/approval/")[1].split("?")[0]
 

@@ -2,9 +2,9 @@
 import { useEffect, useState } from "preact/hooks";
 import { api } from "../api/client";
 import { Icon } from "../components/Icon";
-import { phraseFor } from "../door/logic";
+import { phrasesFor } from "../door/logic";
 import { onBackendEvent } from "../lib/eventHub";
-import { announce, canSpeak, muted, onVoiceChange, setMuted, supported } from "./announcer";
+import { announceMany, canSpeak, muted, onVoiceChange, setMuted, supported } from "./announcer";
 
 /** Mount once (App). Each recorded event is announced at most once; events from before the page opened are not. */
 export function useVoiceAnnouncer(): void {
@@ -14,9 +14,9 @@ export function useVoiceAnnouncer(): void {
     api.door().then((d) => { doorOpen = d.state === "UNLOCKED"; }, () => undefined);
     return onBackendEvent((e) => {
       if (e.created_at < started - 5) return; // replayed history
-      const phrase = phraseFor(e, doorOpen);
+      const list = phrasesFor(e, doorOpen);
       if (e.type === "door_state") doorOpen = e.data?.state === "UNLOCKED";
-      if (phrase) announce(`ev:${e.id}`, phrase);
+      if (list.length) announceMany(`ev:${e.id}`, list);
     });
   }, []);
 }

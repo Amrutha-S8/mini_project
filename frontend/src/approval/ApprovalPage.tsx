@@ -1,298 +1,363 @@
 /**
- * Mobile approval page, opened from the WhatsApp / SMS alert links: #/approval/<token>?a=approve|reject.
+ * Mobile / web approval page (#/approval/<token>), opened from a WhatsApp visitor alert.
  *
- * Visually matches the Smart Home Security HOME ACCESS REQUEST card with side-by-side green APPROVE
- * and red DENY pill buttons. Opening the page (GET) never triggers a decision; pressing APPROVE or DENY
- * posts through the existing authenticated backend approval / AccessEngine endpoints.
+ * Authentication is still required (Bearer SHS_ADMIN_TOKEN or paired HttpOnly session cookie).
+ * GET previews never approve, deny, or register a visitor; explicit confirmation actions only.
+ * Offers the three requested actions: APPROVE ONCE, DENY, and SAVE AS TRUSTED FRIEND.
  */
-import { useEffect, useState } from "preact/hooks";
-import { api, apiBase, ApiError } from "../api/client";
-import type { ApprovalDto } from "../api/types";
-import { AdminTokenDialog } from "../access/ui";
+import { useCallback, useEffect, useState } from "preact/hooks";
+import { Icon } from "../components/Icon";
 import { AuthedImg } from "../components/AuthedImg";
-import { errText } from "../access/shared";
-import { useClock } from "../lib/hooks";
+import { api, ApiError } from "../api/client";
+import type { ApprovalDto, TrustedEnrollmentDto } from "../api/types";
 
-/** "#/approval/<token>" -> { token, action }; null for any other hash. The action shown is the one signed into the
- * token (from the backend); a "?a=" left in an old link is only read here for the tests and never decides anything. */
-export function parseApprovalHash(hash: string): { token: string; action: "approve" | "reject" | null } | null {
-  const m = /^#\/?approval\/([^?/#]{1,200})(?:\?(.*))?$/.exec(hash);
+const fmtStamp = (ms: number) =>
+  new Date(ms).toLocaleString(undefined, { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
+
+export type ApprovalActionKind = "approve" | "reject";
+
+export function parseApprovalHash(hash: string): { token: string; action: ApprovalActionKind | null } | null {
+  const m = /^#\/?approval\/([^?]+)(?:\?(.*))?$/.exec(hash || "");
   if (!m) return null;
-  const a = new URLSearchParams(m[2] ?? "").get("a");
-  return { token: decodeURIComponent(m[1]), action: a === "approve" || a === "reject" ? a : null };
+  let token = "";
+  try {
+    token = decodeURIComponent(m[1]).trim();
+  } catch {
+    return null;
+  }
+  if (!token) return null;
+  const q = new URLSearchParams(m[2] ?? "");
+  const a = q.get("a");
+  const action: ApprovalActionKind | null = a === "approve" || a === "reject" ? a : null;
+  return { token, action };
 }
 
-type Phase = { kind: "loading" } | { kind: "error"; status: number; text: string } | { kind: "ready"; data: ApprovalDto; at: number };
-
-function visitorDescription(visitor: string): string {
-  const clean = (visitor || "").trim();
-  if (!clean || clean === "Unknown" || clean === "Unknown Visitor") {
-    return "Unknown person detected at your entrance.";
-  }
-  if (clean.endsWith("(uncertain match)")) {
-    const name = clean.slice(0, -"(uncertain match)".length).trim();
-    return `${name || "Registered visitor"} detected (uncertain match) at your entrance.`;
-  }
-  return `Recognized visitor: ${clean} detected at your entrance.`;
+function cameraLabel(id: string | null): string {
+  return id ? id.replace(/-/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()) : "Front Entrance";
 }
 
-export function ApprovalPage({ token }: { token: string }) {
-  const now = useClock().getTime();
-  const [phase, setPhase] = useState<Phase>({ kind: "loading" });
-  const [busyAction, setBusyAction] = useState<"approve" | "reject" | null>(null);
-  const [failure, setFailure] = useState<string | null>(null);
+export function ApprovalPage({ token }: { token: string; suggestedAction?: ApprovalActionKind | null }) {
+  const [data, setData] = useState<ApprovalDto | null>(null);
+  const [enrollment, setEnrollment] = useState<TrustedEnrollmentDto | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState<"approve" | "reject" | "trust" | "cancel" | null>(null);
+  const [friendName, setFriendName] = useState("");
+  const [notice, setNotice] = useState<{ tone: "ok" | "bad" | "info"; text: string } | null>(null);
+  const [now, setNow] = useState(() => Date.now());
 
-  const load = () =>
-    api.approval(token).then(
-      (data) => setPhase({ kind: "ready", data, at: Date.now() }),
-      (e) => setPhase({ kind: "error", status: e instanceof ApiError ? e.status : 0, text: errText(e) }),
-    );
-  useEffect(() => {
-    void load();
+  const load = useCallback(async () => {
+    try {
+      const r = await api.approval(token);
+      setData(r);
+      setEnrollment(r.trusted_enrollment ?? null);
+      setError(null);
+    } catch (e) {
+      const err = e as ApiError;
+      setError(err.message || "Could not load this access request.");
+    }
   }, [token]);
 
-  const d = phase.kind === "ready" ? phase.data : null;
-  const left = d && phase.kind === "ready" ? Math.max(0, Math.round(d.remaining_s - (now - phase.at) / 1000)) : 0;
-  const open = !!d && d.state === "pending" && !d.used && left > 0;
-  const outcome = d?.result?.outcome;
+  useEffect(() => {
+    load();
+    const tick = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(tick);
+  }, [load]);
 
-  const decide = async (choice: "approve" | "reject") => {
-    if (!d || busyAction) return;
-    setBusyAction(choice);
-    setFailure(null);
+  const left = data ? Math.max(0, Math.round(data.created_at + data.timeout_s - now / 1000)) : 0;
+  const open = !!data && data.state === "pending" && !data.used && left > 0;
+  const wasAllowed = data?.result?.outcome === "ALLOW";
+  const canTrust = !!data && !enrollment?.state?.match(/^(scanning|completed)$/) && (open || wasAllowed || enrollment?.state === "failed" || enrollment?.state === "cancelled");
+
+  const decide = async (action: ApprovalActionKind) => {
+    if (!data || busy) return;
+    setBusy(action);
+    setNotice(null);
     try {
-      if (choice === d.action) {
-        const updated = await api.decideApproval(token, choice);
-        setPhase({ kind: "ready", data: updated, at: Date.now() });
-      } else {
-        await api.resolveHold(d.hold_id, choice);
-        await load();
-      }
+      const res =
+        data.action === action
+          ? await api.decideApproval(token, action)
+          : await api.resolveHold(data.hold_id, action).then((r) => ({
+              ...data,
+              state: "resolved" as const,
+              used: true,
+              door: r.door,
+              decision: r.decision,
+              result: { outcome: r.decision.outcome as "ALLOW" | "DENY", actor: r.decision.actor, created_at: r.decision.created_at },
+            }));
+      setData(res);
+      setNotice({
+        tone: action === "approve" ? "ok" : "bad",
+        text:
+          action === "approve"
+            ? "Approved once! The door opened for 10 seconds and will relock automatically. This visitor was NOT saved as a Trusted Friend."
+            : "Access denied. The door stays locked and the denial announcement has been triggered.",
+      });
     } catch (e) {
-      setFailure(errText(e));
+      setNotice({ tone: "bad", text: (e as Error).message });
       await load();
+    } finally {
+      setBusy(null);
     }
-    setBusyAction(null);
   };
 
+  const startTrusted = async () => {
+    if (!data || busy) return;
+    setBusy("trust");
+    setNotice(null);
+    try {
+      const res = await api.startTrustedFromApproval(token, friendName.trim() || undefined);
+      setEnrollment(res.enrollment);
+      setNotice({
+        tone: "info",
+        text: "Face scanning started! Open Live Monitoring on the laptop to complete the guided face scan. The door stays locked until enrollment completes.",
+      });
+      await load();
+    } catch (e) {
+      setNotice({ tone: "bad", text: (e as Error).message });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const cancelTrusted = async () => {
+    if (!enrollment || busy) return;
+    setBusy("cancel");
+    try {
+      const r = await api.cancelTrustedEnrollment(enrollment.id);
+      setEnrollment(r.enrollment);
+      setNotice({ tone: "info", text: "Face scanning cancelled. The visitor was NOT saved as a Trusted Friend." });
+    } catch (e) {
+      setNotice({ tone: "bad", text: (e as Error).message });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const isUnknown = data?.visitor === "Unknown";
+  const statusText =
+    enrollment?.state === "scanning"
+      ? "Face Scanning in Progress"
+      : enrollment?.state === "completed"
+        ? "Registered as Trusted Friend"
+        : enrollment?.state === "failed"
+          ? "Enrollment Failed"
+          : open
+            ? "Waiting for Approval"
+            : data?.result?.outcome === "ALLOW"
+              ? "Approved Once"
+              : data?.result?.outcome === "DENY"
+                ? "Denied"
+                : data?.state === "expired" || (data?.state === "pending" && left <= 0)
+                  ? "Expired"
+                  : "Closed";
+
   return (
-    <div
-      class="min-h-screen w-full flex flex-col"
-      style={{ background: "#efeae2", fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" }}
-      data-testid="approval-page"
-    >
-      {/* SMART HOME SECURITY brand bar */}
-      <header
-        class="w-full px-14 py-10 text-white shadow-sm"
-        style={{ background: "#075e54" }}
+    <div class="flex min-h-screen items-center justify-center bg-[#060b16] p-16 text-white">
+      <main
+        class="w-full max-w-420 overflow-hidden rounded-20 border border-[rgba(120,165,255,0.28)] bg-[#131d2b] shadow-2xl"
+        data-testid="approval-card"
       >
-        <div class="mx-auto flex w-full max-w-[30rem] items-center gap-10">
-          <span
-            class="grid h-36 w-36 shrink-0 place-items-center rounded-full bg-white"
-            aria-hidden="true"
-          >
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
-              <path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-9.5Z" fill="#0e4a8a" />
-              <circle cx="17.5" cy="17.5" r="5" fill="#ffffff" />
-              <path d="m15.5 17.5 1.3 1.3 2.7-2.8" stroke="#0e4a8a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
+        {/* Header bar */}
+        <header class="flex items-center gap-12 border-b border-white/10 bg-[#0d1624] px-18 py-14">
+          <span class="grid h-40 w-40 shrink-0 place-items-center rounded-full bg-[#1d4ed8]/25 text-[#60a5fa]">
+            <Icon name="shieldCheck" size="1.4rem" strokeWidth={2.2} />
           </span>
           <div class="min-w-0">
-            <h1 class="m-0 text-15 font-bold tracking-wide leading-tight text-white">SMART HOME SECURITY</h1>
-            <p class="m-0 mt-1 text-11 text-[#c8efe4]">Secure visitor access approval</p>
+            <div class="text-11 font-bold tracking-[0.08em] text-[#60a5fa] uppercase">Smart Home Security</div>
+            <h1 class="m-0 flex items-center gap-6 text-17 font-bold text-white">
+              <Icon name="bell" size="1rem" class="text-[#f87171]" /> Visitor Detected!
+            </h1>
           </div>
-        </div>
-      </header>
+        </header>
 
-      <main class="mx-auto flex w-full max-w-[30rem] flex-1 flex-col gap-12 px-12 py-16" aria-label="Visitor approval">
-        <section
-          class="rounded-16 bg-white p-14 text-[#111827] shadow-md"
-          style={{ border: "1px solid rgba(15, 23, 42, 0.08)" }}
-        >
-          {phase.kind === "loading" && <p class="m-0 py-16 text-center text-14 text-[#475569]">Loading access request…</p>}
-
-          {phase.kind === "error" && (
-            <div class="grid gap-8" role="alert" data-testid="approval-error" data-status={phase.status}>
-              <div class="flex items-center gap-8">
-                <span aria-hidden="true" class="text-18">🚨</span>
-                <h2 class="m-0 text-16 font-bold text-[#0f172a]">
-                  {phase.status === 410
-                    ? "THIS REQUEST HAS EXPIRED"
-                    : phase.status === 401
-                    ? "ADMIN SIGN-IN REQUIRED"
-                    : phase.status === 409
-                    ? "REQUEST ALREADY ANSWERED"
-                    : "INVALID APPROVAL LINK"}
-                </h2>
-              </div>
-              <p class="m-0 text-13 text-[#475569]">{phase.text}</p>
-              <p class="m-0 rounded-10 bg-[#f8fafc] px-10 py-8 text-12 text-[#334155]" style={{ border: "1px solid #e2e8f0" }}>
-                The door stays <b>LOCKED</b>. Open Live Monitoring on your dashboard to review active visitors.
-              </p>
-              {phase.status === 401 && (
-                <button
-                  type="button"
-                  class="mt-4 cursor-pointer rounded-10 border-0 px-14 py-10 text-14 font-bold text-white"
-                  style={{ background: "#075e54" }}
-                  onClick={() => {
-                    setPhase({ kind: "loading" });
-                    void load();
-                  }}
-                >
-                  Sign in / pair phone
-                </button>
-              )}
+        <div class="grid gap-14 p-18">
+          {error && !data && (
+            <div class="rounded-12 border border-[#ef4444]/40 bg-[#450a0a]/60 p-14 text-13 text-[#fecaca]" role="alert">
+              <div class="font-semibold">Unable to open access request</div>
+              <div class="mt-4 opacity-90">{error}</div>
             </div>
           )}
 
-          {d && (
-            <div class="grid gap-10">
-              {/* Alert heading */}
-              <div class="flex items-center gap-8">
-                <span class="grid h-28 w-28 shrink-0 place-items-center rounded-full bg-[#fee2e2]" aria-hidden="true">
-                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none">
-                    <path d="M7 18h10l-1-8a4 4 0 1 0-8 0l-1 8Z" fill="#dc2626" />
-                    <path d="M5 20h14" stroke="#991b1b" stroke-width="2" stroke-linecap="round" />
-                    <path d="M12 2v2M4.5 6.5l1.4 1.4M19.5 6.5l-1.4 1.4" stroke="#dc2626" stroke-width="2" stroke-linecap="round" />
-                  </svg>
-                </span>
-                <h2 class="m-0 text-16 font-extrabold tracking-tight text-[#0f172a]">HOME ACCESS REQUEST</h2>
-              </div>
+          {!data && !error && <div class="py-24 text-center text-13 text-[#94a3b8]">Loading visitor request…</div>}
 
-              {/* Visitor photograph */}
-              {d.has_photo ? (
-                <div class="overflow-hidden rounded-10 bg-[#f1f5f9]" style={{ border: "1px solid #e2e8f0" }}>
+          {data && (
+            <>
+              {/* Visitor photo */}
+              <div class="overflow-hidden rounded-14 border border-white/10 bg-[#070d18]">
+                {data.has_photo ? (
                   <AuthedImg
-                    src={`${apiBase()}${api.approvalPhotoPath(token)}`}
-                    alt="Visitor photograph"
-                    class="block w-full object-cover"
-                    style={{ maxHeight: "20rem" }}
+                    src={api.approvalPhotoPath(token)}
+                    alt="Visitor snapshot"
+                    class="block max-h-280 w-full object-cover"
+                    data-testid="approval-photo"
                   />
+                ) : (
+                  <div class="grid h-180 place-items-center text-12 text-[#94a3b8]">No visitor snapshot saved</div>
+                )}
+              </div>
+
+              {/* Request details */}
+              <dl class="m-0 grid gap-8 rounded-12 border border-white/10 bg-[#0b1320] p-12 text-13">
+                <div class="flex items-center gap-8">
+                  <Icon name="users" size="1rem" class="shrink-0 text-[#60a5fa]" />
+                  <dt class="text-[#94a3b8]">Face:</dt>
+                  <dd class="m-0 font-semibold text-white">{isUnknown ? "Unknown Visitor" : data.visitor}</dd>
                 </div>
-              ) : (
+                <div class="flex items-center gap-8">
+                  <Icon name="clock" size="1rem" class="shrink-0 text-[#93c5fd]" />
+                  <dt class="text-[#94a3b8]">Time:</dt>
+                  <dd class="m-0 text-white">{fmtStamp(data.created_at * 1000)}</dd>
+                </div>
+                <div class="flex items-center gap-8">
+                  <Icon name="info" size="1rem" class="shrink-0 text-[#60a5fa]" />
+                  <dt class="text-[#94a3b8]">Request ID:</dt>
+                  <dd class="m-0 font-semibold tabular-nums text-white">#SHS-{data.hold_id}</dd>
+                </div>
+                <div class="flex items-center gap-8">
+                  <Icon name="circlePause" size="1rem" class="shrink-0 text-[#fbbf24]" />
+                  <dt class="text-[#94a3b8]">Status:</dt>
+                  <dd class="m-0 font-bold text-[#fbbf24]" data-testid="approval-status">
+                    {statusText}
+                    {open ? ` (${left}s left)` : ""}
+                  </dd>
+                </div>
+                <div class="flex items-center gap-8">
+                  <Icon name="camera" size="1rem" class="shrink-0 text-[#94a3b8]" />
+                  <dt class="text-[#94a3b8]">Camera:</dt>
+                  <dd class="m-0 text-[#cbd5e1]">{cameraLabel(data.camera_id)}</dd>
+                </div>
+              </dl>
+
+              {notice && (
                 <div
-                  class="rounded-10 bg-[#f8fafc] px-12 py-16 text-center text-12 text-[#64748b]"
-                  style={{ border: "1px dashed #cbd5e1" }}
+                  role="status"
+                  class={`rounded-12 border px-12 py-10 text-12 leading-snug ${
+                    notice.tone === "ok"
+                      ? "border-[#22c55e]/40 bg-[#052e16]/70 text-[#bbf7d0]"
+                      : notice.tone === "bad"
+                        ? "border-[#ef4444]/40 bg-[#450a0a]/70 text-[#fecaca]"
+                        : "border-[#3b82f6]/40 bg-[#172554]/70 text-[#bfdbfe]"
+                  }`}
                 >
-                  No visitor photograph was saved for this request.
+                  {notice.text}
                 </div>
               )}
 
-              {/* Visitor description */}
-              <p class="m-0 text-15 font-medium leading-snug text-[#111827]">
-                {visitorDescription(d.visitor)}
-              </p>
-
-              <hr class="my-2 border-0 border-t border-[#e2e8f0]" />
-
-              {/* Request metadata matching reference card */}
-              <div class="grid gap-4 text-14 text-[#1e293b]" data-testid="approval-details">
-                <div class="flex flex-wrap items-baseline justify-between gap-6">
-                  <span>
-                    Access request ID: <b class="font-bold text-[#0f172a]">REQ-{d.hold_id}</b>
-                  </span>
-                  <span class="text-12 text-[#64748b]">
-                    {new Date(d.created_at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
-                    {d.camera_id ? ` · ${d.camera_id}` : ""}
-                  </span>
+              {/* Active / completed / failed enrollment card */}
+              {enrollment?.state === "scanning" && (
+                <div class="grid gap-10 rounded-12 border border-[#3b82f6]/50 bg-[#172554]/60 p-12 text-12" data-testid="approval-scanning">
+                  <div class="flex items-center gap-8 font-bold text-[#93c5fd]">
+                    <Icon name="scanFace" size="1.1rem" /> Trusted Friend Registration – Face Scanning in Progress
+                  </div>
+                  <p class="m-0 text-[#dbeafe]">
+                    Ask the visitor to face the door camera in <b>Live Monitoring</b> and follow the on-screen head turn prompts.
+                    The door stays locked until enrollment completes.
+                  </p>
+                  <div class="flex flex-wrap gap-8">
+                    <a
+                      href="#/live-monitoring"
+                      class="inline-flex h-34 items-center gap-6 rounded-full bg-[#2563eb] px-14 text-12 font-semibold text-white no-underline"
+                    >
+                      <Icon name="camera" size="0.95rem" /> Open Live Monitoring
+                    </a>
+                    <button
+                      type="button"
+                      class="h-34 cursor-pointer rounded-full border border-white/25 bg-transparent px-14 text-12 font-semibold text-white"
+                      disabled={busy !== null}
+                      onClick={cancelTrusted}
+                    >
+                      {busy === "cancel" ? "Cancelling…" : "Cancel Scan"}
+                    </button>
+                  </div>
                 </div>
-                <div class="text-12 text-[#64748b]">
-                  Date: {new Date(d.created_at * 1000).toLocaleDateString()} · {new Date(d.created_at * 1000).toLocaleTimeString()}
+              )}
+
+              {enrollment?.state === "completed" && (
+                <div class="rounded-12 border border-[#22c55e]/50 bg-[#052e16]/70 p-12 text-12 text-[#bbf7d0]" data-testid="approval-trusted-done">
+                  <div class="font-bold">Trusted Friend Registered Successfully!</div>
+                  <p class="mt-4 mb-0">
+                    {enrollment.visitor_name ?? "This visitor"} is now registered as a Trusted Friend. Future visits can be
+                    automatically authorized while their permission remains active.
+                  </p>
                 </div>
-                <div class="mt-2 flex flex-wrap items-center gap-6 text-13" data-testid="approval-status" data-state={open ? "pending" : outcome ?? d.state}>
-                  <span class="text-[#1e293b]">Status:</span>
-                  {open ? (
-                    <span class="font-extrabold tracking-wide text-[#15803d]">
-                      WAITING FOR ADMIN APPROVAL
-                    </span>
-                  ) : outcome === "ALLOW" ? (
-                    <span class="font-extrabold text-[#15803d]">APPROVED — DOOR UNLOCKED</span>
-                  ) : outcome === "DENY" ? (
-                    <span class="font-extrabold text-[#dc2626]">
-                      {d.state === "expired" ? "EXPIRED — DOOR LOCKED" : "DENIED — DOOR LOCKED"}
-                    </span>
-                  ) : (
-                    <span class="font-extrabold text-[#dc2626]">
-                      {d.state === "expired" || left <= 0 ? "EXPIRED — DOOR LOCKED" : "ALREADY ANSWERED"}
-                    </span>
-                  )}
+              )}
+
+              {(enrollment?.state === "failed" || enrollment?.state === "cancelled") && (
+                <div class="rounded-12 border border-[#f59e0b]/45 bg-[#451a03]/60 p-12 text-12 text-[#fde68a]" data-testid="approval-trusted-failed">
+                  <div class="font-bold">Trusted Friend enrollment did not complete</div>
+                  <p class="mt-4 mb-0">{enrollment.reason || "No face record was saved. The door remains locked."}</p>
+                </div>
+              )}
+
+              {/* Primary actions (stacked pill buttons matching reference design) */}
+              {(open || canTrust) && (
+                <div class="grid gap-10">
+                  <div class="text-center text-14 font-semibold text-white">
+                    {open ? "Allow this visitor to enter?" : "Trusted Friend registration"}
+                  </div>
+
                   {open && (
-                    <span class="ml-auto rounded-full bg-[#f1f5f9] px-8 py-2 text-11 font-semibold tabular-nums text-[#334155]">
-                      {left}s left
-                    </span>
+                    <>
+                      <button
+                        type="button"
+                        data-testid="approval-approve-once"
+                        disabled={busy !== null}
+                        onClick={() => decide("approve")}
+                        class="flex h-44 w-full cursor-pointer items-center justify-center gap-8 rounded-full border-0 bg-[#22c55e] text-14 font-bold tracking-[0.02em] text-white shadow-md hover:bg-[#16a34a] disabled:opacity-60"
+                      >
+                        <Icon name="check" size="1.15rem" strokeWidth={2.8} />
+                        {busy === "approve" ? "Approving…" : "APPROVE ONCE"}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="approval-deny"
+                        disabled={busy !== null}
+                        onClick={() => decide("reject")}
+                        class="flex h-44 w-full cursor-pointer items-center justify-center gap-8 rounded-full border-0 bg-[#e11d48] text-14 font-bold tracking-[0.02em] text-white shadow-md hover:bg-[#be123c] disabled:opacity-60"
+                      >
+                        <Icon name="x" size="1.15rem" strokeWidth={2.8} />
+                        {busy === "reject" ? "Denying…" : "DENY"}
+                      </button>
+                    </>
+                  )}
+
+                  {canTrust && (
+                    <div class="grid gap-8 pt-2">
+                      <input
+                        type="text"
+                        maxLength={80}
+                        placeholder="Friend's name (optional, e.g. Priya)"
+                        aria-label="Trusted Friend name"
+                        value={friendName}
+                        onInput={(e) => setFriendName((e.target as HTMLInputElement).value)}
+                        class="h-38 w-full rounded-10 border border-[#3b82f6]/40 bg-[#0b1320] px-12 text-13 text-white placeholder-[#64748b]"
+                      />
+                      <button
+                        type="button"
+                        data-testid="approval-save-trusted"
+                        disabled={busy !== null}
+                        onClick={startTrusted}
+                        class="flex h-44 w-full cursor-pointer items-center justify-center gap-8 rounded-full border-0 bg-[#2563eb] text-14 font-bold tracking-[0.02em] text-white shadow-md hover:bg-[#1d4ed8] disabled:opacity-60"
+                      >
+                        <Icon name="users" size="1.15rem" strokeWidth={2.4} />
+                        {busy === "trust"
+                          ? "Starting Face Scan…"
+                          : enrollment?.state === "failed" || enrollment?.state === "cancelled"
+                            ? "RETRY SAVE AS TRUSTED FRIEND"
+                            : "SAVE AS TRUSTED FRIEND"}
+                      </button>
+                    </div>
                   )}
                 </div>
-              </div>
-
-              {d.result && (
-                <p class="m-0 text-11 text-[#64748b]" data-testid="approval-result">
-                  Recorded by {d.result.actor} · {new Date(d.result.created_at * 1000).toLocaleTimeString()}
-                </p>
               )}
 
-              {failure && (
-                <p class="m-0 rounded-8 bg-[#fee2e2] px-10 py-6 text-12 font-medium text-[#b91c1c]" role="alert" data-testid="approval-failure">
-                  {failure}
-                </p>
-              )}
-
-              {/* Side-by-side green APPROVE and red DENY pill buttons */}
-              {open && (
-                <div class="mt-2 grid grid-cols-2 gap-10" data-testid="approval-confirm" data-action={d.action}>
-                  <button
-                    type="button"
-                    disabled={busyAction !== null}
-                    onClick={() => decide("approve")}
-                    data-testid={d.action === "approve" ? "approval-confirm-yes" : "approval-approve-btn"}
-                    class="flex cursor-pointer items-center justify-center gap-8 rounded-12 px-10 py-10 text-15 font-extrabold tracking-wide transition disabled:cursor-not-allowed disabled:opacity-60"
-                    style={{
-                      background: "#dcfce7",
-                      border: "1.5px solid #86efac",
-                      color: "#15803d",
-                    }}
-                  >
-                    <span class="grid h-24 w-24 shrink-0 place-items-center rounded-full" style={{ background: "#16a34a" }} aria-hidden="true">
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
-                        <path d="m5 12 5 5L20 7" stroke="#ffffff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
-                      </svg>
-                    </span>
-                    <span>{busyAction === "approve" ? "OPENING…" : "APPROVE"}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={busyAction !== null}
-                    onClick={() => decide("reject")}
-                    data-testid={d.action === "reject" ? "approval-confirm-yes" : "approval-deny-btn"}
-                    class="flex cursor-pointer items-center justify-center gap-8 rounded-12 px-10 py-10 text-15 font-extrabold tracking-wide transition disabled:cursor-not-allowed disabled:opacity-60"
-                    style={{
-                      background: "#fee2e2",
-                      border: "1.5px solid #fca5a5",
-                      color: "#dc2626",
-                    }}
-                  >
-                    <span class="grid h-24 w-24 shrink-0 place-items-center rounded-full" style={{ background: "#dc2626" }} aria-hidden="true">
-                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none">
-                        <path d="M6 6l12 12M18 6 6 18" stroke="#ffffff" stroke-width="3" stroke-linecap="round" />
-                      </svg>
-                    </span>
-                    <span>{busyAction === "reject" ? "DENYING…" : "DENY"}</span>
-                  </button>
-                </div>
-              )}
-
-              <div class="flex items-center justify-end pt-2 text-11 text-[#64748b]">
-                <span>{new Date(d.created_at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
-              </div>
-            </div>
+              <p class="m-0 text-center text-11 text-[#94a3b8]">
+                Every action requires administrator authorization and goes through AccessEngine. Opening this page never unlocks the door.
+              </p>
+            </>
           )}
-        </section>
-
-        <p class="m-0 text-center text-11 text-[#475569]">
-          Secured by AccessEngine · One-time approval unlocks the virtual door for 10 seconds then automatically relocks.
-        </p>
+        </div>
       </main>
-      <AdminTokenDialog />
     </div>
   );
 }

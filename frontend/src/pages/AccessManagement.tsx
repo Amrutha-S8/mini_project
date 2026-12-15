@@ -10,47 +10,29 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preac
 import { Icon } from "../components/Icon";
 import { Portal } from "../components/Portal";
 import { MemberAvatar } from "../components/Avatar";
-import { api, subscribeEvents } from "../api/client";
-import { backendState } from "../lib/backend";
+import { api } from "../api/client";
 import type { MemberDto, SystemStatusDto } from "../api/types";
 import { navigate, useDismiss } from "../lib/hooks";
 import { enrollBadge } from "../access/logic";
 import { MemberDialog } from "../access/MemberDialog";
 import { ConfirmDialog, Toasts, useToasts } from "../access/ui";
-import { MemberAccessDialog, PendingApprovalsDialog, describeSchedule } from "../access/MemberAccessDialog";
+import { MemberAccessDialog, describeSchedule } from "../access/MemberAccessDialog";
 import { Card, CardTitle, useAccessData } from "../access/shared";
-import { GuestsDialog } from "../guests/GuestsDialog";
+import { TrustedFriendsCard } from "../access/TrustedFriendsCard";
 
 /* ------------------------------------------------------------------ page */
 
 export function AccessManagement() {
   const d = useAccessData();
   const toasts = useToasts();
-  const [dialog, setDialog] = useState<{ kind: "add" } | { kind: "pending" } | { kind: "guests" } | { kind: "edit" | "access" | "remove"; member: MemberDto } | null>(null);
+  const [dialog, setDialog] = useState<{ kind: "add" } | { kind: "edit" | "access" | "remove"; member: MemberDto } | null>(null);
   const close = () => setDialog(null);
-  // visitors who verified their phone and wait for the homeowner (the button shows the count)
-  const [waiting, setWaiting] = useState<number | null>(null);
-  useEffect(() => {
-    const ctl = new AbortController();
-    const load = () => api.visitorRequests("pending", ctl.signal).then((r) => setWaiting(r.length), () => setWaiting(null));
-    load();
-    // new visitor requests arrive as live events; the slow timer only covers a missed event. No requests while the
-    // backend is known to be offline or the tab is hidden.
-    const unsub = subscribeEvents((e) => { if (e.type === "visitor" || e.type === "guest") load(); }, (connected) => { if (connected) load(); });
-    const t = window.setInterval(() => { if (!document.hidden && backendState() !== "offline") load(); }, 15000);
-    return () => { ctl.abort(); window.clearInterval(t); unsub(); };
-  }, []);
-  useEffect(() => {
-    if (dialog === null) api.visitorRequests("pending").then((r) => setWaiting(r.length), () => {}); // counts after a dialog closes
-  }, [dialog]);
 
   return (
     <>
       <FamilyCard members={d.members} error={d.error} onAdd={() => setDialog({ kind: "add" })}
         onEdit={(m) => setDialog({ kind: "edit", member: m })}
         onAccess={(m) => setDialog({ kind: "access", member: m })}
-        onPending={() => setDialog({ kind: "pending" })}
-        onGuests={() => setDialog({ kind: "guests" })} waiting={waiting}
         onRemove={(m) => setDialog({ kind: "remove", member: m })}
         onRetry={async (m) => {
           try {
@@ -62,13 +44,12 @@ export function AccessManagement() {
           d.loadMembers().catch(() => {});
         }} />
       <EnrollmentStatusCard members={d.members} status={d.status} error={d.error} />
+      <TrustedFriendsCard onToast={(tone, text) => toasts.push(tone, text, 9000)} />
       <GuidelinesCard />
 
       {dialog?.kind === "add" && <MemberDialog member={null} onClose={close} onSaved={(r) => { toasts.push(r.tone, r.text, 9000); d.loadMembers(); }} />}
       {dialog?.kind === "edit" && <MemberDialog member={dialog.member} onClose={close} onSaved={(r) => { toasts.push(r.tone, r.text, 9000); d.loadMembers(); }} />}
       {dialog?.kind === "access" && <MemberAccessDialog member={dialog.member} onClose={close} onSaved={(t, tone) => { toasts.push(tone, t, 9000); d.loadMembers(); }} />}
-      {dialog?.kind === "pending" && <PendingApprovalsDialog onClose={close} onChanged={(text, tone) => toasts.push(tone, text, 9000)} />}
-      {dialog?.kind === "guests" && <GuestsDialog onClose={close} initialTab={waiting ? "requests" : "guests"} onChanged={(t, tone) => toasts.push(tone, t, 9000)} />}
       {dialog?.kind === "remove" && (
         <ConfirmDialog
           title={`Remove ${dialog.member.name}?`}
@@ -90,11 +71,8 @@ export function AccessManagement() {
 
 /* ------------------------------------------------------------------ family members */
 
-function FamilyCard({ members, error, onAdd, onEdit, onAccess, onPending, onGuests, waiting, onRemove, onRetry }: {
+function FamilyCard({ members, error, onAdd, onEdit, onAccess, onRemove, onRetry }: {
   onAccess: (m: MemberDto) => void;
-  onPending: () => void;
-  onGuests: () => void;
-  waiting: number | null;
   members: MemberDto[] | null;
   error: string | null;
   onAdd: () => void;
@@ -107,14 +85,6 @@ function FamilyCard({ members, error, onAdd, onEdit, onAccess, onPending, onGues
       <div class="am-head flex items-center justify-between gap-8">
         <CardTitle icon="users">Family Members</CardTitle>
         <span class="flex flex-wrap gap-8">
-          <button type="button" class={`am-btn am-btn-sm inline-flex items-center gap-6 ${waiting ? "visitor-chip-alert" : ""}`} onClick={onGuests} data-testid="am-guests"
-            title="Visitor requests waiting for approval, and registered guests">
-            <Icon name="userPlus" size="0.85rem" /> Guests{waiting ? ` · ${waiting} waiting` : ""}
-          </button>
-          <button type="button" class="am-btn am-btn-sm inline-flex items-center gap-6" onClick={onPending} data-testid="am-pending"
-            title="Pending approvals: faces AccessEngine put on HOLD" aria-label="Pending approvals">
-            <Icon name="circlePause" size="0.85rem" /> HOLDs
-          </button>
           <button type="button" class="neon-button am-add inline-flex h-28 cursor-pointer items-center gap-6 rounded-8 px-12 text-12 font-medium" onClick={onAdd}>
             <Icon name="plus" size="0.875rem" strokeWidth={2.6} /> Add Member
           </button>

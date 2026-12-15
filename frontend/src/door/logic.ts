@@ -130,14 +130,18 @@ export function faceDoorChip(face: Pick<FaceDto, "last_decision">, door: DoorDto
 
 export const PHRASES = {
   welcome: (name: string) => `Welcome, ${name}. Your access is approved. The door is open. You can enter, please.`,
+  trustedWelcome: "Welcome back. You are authorized. The door is opening.",
   opened: "The door is open.",
-  closed: "The door is now closed. Thank you.",
-  denied: "Sorry, your identity is recognized, but you are not eligible to enter. Please contact the administrator.",
-  unknown: "Please wait. Your access is waiting for admin approval.",
-  waiting: "Please wait while the administrator reviews your access request.",
-  approved: "Access approved by administrator.",
-  rejected: "Your access request was rejected by the administrator.",
-  expired: "Your access request has expired. The door will remain closed. Please contact the administrator.",
+  closed: "The door is now locked.",
+  denied: "Access denied. The door remains locked.",
+  unknown: "Unknown visitor detected.",
+  waiting: "Please wait. Administrator approval is required.",
+  scanning: "Please wait a moment. We are automatically capturing your photo.",
+  captured: "Photo captured successfully. Please enter your name.",
+  trustedRegistered: "Trusted Friend registration completed successfully.",
+  approved: "Access approved. The door is opening.",
+  rejected: "Access denied. The door remains locked.",
+  expired: "Your access request has expired. The door remains locked.",
 } as const;
 
 export interface Phrase {
@@ -145,44 +149,96 @@ export interface Phrase {
   text: string;
   /** what it is about: the same subject is not repeated within the repeat window */
   subject: string;
+  /** stable request / workflow id (used so one access request never repeats or replays after resolved/expired) */
+  requestId?: string;
+  /** announcement lifecycle role */
+  kind?: "wait" | "decision" | "scan" | "door";
+  /** explicit administrator decisions / enrollment steps (kept for backwards compatibility) */
+  priority?: "decision";
 }
 
 /**
- * The announcement for one backend event, or null. Only recorded AccessEngine decisions and real door changes are
- * announced, never a guess from the camera. `doorWasOpen`: the door state before this event (for "now closed").
+ * Announcements for one backend event, in speaking order.
+ * Only recorded AccessEngine decisions, door state transitions, and Trusted Friend milestones are announced;
+ * camera frame events never trigger speech directly.
  */
-export function phraseFor(e: EventDto, doorWasOpen: boolean): Phrase | null {
-  const d = (e.data ?? {}) as Partial<DecisionDto> & { step?: string; state?: string };
+export function phrasesFor(e: EventDto, doorWasOpen: boolean): Phrase[] {
+  const d = (e.data ?? {}) as Partial<DecisionDto> & {
+    step?: string;
+    state?: string;
+    hold_id?: number;
+    enrollment_id?: number;
+    request_id?: number;
+  };
   if (e.type === "door_state") {
-    if (d.state === "LOCKED" && doorWasOpen) return { text: PHRASES.closed, subject: "door" };
-    return null;
+    if (d.state === "LOCKED" && doorWasOpen) return [{ text: PHRASES.closed, subject: "door", kind: "door" }];
+    return [];
   }
   if (e.type === "guest") {
-    // the visitor's request at the door: rejected by the homeowner (approval with entry is an access_decision below)
-    if (d.step === "rejected") return { text: PHRASES.rejected, subject: `visitor:${(d as { request_id?: number }).request_id ?? ""}` };
-    return null;
+    if (d.step === "trusted_scan_started") {
+      const req = d.hold_id ? `hold:${d.hold_id}` : `enr:${d.enrollment_id ?? e.id}`;
+      return [{ text: PHRASES.scanning, subject: req, requestId: req, kind: "scan", priority: "decision" }];
+    }
+    if (d.step === "trusted_registered") {
+      const req = d.hold_id ? `hold:${d.hold_id}` : `enr:${d.enrollment_id ?? e.id}`;
+      return [{ text: PHRASES.trustedRegistered, subject: req, requestId: req, kind: "decision", priority: "decision" }];
+    }
+    if (d.step === "rejected") {
+      const req = `visitor:${d.request_id ?? ""}`;
+      return [{ text: PHRASES.rejected, subject: req, requestId: req, kind: "decision", priority: "decision" }];
+    }
+    return [];
   }
   if (e.type === "visitor") {
-    if (d.step === "approval_needed") return { text: PHRASES.waiting, subject: `visitor:${(d as { request_id?: number }).request_id ?? ""}` };
-    if (d.step === "expired") return { text: PHRASES.expired, subject: `visitor:${(d as { request_id?: number }).request_id ?? ""}` };
-    return null;
+    const req = `visitor:${d.request_id ?? ""}`;
+    if (d.step === "approval_needed") return [{ text: PHRASES.waiting, subject: req, requestId: req, kind: "wait" }];
+    if (d.step === "expired") return [{ text: PHRASES.expired, subject: req, requestId: req, kind: "decision" }];
+    return [];
   }
-  if (e.type !== "access_decision" || !d.outcome) return null;
+  if (e.type !== "access_decision" || !d.outcome) return [];
   const who = whoOf(d as DecisionDto);
   const subject = who ? `person:${who}` : `unknown:${e.camera_id ?? ""}`;
   if (d.outcome === "ALLOW") {
-    if (d.kind === "AUTO" && who) return { text: PHRASES.welcome(d.guest_name ?? d.member_name ?? who), subject };
-    if (d.kind === "MANUAL" && (d.parent_id || d.evidence === "homeowner")) return { text: PHRASES.approved, subject: `approved:${d.parent_id ?? e.decision_id}` };
-    return { text: PHRASES.opened, subject: "door" }; // manual override
+    const req = d.parent_id ? `hold:${d.parent_id}` : undefined;
+    if (d.kind === "AUTO" && d.guest_id) {
+      return [{ text: PHRASES.trustedWelcome, subject: `trusted:${d.guest_id}`, kind: "decision", priority: "decision" }];
+    }
+    if (d.kind === "AUTO" && who) {
+      return [{ text: PHRASES.welcome(d.guest_name ?? d.member_name ?? who), subject, kind: "decision", priority: "decision" }];
+    }
+    if (d.kind === "MANUAL" && (d.parent_id || d.evidence === "homeowner")) {
+      return [{ text: PHRASES.approved, subject: `approved:${d.parent_id ?? e.decision_id ?? d.id ?? ""}`, requestId: req, kind: "decision", priority: "decision" }];
+    }
+    return [{ text: PHRASES.opened, subject: "door", kind: "door" }]; // manual override
   }
   if (d.outcome === "HOLD" && d.kind === "AUTO") {
-    // AccessEngine opens one approval request per visitor, so each request is announced once
-    return { text: isUnknown(d as DecisionDto) ? PHRASES.unknown : PHRASES.waiting, subject: `hold:${e.decision_id ?? d.id}` };
+    const holdId = e.decision_id ?? d.id ?? "";
+    const req = `hold:${holdId}`;
+    if (isUnknown(d as DecisionDto)) {
+      // Unknown visitor appears: announce detection once, then approval waiting once, then stay silent while waiting.
+      return [
+        { text: PHRASES.unknown, subject: req, requestId: req, kind: "wait" },
+        { text: PHRASES.waiting, subject: req, requestId: req, kind: "wait" },
+      ];
+    }
+    return [{ text: PHRASES.waiting, subject: req, requestId: req, kind: "wait" }];
   }
   if (d.outcome === "DENY") {
-    if (d.kind === "TIMEOUT") return { text: PHRASES.expired, subject: `hold:${d.parent_id}` };
-    if (d.kind === "MANUAL" && d.parent_id) return { text: PHRASES.rejected, subject: `hold:${d.parent_id}` };
-    if (d.kind === "AUTO" && who) return { text: PHRASES.denied, subject };
+    if (d.kind === "TIMEOUT") {
+      const req = `hold:${d.parent_id}`;
+      return [{ text: PHRASES.expired, subject: req, requestId: req, kind: "decision" }];
+    }
+    if (d.kind === "MANUAL") {
+      const req = `hold:${d.parent_id ?? e.decision_id ?? d.id ?? ""}`;
+      return [{ text: PHRASES.rejected, subject: req, requestId: req, kind: "decision", priority: "decision" }];
+    }
+    if (d.kind === "AUTO" && who) return [{ text: PHRASES.denied, subject, kind: "decision" }];
   }
-  return null;
+  return [];
+}
+
+/** Single-phrase helper (returns the primary announcement for an event, or null). */
+export function phraseFor(e: EventDto, doorWasOpen: boolean): Phrase | null {
+  const list = phrasesFor(e, doorWasOpen);
+  return list.length ? list[0] : null;
 }

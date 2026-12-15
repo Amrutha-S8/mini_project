@@ -244,6 +244,8 @@ def create_app(
                         f"({len(bad)} stored embedding(s) ignored)", data={"invalid_embeddings": len(bad)})
 
     reload_gallery()
+    from .trusted import TrustedFriendError, TrustedFriendService
+    trusted = TrustedFriendService(db, events, reload_gallery, settings.photos_dir, clock=clock)
     vision = VisionState()
     # Settings page preferences. .env values are the defaults; saved choices override them. None of them decide access.
     alert_prefs = PrefsStore(db, "alerts.", AlertPrefs(cooldown_seconds=min(COOLDOWN_MAX_S, max(COOLDOWN_MIN_S, settings.notify_cooldown_s))))
@@ -1204,6 +1206,14 @@ def create_app(
             raise HTTPException(409, str(e))
         message = ("Access approved by administrator." if body.action == "approve"
                    else "Your access request was rejected by the administrator.")
+        events.emit(
+            "guest",
+            "info" if body.action == "approve" else "warning",
+            f"Request #{hold_id} {'approved once (one-time access)' if body.action == 'approve' else 'denied'}",
+            decision_id=decision.id,
+            data={"step": "trusted_one_time_approved" if body.action == "approve" else "trusted_denied",
+                  "hold_id": hold_id, "actor": "admin (dashboard)"},
+        )
         return {"decision": decision.to_dict(), "door": door.snapshot(), "message": message}
 
     @app.post("/api/access/manual-unlock", dependencies=[Depends(require_admin)])
@@ -2124,7 +2134,7 @@ def create_app(
         return {"hold_id": hold["id"], "created_at": hold["created_at"], "camera_id": hold["camera_id"], "visitor": visitor_label,
                 "state": state, "remaining_s": round(remaining), "timeout_s": settings.policy.hold_timeout_s,
                 "result": dict(final) if final else None, "has_photo": bool(ev and notifier.visitor_photo(ev)), "door": door.snapshot(),
-                "action": action}
+                "action": action, "trusted_enrollment": trusted.enrollment_for_hold(hold["id"])}
 
     @app.get("/api/approvals/{token}", dependencies=[Depends(require_admin)])
     def approval_get(token: str = Path(max_length=200)):
@@ -2182,6 +2192,7 @@ def create_app(
         return request_state(db, hold_id, clock(), settings.policy.hold_timeout_s) if hold_id else None
 
     app.state.request_state = _state
+    app.state.trusted = trusted
 
     def report_stuck_claims() -> list[int]:
         """At start: answers claimed before a crash and never decided end as FAILED (door closed); reported once each."""
@@ -2343,8 +2354,213 @@ def create_app(
             raise HTTPException(403, f"this link can only {link['action']} the request")
         actor = "admin (WhatsApp link)"
         decision = _admin_decides(hold["id"], body.action, actor, f"{actor}@{_client(request)}", "from the WhatsApp approval link")
+        events.emit(
+            "guest",
+            "info" if body.action == "approve" else "warning",
+            f"Request #{hold['id']} {'approved once (one-time access)' if body.action == 'approve' else 'denied'}",
+            decision_id=decision.id,
+            data={"step": "trusted_one_time_approved" if body.action == "approve" else "trusted_denied",
+                  "hold_id": hold["id"], "actor": actor},
+        )
         return {**_approval_view(db.one("SELECT * FROM access_decisions WHERE id = ?", (hold["id"],))), "used": True,
                 "decision": decision.to_dict()}
+
+    # ------------------------------------------------------------ Trusted Friends (WhatsApp-based)
+    def _trusted_call(fn, *args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except TrustedFriendError as e:
+            raise HTTPException(e.status, e.message)
+
+    @app.post("/api/approvals/{token}/trust", dependencies=[Depends(require_admin_token)])
+    def approval_start_trusted(request: Request, body: Optional[dict] = None, token: str = Path(max_length=200)):
+        """Start Trusted Friend face scanning from a valid signed WhatsApp approval link. Does NOT trust or unlock."""
+        unused = False
+        try:
+            link, hold = _approval(token)
+            unused = True
+            hold_id = link["hold_id"]
+        except HTTPException as e:
+            if e.status_code != 409:
+                raise
+            parsed = ApprovalLinks.parse(token)
+            if not parsed:
+                raise
+            if clock() >= parsed[1]:
+                raise HTTPException(410, "this approval link has expired")
+            hold_id = parsed[0]
+            hold = db.one("SELECT * FROM access_decisions WHERE id = ? AND outcome = 'HOLD'", (hold_id,))
+            if hold is None:
+                raise HTTPException(404, "this visitor request no longer exists")
+            # Allow starting trusted registration after a valid one-time ALLOW or retrying an existing enrollment.
+            final = db.one("SELECT outcome FROM access_decisions WHERE parent_id = ? ORDER BY id DESC LIMIT 1", (hold_id,))
+            existing_enr = db.one("SELECT id FROM trusted_enrollments WHERE hold_id = ?", (hold_id,))
+            if final is not None and final["outcome"] == "DENY" and existing_enr is None:
+                raise HTTPException(409, "a denied or expired request cannot be registered as a Trusted Friend")
+        name = (body or {}).get("name") if isinstance(body, dict) else None
+        actor = f"admin (WhatsApp link)@{_client(request)}"
+        enr = _trusted_call(trusted.start_from_hold, hold_id, actor, name, claim_link=unused)
+        audit(db, actor, "POST /api/approvals/{token}/trust", target=f"hold #{hold_id}", detail=f"enrollment #{enr['id']}", clock=clock)
+        return {"enrollment": enr, "hold_id": hold_id, "door": door.snapshot()}
+
+    @app.post("/api/access/holds/{hold_id}/trust", dependencies=[Depends(require_admin)])
+    def hold_start_trusted(hold_id: int = Path(ge=1), body: Optional[dict] = None):
+        """Start Trusted Friend face scanning from a HOLD in Access Management. Does NOT trust or unlock."""
+        name = (body or {}).get("name") if isinstance(body, dict) else None
+        enr = _trusted_call(trusted.start_from_hold, hold_id, "admin (dashboard)", name, claim_link=True)
+        return {"enrollment": enr, "hold_id": hold_id, "door": door.snapshot()}
+
+    @app.get("/api/trusted-friends", dependencies=[Depends(require_reader)])
+    def list_trusted_friends():
+        return {"items": trusted.list_trusted(), "active_enrollment": trusted.active_enrollment()}
+
+    @app.get("/api/trusted-friends/enrollments/active", dependencies=[Depends(require_reader)])
+    def active_trusted_enrollment():
+        return {"enrollment": trusted.active_enrollment()}
+
+    @app.post("/api/trusted-friends/enrollments/{eid}/cancel", dependencies=[Depends(require_admin)])
+    def cancel_trusted_enrollment(eid: int = Path(ge=1), body: Optional[dict] = None):
+        reason = (body or {}).get("reason") if isinstance(body, dict) else None
+        return {"enrollment": _trusted_call(trusted.cancel_enrollment, eid, "admin (dashboard)", reason or "cancelled by administrator")}
+
+    @app.post("/api/trusted-friends/enrollments/{eid}/retry", dependencies=[Depends(require_admin)])
+    def retry_trusted_enrollment(eid: int = Path(ge=1), body: Optional[dict] = None):
+        name = (body or {}).get("name") if isinstance(body, dict) else None
+        return {"enrollment": _trusted_call(trusted.retry_enrollment, eid, "admin (dashboard)", name)}
+
+    @app.post("/api/trusted-friends/enrollments/{eid}/fail", dependencies=[Depends(require_admin)])
+    def fail_trusted_enrollment(body: dict, eid: int = Path(ge=1)):
+        reason = (body or {}).get("reason") if isinstance(body, dict) else "face scanning failed"
+        return {"enrollment": _trusted_call(trusted.fail_enrollment, eid, "admin (dashboard)", str(reason))}
+
+    @app.put("/api/trusted-friends/enrollments/{eid}/face-scan", dependencies=[Depends(require_admin)])
+    async def complete_trusted_face_scan(
+        eid: int = Path(ge=1),
+        front: UploadFile = File(...),
+        left: Optional[UploadFile] = File(None),
+        right: Optional[UploadFile] = File(None),
+        front_return: Optional[UploadFile] = File(None),
+        up: Optional[UploadFile] = File(None),
+        down: Optional[UploadFile] = File(None),
+        extra_frames: List[UploadFile] = File(default=[]),
+        name: Optional[str] = Form(None),
+    ):
+        """Complete automatic Trusted Friend face enrollment using existing SCRFD + ArcFace quality & duplicate checks.
+        Accepts front-only clear frames (recommended) or optional multi-angle frames."""
+        enr = trusted.get_enrollment(eid)
+        if enr is None:
+            raise HTTPException(404, "enrollment session not found")
+        if enr["state"] != "scanning":
+            raise HTTPException(409, f"enrollment is {enr['state']}, not scanning")
+        lim = settings.max_photo_bytes + 1
+        front_b = await front.read(lim)
+        faces = {}
+        extra_front_faces = []
+        ret_face = None
+        try:
+            if left is not None and right is not None:
+                angles = {a: (await f.read(lim) if f is not None else b"") for a, f in (("left", left), ("right", right), ("up", up), ("down", down))}
+                kind, front_face, faces = await _check_scan(front_b, angles, None, guest_id=enr["guest_id"])
+                ret_b = await front_return.read(lim) if front_return is not None else b""
+                if ret_b:
+                    analyzer, reason = vision()
+                    if analyzer is None:
+                        raise HTTPException(503, f"the face scan needs face recognition running: {reason}")
+                    photos.validate(ret_b, settings.max_photo_bytes)
+                    ret_face, err = await _one_face(analyzer, ret_b)
+                    if ret_face is None:
+                        raise HTTPException(422, f"front return: {err}. Look straight at the camera.")
+                    rp = pose.estimate(ret_face.kps)
+                    fp = pose.estimate(front_face.kps)
+                    if rp is None or pose.classify(rp, fp.pitch if fp else None) != "front":
+                        raise HTTPException(422, "front return: the face is not looking straight at the camera")
+                    sim = _cosine(ret_face.embedding, front_face.embedding)
+                    if sim < settings.policy.uncertain_threshold:
+                        raise HTTPException(422, f"front return: does not look like the same person (similarity {sim:.2f})")
+            else:
+                analyzer, reason = vision()
+                if analyzer is None:
+                    raise HTTPException(503, f"the face scan needs face recognition running: {reason}")
+                kind = photos.validate(front_b, settings.max_photo_bytes)
+                front_face, err = await _one_face(analyzer, front_b)
+                if front_face is None:
+                    raise HTTPException(422, f"Look directly at the camera: {err}")
+                fp = pose.estimate(front_face.kps)
+                if fp is None or pose.classify(fp, None) != "front":
+                    raise HTTPException(422, "Look directly at the camera.")
+                for ef in extra_frames[:4]:
+                    eb = await ef.read(lim)
+                    if not eb:
+                        continue
+                    photos.validate(eb, settings.max_photo_bytes)
+                    eface, err = await _one_face(analyzer, eb)
+                    if eface is None:
+                        raise HTTPException(422, f"Look directly at the camera: {err}")
+                    ep = pose.estimate(eface.kps)
+                    if ep is None or pose.classify(ep, fp.pitch) != "front":
+                        raise HTTPException(422, "Look directly at the camera.")
+                    if _cosine(eface.embedding, front_face.embedding) < settings.policy.uncertain_threshold:
+                        raise HTTPException(422, "Captured frames did not match the same person.")
+                    extra_front_faces.append(eface)
+                other = gallery.match(front_face.embedding)
+                if other.similarity >= settings.policy.match_threshold:
+                    if other.member_id is not None:
+                        who = db.get_member(other.member_id)
+                        raise HTTPException(409, f"this face is already enrolled as {who['name'] if who else 'another member'}; remove it there first")
+                    if other.guest_id is not None and other.guest_id != enr["guest_id"]:
+                        raise HTTPException(409, "this face is already registered for another guest; the homeowner can delete that face data first")
+        except photos.PhotoError as e:
+            _trusted_call(trusted.fail_enrollment, eid, "admin (dashboard)", str(e))
+            raise HTTPException(422, str(e))
+        except HTTPException as e:
+            # Keep scanning state on 422 validation feedback (e.g. missing name) without wiping captured progress.
+            if e.status_code != 422:
+                _trusted_call(trusted.fail_enrollment, eid, "admin (dashboard)", str(e.detail))
+            else:
+                _trusted_call(trusted.fail_enrollment, eid, "admin (dashboard)", str(e.detail))
+            raise
+        try:
+            tf, enr_done = trusted.complete_enrollment(
+                eid, "admin (dashboard)", name, front_b, kind, front_face, faces, ret_face,
+                extra_front_faces=extra_front_faces,
+            )
+        except TrustedFriendError as e:
+            if e.status != 422:
+                _trusted_call(trusted.fail_enrollment, eid, "admin (dashboard)", e.message)
+            raise HTTPException(e.status, e.message)
+        return {"trusted_friend": tf, "enrollment": enr_done}
+
+    @app.get("/api/trusted-friends/{gid}", dependencies=[Depends(require_reader)])
+    def get_trusted_friend(gid: int = Path(ge=1)):
+        return _trusted_call(trusted.get_trusted, gid)
+
+    @app.get("/api/trusted-friends/{gid}/photo", dependencies=[Depends(require_reader)])
+    def get_trusted_friend_photo(gid: int = Path(ge=1)):
+        filename = trusted.photo_file(gid)
+        if not filename:
+            raise HTTPException(404, "no photo saved for this Trusted Friend")
+        path = (settings.photos_dir / filename).resolve()
+        if not str(path).startswith(str(settings.photos_dir.resolve())) or not path.is_file():
+            raise HTTPException(404, "photo not found")
+        media = photos.MEDIA_TYPES.get(path.suffix.lower(), "application/octet-stream")
+        return Response(content=path.read_bytes(), media_type=media, headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+
+    @app.patch("/api/trusted-friends/{gid}", dependencies=[Depends(require_admin)])
+    def update_trusted_friend(body: dict, gid: int = Path(ge=1)):
+        if not isinstance(body, dict) or set(body) - {"name", "status", "reason"}:
+            raise HTTPException(422, "fields: name, status, reason")
+        return _trusted_call(
+            trusted.update_trusted, gid, "admin (dashboard)",
+            name=body.get("name"), status=body.get("status"), reason=body.get("reason"),
+        )
+
+    @app.post("/api/trusted-friends/{gid}/re-enroll", dependencies=[Depends(require_admin)])
+    def re_enroll_trusted_friend(gid: int = Path(ge=1)):
+        return {"enrollment": _trusted_call(trusted.start_re_enroll, gid, "admin (dashboard)")}
+
+    @app.delete("/api/trusted-friends/{gid}", status_code=204, dependencies=[Depends(require_admin)])
+    def delete_trusted_friend(gid: int = Path(ge=1)):
+        _trusted_call(trusted.delete_trusted, gid, "admin (dashboard)")
 
     # ------------------------------------------------------------ websockets
     register_intel(app, intel, require_admin, require_reader, lambda r: f"admin@{_client(r)}")
