@@ -40,7 +40,7 @@ export function ApprovalPage({ token }: { token: string; suggestedAction?: Appro
   const [data, setData] = useState<ApprovalDto | null>(null);
   const [enrollment, setEnrollment] = useState<TrustedEnrollmentDto | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState<"approve" | "reject" | "trust" | "cancel" | null>(null);
+  const [busy, setBusy] = useState<"approve" | "reject" | "trust" | null>(null);
   const [friendName, setFriendName] = useState("");
   const [notice, setNotice] = useState<{ tone: "ok" | "bad" | "info"; text: string } | null>(null);
   const [now, setNow] = useState(() => Date.now());
@@ -109,23 +109,9 @@ export function ApprovalPage({ token }: { token: string; suggestedAction?: Appro
       setEnrollment(res.enrollment);
       setNotice({
         tone: "info",
-        text: "Face scanning started! Open Live Monitoring on the laptop to complete the guided face scan. The door stays locked until enrollment completes.",
+        text: "Face scanning started! Keep facing the camera on the laptop. The door stays locked until enrollment completes.",
       });
       await load();
-    } catch (e) {
-      setNotice({ tone: "bad", text: (e as Error).message });
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const cancelTrusted = async () => {
-    if (!enrollment || busy) return;
-    setBusy("cancel");
-    try {
-      const r = await api.cancelTrustedEnrollment(enrollment.id);
-      setEnrollment(r.enrollment);
-      setNotice({ tone: "info", text: "Face scanning cancelled. The visitor was NOT saved as a Trusted Friend." });
     } catch (e) {
       setNotice({ tone: "bad", text: (e as Error).message });
     } finally {
@@ -240,35 +226,6 @@ export function ApprovalPage({ token }: { token: string; suggestedAction?: Appro
                   }`}
                 >
                   {notice.text}
-                </div>
-              )}
-
-              {/* Active / completed / failed enrollment card */}
-              {enrollment?.state === "scanning" && (
-                <div class="grid gap-10 rounded-12 border border-[#3b82f6]/50 bg-[#172554]/60 p-12 text-12" data-testid="approval-scanning">
-                  <div class="flex items-center gap-8 font-bold text-[#93c5fd]">
-                    <Icon name="scanFace" size="1.1rem" /> Trusted Friend Registration – Face Scanning in Progress
-                  </div>
-                  <p class="m-0 text-[#dbeafe]">
-                    Ask the visitor to face the door camera in <b>Live Monitoring</b> and follow the on-screen head turn prompts.
-                    The door stays locked until enrollment completes.
-                  </p>
-                  <div class="flex flex-wrap gap-8">
-                    <a
-                      href="#/live-monitoring"
-                      class="inline-flex h-34 items-center gap-6 rounded-full bg-[#2563eb] px-14 text-12 font-semibold text-white no-underline"
-                    >
-                      <Icon name="camera" size="0.95rem" /> Open Live Monitoring
-                    </a>
-                    <button
-                      type="button"
-                      class="h-34 cursor-pointer rounded-full border border-white/25 bg-transparent px-14 text-12 font-semibold text-white"
-                      disabled={busy !== null}
-                      onClick={cancelTrusted}
-                    >
-                      {busy === "cancel" ? "Cancelling…" : "Cancel Scan"}
-                    </button>
-                  </div>
                 </div>
               )}
 

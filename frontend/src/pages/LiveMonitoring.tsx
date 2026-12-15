@@ -184,7 +184,6 @@ function DetailsBox({ face, seenAt }: { face: FaceDto | null; seenAt: number | n
   const rows: [string, string, string][] = [
     ["Detected Person", who, "detail-person"],
     ["Detection Time", face && seenAt ? longStamp(seenAt) : "—", "detail-time"],
-    ["Confidence", face && face.similarity !== null ? `${(face.similarity * 100).toFixed(0)}% (similarity ${face.similarity.toFixed(2)})` : "N/A", "detail-confidence"],
   ];
   return (
     <section class="lm-box lm-details" aria-label="Details">
