@@ -15,7 +15,7 @@ from typing import Callable
 from .access.engine import AccessEngine, FaceStatus, Observation, subject
 from .events import EventLog
 from .vision.matcher import Gallery, InvalidEmbedding
-from .vision.tracker import IouTracker
+from .vision.tracker import IouTracker, _centre_dist, _similar_size, iou
 from .access.liveness import landmarks
 from .guests.store import get_guest
 from . import perf
@@ -26,9 +26,67 @@ log = logging.getLogger("shs.camera")
 # blur, usually above 0.7); two different people stay far below (at most 0.21).
 SAME_FACE_MIN = 0.30
 
+# Designated foreground scanning region so distant or peripheral background faces never trigger recognition or alerts.
+PRIMARY_X_MIN = 0.10
+PRIMARY_X_MAX = 0.90
+PRIMARY_Y_MIN = 0.08
+PRIMARY_Y_MAX = 0.92
+PRIMARY_MIN_SIDE_PX = 80
+PRIMARY_MIN_HEIGHT_RATIO = 0.16
+
 
 def _cos(a: list[float], b: list[float]) -> float:
     return sum(x * y for x, y in zip(a, b))
+
+
+def _in_primary_region(box: tuple[int, int, int, int], width: int, height: int) -> bool:
+    """True when a detected face lies inside the designated foreground scanning region."""
+    x, y, bw, bh = box
+    if bw <= 0 or bh <= 0:
+        return False
+    min_side = PRIMARY_MIN_SIDE_PX
+    if height > 0:
+        min_side = max(PRIMARY_MIN_SIDE_PX, int(round(PRIMARY_MIN_HEIGHT_RATIO * height)))
+    if min(bw, bh) < min_side:
+        return False
+    if width <= 0 or height <= 0:
+        return True
+    cx = (x + bw / 2.0) / width
+    cy = (y + bh / 2.0) / height
+    return PRIMARY_X_MIN <= cx <= PRIMARY_X_MAX and PRIMARY_Y_MIN <= cy <= PRIMARY_Y_MAX
+
+
+def _primary_score(face, width: int, height: int) -> float:
+    """Rank qualified faces by foreground prominence and proximity to the center scanning zone."""
+    x, y, bw, bh = face.box
+    area = float(bw * bh)
+    det = max(float(getattr(face, "det_score", 1.0)), 0.1)
+    if width <= 0 or height <= 0:
+        return area * det
+    cx = (x + bw / 2.0) / width
+    cy = (y + bh / 2.0) / height
+    center_dist = ((cx - 0.5) ** 2 + (cy - 0.45) ** 2) ** 0.5
+    center_weight = max(0.25, 1.0 - center_dist)
+    return area * center_weight * det
+
+
+def _select_primary_face(faces: list, tracker: IouTracker, width: int, height: int) -> list:
+    """Return at most one primary face inside the scanning region, preserving the active track."""
+    qualified = [f for f in faces if _in_primary_region(f.box, width, height)]
+    active = max(tracker.tracks.values(), key=lambda t: t.last_seen, default=None)
+    if active is not None:
+        matches = [
+            f for f in qualified
+            if iou(active.box, f.box) >= tracker.iou_threshold
+            or (_centre_dist(active.box, f.box) <= tracker.max_centre_shift and _similar_size(active.box, f.box))
+        ]
+        if not matches:
+            return []
+        best = max(matches, key=lambda f: (iou(active.box, f.box), -_centre_dist(active.box, f.box)))
+        return [best]
+    if not qualified:
+        return []
+    return [max(qualified, key=lambda f: _primary_score(f, width, height))]
 
 
 def _swapped(prev: tuple, obs: Observation, emb: list[float], uncertain: float) -> bool:
@@ -160,12 +218,16 @@ class CameraSession:
         detect_ms = (time.perf_counter() - t_detect) * 1000
         perf.record("face_detection", "face_detection", detect_ms, {"faces_found": len(analysis.faces)})
 
-        # Single-person tracking: process only the clearest/largest primary face
-        detected_faces = analysis.faces
-        multiple_faces = len(detected_faces) > 1
-        if len(detected_faces) > 1:
-            primary = max(detected_faces, key=lambda f: f.box[2] * f.box[3] * f.det_score)
-            detected_faces = [primary]
+        # Prune any expired primary track first so a departed visitor resets cleanly before selecting a replacement
+        active = max(self.tracker.tracks.values(), key=lambda t: t.last_seen, default=None)
+        if active is not None and now - active.last_seen > self.tracker.max_age_s:
+            for t in self.tracker.update([], now)[1]:
+                svc.engine.forget_track(self.camera_id, t.id)
+
+        # Single-person tracking: track only one primary face inside the designated scanning region
+        width = getattr(analysis, "width", 0)
+        height = getattr(analysis, "height", 0)
+        detected_faces = _select_primary_face(analysis.faces, self.tracker, width, height)
 
         tracks, expired = self.tracker.update([f.box for f in detected_faces], now)
         for t in expired:
@@ -174,7 +236,7 @@ class CameraSession:
         faces_out = []
         for face, track in zip(detected_faces, tracks):
             m = None
-            if face.embedding is not None and not multiple_faces:
+            if face.embedding is not None:
                 # Measure face recognition (embedding match)
                 t_match = time.perf_counter()
                 try:
@@ -183,10 +245,7 @@ class CameraSession:
                     log.warning("frame %s: face embedding unusable, frame ignored", seq)
                 match_ms = (time.perf_counter() - t_match) * 1000
                 perf.record("gallery_match", "face_recognition", match_ms, {"gallery_size": len(svc.gallery), "matched": m is not None})
-            if multiple_faces:
-                obs = Observation(now, None, -1.0, -1.0, True,
-                                   "multiple faces detected: keep only one person in view")
-            elif m is not None:
+            if m is not None:
                 obs = Observation(now, m.member_id, m.similarity, m.second_similarity, True, landmarks=landmarks(face.kps), guest_id=m.guest_id)
             elif face.embedding is not None:
                 obs = Observation(now, None, -1.0, -1.0, False, "face could not be compared")

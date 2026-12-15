@@ -131,17 +131,22 @@ def test_unknown_person_is_denied_alerted_and_never_named(app, clock):
         assert len(ev) == 1  # one event for the person, not one per frame
 
 
-# ------------------------------------------------------------ 5. two registered people
+# ------------------------------------------------------------ 5. single primary face vs background people
 def test_two_registered_people_are_not_confused(app, clock):
     with TestClient(app) as c:
         a = member(c, app, "Asha", "amrutha")
         member(c, app, "Ravi", "ravi")
-        res = stream(c, clock, [spec({"emb": "amrutha_close", "box": [100, 80, 120, 120]}, {"emb": "ravi", "box": [600, 80, 120, 120]})] * 4)
-        last = {f["box"][0]: f for f in res[-1]["faces"]}
-        assert len(last) == 1
-        assert last[100]["member"] is None
-        assert last[100]["status"] in ("uncertain", "analyzing", "unknown")
-        assert all(x["member_id"] in (None, a) for x in decisions(c))
+        # Foreground Asha inside primary scanning region + distant Ravi in background: only primary Asha is tracked.
+        res = stream(c, clock, [spec(
+            {"emb": "amrutha_close", "box": [380, 160, 180, 180]},
+            {"emb": "ravi", "box": [760, 80, 60, 60]},
+        )] * 4)
+        assert len(res[-1]["faces"]) == 1
+        face = res[-1]["faces"][0]
+        assert face["box"] == [380, 160, 180, 180]
+        assert face["member"] is not None and face["member"]["id"] == a
+        assert face["status"] == "recognized"
+        assert all(x["member_id"] == a for x in decisions(c))
 
 
 def test_a_face_close_to_two_members_is_never_a_match():
@@ -149,16 +154,21 @@ def test_a_face_close_to_two_members_is_never_a_match():
     assert assess(h, T + 0.6, P).status is FaceStatus.UNCERTAIN
 
 
-# ------------------------------------------------------------ 6. multiple faces in one frame
+# ------------------------------------------------------------ 6. background stranger does not trigger false alerts
 def test_multiple_faces_get_separate_tracks_and_decisions(app, clock):
     with TestClient(app) as c:
         a = member(c, app, "Asha", "amrutha")
-        res = stream(c, clock, [spec({"emb": "amrutha_close", "box": [100, 80, 120, 120]}, {"emb": "stranger", "box": [600, 80, 120, 120]})] * 4)
+        res = stream(c, clock, [spec(
+            {"emb": "amrutha_close", "box": [380, 160, 180, 180]},
+            {"emb": "stranger", "box": [760, 80, 65, 65]},
+        )] * 4)
         tracks = {f["track_id"] for r in res for f in r["faces"]}
         assert len(tracks) == 1
         assert len(res[-1]["faces"]) == 1
-        assert all(f["status"] in ("uncertain", "analyzing") or f["status"] == "unknown" for r in res for f in r["faces"])
-        assert all(x["member_id"] is None for x in decisions(c))
+        assert res[-1]["faces"][0]["status"] == "recognized"
+        assert res[-1]["faces"][0]["member"]["id"] == a
+        assert c.get("/api/events?type=unknown_person", headers=ADMIN).json()["items"] == []
+        assert all(x["outcome"] == "ALLOW" and x["member_id"] == a for x in decisions(c))
 
 
 # ------------------------------------------------------------ 7-9. blurry, dark, partly outside: never a decision
@@ -389,3 +399,107 @@ def test_photos_saved_while_recognition_was_down_are_enrolled_when_it_runs(setti
         assert ms["Asha"]["enrolled"] and ms["Asha"]["face_count"] == 1 and not ms["Asha"]["enroll_error"]
         assert not ms["Two"]["enrolled"] and "exactly one face" in ms["Two"]["enroll_error"]  # never enrolled from a 2-face photo
         assert len(up.state.gallery) == 1
+
+
+# ------------------------------------------------------------ single primary face region, continuity & safety
+def test_background_only_faces_never_trigger_alerts_or_holds(app, clock):
+    with TestClient(app) as c:
+        # Distant background person (< min size) and peripheral edge passerby (outside scanning region)
+        res = stream(c, clock, [spec(
+            {"emb": "stranger", "box": [780, 100, 60, 60]},
+            {"emb": "stranger", "box": [10, 180, 110, 110]},
+        )] * 5)
+        assert all(r["faces"] == [] for r in res)
+        assert decisions(c) == []
+        assert door(c) == "LOCKED"
+        for t in ("face_detected", "unknown_person", "recognition_uncertain"):
+            assert c.get(f"/api/events?type={t}", headers=ADMIN).json()["items"] == []
+
+
+def test_active_primary_track_does_not_switch_to_background_person_and_stays_continuous(app, clock):
+    with TestClient(app) as c:
+        a = member(c, app, "Asha", "amrutha")
+        frames = [
+            spec({"emb": "amrutha_close", "box": [120, 90, 130, 130]}),
+            spec({"emb": "amrutha_close", "box": [132, 95, 132, 132]}, {"emb": "stranger", "box": [400, 150, 180, 180]}),
+            spec({"emb": "amrutha_close", "box": [145, 98, 132, 132]}, {"emb": "stranger", "box": [410, 150, 185, 185]}),
+            spec({"emb": "amrutha_close", "box": [150, 100, 130, 130]}, {"emb": "stranger", "box": [415, 150, 185, 185]}),
+        ]
+        res = stream(c, clock, frames)
+        track_ids = {f["track_id"] for r in res for f in r["faces"]}
+        assert len(track_ids) == 1
+        assert [r["faces"][0]["box"][0] for r in res] == [120, 132, 145, 150]
+        assert res[-1]["faces"][0]["status"] == "recognized"
+        assert res[-1]["faces"][0]["member"]["id"] == a
+        assert len(decisions(c)) == 1
+        assert decisions(c)[0]["outcome"] == "ALLOW"
+
+
+def test_primary_track_resets_safely_after_disappearance(app, clock):
+    with TestClient(app) as c:
+        member(c, app, "Asha", "amrutha")
+        frames = (
+            [spec({"emb": "amrutha_close", "box": [380, 160, 180, 180]})] * 2
+            + [spec()] * 3  # gap over max_age_s=1.5s across 2.0s pause below
+        )
+        with c.websocket_connect("/ws/camera", headers=ORIGIN) as ws:
+            ws.send_json({"type": "hello", "camera_id": "front-door"})
+            ws.receive_json()
+            out1 = []
+            for i, f in enumerate(frames):
+                clock.advance(0.15 if i < 2 else 0.7)
+                ws.send_bytes(struct.pack(">II", i, 0) + f)
+                out1.append(ws.receive_json())
+            first_tid = out1[0]["faces"][0]["track_id"]
+            assert out1[-1]["faces"] == []
+            clock.advance(0.2)
+            ws.send_bytes(struct.pack(">II", len(frames), 0) + spec({"emb": "stranger", "box": [380, 160, 180, 180]}))
+            next_res = ws.receive_json()
+            assert len(next_res["faces"]) == 1
+            assert next_res["faces"][0]["track_id"] != first_tid
+
+
+def test_unknown_primary_face_still_holds_and_trusted_friend_with_bystander_unlocks(app, clock):
+    with TestClient(app) as c:
+        # 1. Unknown visitor inside primary scanning region still produces UNKNOWN -> HOLD.
+        res_u = stream(c, clock, [spec({"emb": "stranger", "box": [380, 160, 180, 180]})] * 5)
+        assert res_u[-1]["faces"][0]["status"] == "unknown"
+        assert any(d["outcome"] == "HOLD" for d in decisions(c))
+        assert door(c) == "LOCKED"
+
+        # 2. Uncertain primary face (weak similarity below match threshold) never unlocks.
+        member(c, app, "Asha", "amrutha")
+        weak = mix(0, 0.42, 2)
+        res_unc = stream(c, clock, [spec({"emb": weak, "box": [380, 160, 180, 180]})] * 5)
+        assert res_unc[-1]["faces"][0]["status"] in ("uncertain", "unknown")
+        assert door(c) == "LOCKED"
+
+        # 3. Trusted Friend inside primary region with background bystander recognizes & unlocks cleanly.
+        from app.guests.store import create_guest, store_guest_faces, update_guest
+        now_t = clock()
+        with app.state.db.tx() as tx:
+            gid = create_guest(
+                tx,
+                name="Priya TF",
+                phone="+919800001122",
+                purpose="Trusted Friend",
+                access_mode="recurring",
+                valid_from=now_t - 60,
+                valid_until=None,
+                schedule=None,
+                approved_by="admin",
+                now=now_t,
+            )
+        update_guest(app.state.db, gid, now_t, is_trusted=1)
+        store_guest_faces(app.state.db, gid, [("front", EMB["guest"], 0.92)], now_t)
+        app.state.reload_gallery()
+
+        res_tf = stream(c, clock, [spec(
+            {"emb": "guest_close", "box": [380, 160, 180, 180]},
+            {"emb": "stranger", "box": [770, 90, 62, 62]},
+        )] * 4)
+        assert len(res_tf[-1]["faces"]) == 1
+        assert res_tf[-1]["faces"][0]["status"] == "recognized"
+        assert res_tf[-1]["faces"][0]["guest"]["id"] == gid
+        assert res_tf[-1]["faces"][0]["guest"].get("is_trusted") is True
+        assert door(c) == "UNLOCKED"
