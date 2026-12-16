@@ -13,7 +13,7 @@ import bisect
 import csv
 import io
 from datetime import datetime, timedelta
-from typing import Callable, Optional
+from typing import Callable
 
 from ..db import Database
 from .analysis import attempt_counts, attempts, classify, superseded, unknown_face

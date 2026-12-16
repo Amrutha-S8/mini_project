@@ -26,8 +26,9 @@ from datetime import datetime, timedelta
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Path, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 
@@ -42,7 +43,7 @@ from .streaming import BOUNDARY, StreamTickets, Viewers, mjpeg
 from .security import analytics, feed
 from .security.analysis import SecurityAnalyzer, attempt_counts
 from .security.monitor import SecurityMonitor
-from .config import Settings, load_settings
+from .config import Settings, _lan_ipv4, load_settings
 from .db import SCHEMA_VERSION, Database, audit, member_photo_file
 from .envfile import update_env_file
 from .intel import llm as intel_llm
@@ -50,16 +51,17 @@ from .intel.routes import register as register_intel
 from .intel.service import IntelService
 from .events import EventLog
 from .notify import Notifier
-from .admin_auth import AdminSessions, COOKIE_NAME, SESSION_TTL_S, qr_data_url
+from .admin_auth import AdminSessions, COOKIE_NAME, PAIR_TTL_S, SESSION_TTL_S, qr_data_url
+from .mobile_pages import render_approval_page, render_pair_page
 from .approvals import request_state, stuck_claims, ACTIONS, ApprovalError, ApprovalLinks
 from .providers import Transport, http_transport
-from .tunnel import QuickTunnel, backend_port
+from .tunnel import QuickTunnel, backend_port, host_resolves
 from .whatsapp import ButtonBridge, CombinedWhatsApp, NoWhatsApp, WhatsAppBridge
 from .whatsapp_cloud import CLOUD_REF, WhatsAppCloudAPI
 from .prefs import (ALERT_LEVELS, COOLDOWN_MAX_S, COOLDOWN_MIN_S, FRAME_RATE_MAX, FRAME_RATE_MIN, AlertPrefs, CameraPrefs,
                     PrefsStore, mask_phone)
 from .schemas import (AccessSettingsUpdate, AlertPrefsUpdate, CameraPrefsUpdate, ApprovalAction, LockRequest, ManualUnlock, MemberCreate,
-                      MemberUpdate, Schedule, TestNotification)
+                      MemberUpdate, Schedule)
 from .vision.matcher import Gallery
 from .guests.service import VisitorError, VisitorService
 from .guests.store import all_guest_embeddings, store_guest_faces
@@ -455,6 +457,7 @@ def create_app(
     app.state.sessions = sessions
     app.state.whatsapp_cloud = cloud_api
     app.state.alert_prefs, app.state.camera_prefs = alert_prefs, camera_prefs
+    app.add_middleware(GZipMiddleware, minimum_size=500)
     app.add_middleware(
         CORSMiddleware, allow_origins=list(settings.allowed_origins), allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
         allow_headers=["Authorization", "Content-Type", "X-Visitor-Token"],
@@ -510,7 +513,15 @@ def create_app(
             return True
         host = (conn.headers.get("host") or "").split(":")[0].lower()
         proto = (conn.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
-        return _via_public_address(conn) and (proto == "https" or host.endswith(".trycloudflare.com"))
+        return _via_public_address(conn) and (
+            proto == "https"
+            or host.endswith(".trycloudflare.com")
+            or host.endswith(".tunnelmole.net")
+            or host.endswith(".tunnelmole.com")
+            or host.endswith(".serveousercontent.com")
+            or host.endswith(".lhr.life")
+            or (public_host is not None and host == public_host.lower() and (settings.public_base_url or "").startswith("https://"))
+        )
 
     def _cookie_ok(conn, require_csrf: bool = False) -> bool:
         """True when the request carries a valid signed HttpOnly admin session cookie (and passes CSRF checks on writes)."""
@@ -526,8 +537,8 @@ def create_app(
                 return False
         return True
 
-    def _set_session_cookie(resp: Response, request: Request) -> int:
-        value, max_age = sessions.mint_cookie()
+    def _set_session_cookie(resp: Response, request: Request, label: str = "mobile") -> int:
+        value, max_age = sessions.mint_cookie(label=label)
         resp.set_cookie(
             COOKIE_NAME,
             value,
@@ -609,7 +620,14 @@ def create_app(
         """A request that arrived through the public https address (e.g. a tunnel running on this laptop) comes from
         the internet even though the tunnel connects from 127.0.0.1: never treat it as this computer."""
         host = (conn.headers.get("host") or "").split(":")[0].lower()
-        if public_host and host == public_host.lower() or host.endswith(".trycloudflare.com"):
+        if (
+            (public_host and host == public_host.lower())
+            or host.endswith(".trycloudflare.com")
+            or host.endswith(".tunnelmole.net")
+            or host.endswith(".tunnelmole.com")
+            or host.endswith(".serveousercontent.com")
+            or host.endswith(".lhr.life")
+        ):
             return True
         # a tunnel or reverse proxy on this laptop may rewrite Host; it still adds forwarding headers, a browser never does
         return any(conn.headers.get(h) for h in ("x-forwarded-for", "forwarded", "cf-connecting-ip", "x-real-ip", "true-client-ip"))
@@ -650,12 +668,17 @@ def create_app(
         # problem "backend offline"
         local = _loopback(request.client.host if request.client else None) and not _via_public_address(request)
         analyzer, reason = vision()
-        paired = _cookie_ok(request, require_csrf=False)
+        paired_info = sessions.session_info(request.cookies.get(COOKIE_NAME)) if settings.admin_token else None
+        paired = paired_info is not None
         return {"ok": True, "version": API_VERSION, "time": clock(), "database": database,
                 "token_for_reading": not settings.loopback_trusted, "token_for_changes": not local_changes_ok(request),
                 # can THIS client read? False = it needs (or sent a wrong) admin token: an authentication problem, not offline
                 "read_ok": local or _token_ok(request.headers.get("authorization")) or paired,
                 "paired": paired,
+                "paired_expires_at": paired_info["expires_at"] if paired_info else None,
+                "paired_remaining_s": paired_info["remaining_s"] if paired_info else 0,
+                "pair_ttl_s": PAIR_TTL_S,
+                "session_ttl_s": SESSION_TTL_S,
                 # dependent service, reported without making the backend "offline"; no paths or secrets
                 "recognition": {"ready": analyzer is not None, "reason": reason if analyzer is None else None}}
 
@@ -1763,7 +1786,7 @@ def create_app(
         ready = {"sms": notifier.sms_provider_ready, "whatsapp": notifier.whatsapp_provider_ready}[ch]
         if not ready:
             return "not_connected"
-        r = db.one("SELECT status FROM notifications WHERE channel = ? AND status IN ('submitted','delivered','failed') ORDER BY id DESC LIMIT 1", (ch,))
+        r = db.one("SELECT status FROM notifications WHERE channel = ? AND status IN ('submitted','delivered','read','failed') ORDER BY id DESC LIMIT 1", (ch,))
         return "ready" if r is None else ("error" if r["status"] == "failed" else "ok")
 
     def _notify_status() -> dict:
@@ -2060,38 +2083,79 @@ def create_app(
             _bad_token(host)
             raise HTTPException(401, "admin token rejected", headers={"WWW-Authenticate": "Bearer"})
         resp = JSONResponse({"ok": True, "expires_in_s": SESSION_TTL_S})
-        _set_session_cookie(resp, request)
-        audit(db, f"admin@{host}", "POST /api/admin/login (session cookie set)", clock=clock)
+        _set_session_cookie(resp, request, label=f"sign-in ({host})")
+        audit(db, f"admin@{host}", "POST /api/admin/login (24h session cookie set)", clock=clock)
         return resp
 
     @app.post("/api/admin/logout", dependencies=[Depends(require_admin)])
     def admin_logout(request: Request):
-        """Clear the paired HttpOnly admin session cookie on this device."""
+        """Clear and revoke the paired HttpOnly admin session cookie on this device."""
+        sessions.revoke_cookie(request.cookies.get(COOKIE_NAME))
         resp = JSONResponse({"ok": True})
         resp.delete_cookie(COOKIE_NAME, path="/", httponly=True, samesite="lax", secure=_is_https(request))
         return resp
 
+    @app.get("/api/admin/sessions", dependencies=[Depends(require_admin)])
+    def admin_sessions_list():
+        """List active paired mobile approval sessions and pending QR validity (zero secrets)."""
+        return {"items": sessions.list_sessions(), "ttl_s": SESSION_TTL_S, **sessions.pair_status()}
+
+    @app.post("/api/admin/sessions/revoke", dependencies=[Depends(require_admin)])
+    def admin_sessions_revoke(request: Request):
+        """Revoke all paired mobile admin sessions and pending QR codes immediately on the server."""
+        revoked = sessions.revoke_all()
+        audit(db, f"admin@{_client(request)}", f"POST /api/admin/sessions/revoke ({revoked} revoked)", clock=clock)
+        return {"ok": True, "revoked": revoked}
+
     @app.post("/api/admin/pair-code", dependencies=[Depends(require_admin)])
     def admin_pair_code(request: Request):
-        """Create a 5-minute, single-use phone pairing QR code (never contains SHS_ADMIN_TOKEN)."""
+        """Create a 24-hour, single-use phone pairing QR code (never contains SHS_ADMIN_TOKEN)."""
         if not settings.admin_token:
             raise HTTPException(503, "phone pairing needs SHS_ADMIN_TOKEN in backend/.env")
         pub = public_url()
-        if pub:
+        pub_ok = bool(pub and (settings.public_base_url or host_resolves(pub)))
+        if pub and not pub_ok and tunnel is not None and hasattr(tunnel, "refresh_if_stale"):
+            tunnel.refresh_if_stale()
+        if pub_ok and pub:
             base = pub.rstrip("/")
         else:
             host_hdr = request.headers.get("host") or f"127.0.0.1:{backend_port()[0]}"
+            host_only = host_hdr.split(":")[0].lower()
+            if host_only in ("127.0.0.1", "localhost", "::1"):
+                lan = _lan_ipv4()
+                if lan:
+                    port = host_hdr.split(":", 1)[1] if ":" in host_hdr else str(backend_port()[0])
+                    host_hdr = f"{lan}:{port}"
             scheme = "https" if _is_https(request) else "http"
             base = f"{scheme}://{host_hdr}"
+        created_at = int(clock())
         code, expires_in_s = sessions.issue_pair_code()
         url = f"{base}/#/pair/{code}"
         qr = qr_data_url(url, node=settings.whatsapp_node)
-        audit(db, f"admin@{_client(request)}", "POST /api/admin/pair-code (code hash stored)", clock=clock)
-        return {"url": url, "qr": qr, "expires_in_s": expires_in_s, "public": bool(pub)}
+        audit(db, f"admin@{_client(request)}", "POST /api/admin/pair-code (code hash stored, 24h)", clock=clock)
+        return {
+            "url": url,
+            "qr": qr,
+            "expires_in_s": expires_in_s,
+            "created_at": created_at,
+            "expires_at": created_at + expires_in_s,
+            "session_ttl_s": SESSION_TTL_S,
+            "public": pub_ok,
+        }
+
+    @app.get("/api/admin/pair/{code}")
+    def admin_pair_check(code: str = Path(max_length=128)):
+        """Read-only validity check for a pairing link (never redeems or sets any cookie on GET)."""
+        if not settings.admin_token:
+            raise HTTPException(503, "phone pairing needs SHS_ADMIN_TOKEN in backend/.env")
+        info = sessions.pair_code_info(code)
+        if not info:
+            raise HTTPException(404, "This pairing QR code is invalid, expired, or was already used.")
+        return info
 
     @app.post("/api/admin/pair/{code}")
     def admin_pair_redeem(request: Request, code: str = Path(max_length=128)):
-        """Redeem a single-use pairing code into a 30-day HttpOnly admin session cookie (POST only, never on GET)."""
+        """Redeem a single-use 24-hour pairing code into a 24-hour HttpOnly admin session cookie (POST only, never on GET)."""
         if not settings.admin_token:
             raise HTTPException(503, "phone pairing needs SHS_ADMIN_TOKEN in backend/.env")
         if not origin_allowed(request, request.headers.get("origin")) or request.headers.get("sec-fetch-site") == "cross-site":
@@ -2103,8 +2167,8 @@ def create_app(
             _bad_token(host)
             raise HTTPException(401, "This pairing link is invalid, expired, or was already used.")
         resp = JSONResponse({"paired": True, "expires_in_s": SESSION_TTL_S})
-        _set_session_cookie(resp, request)
-        audit(db, f"paired@{host}", "POST /api/admin/pair/<code-redeemed>", clock=clock)
+        _set_session_cookie(resp, request, label=f"paired phone ({host})")
+        audit(db, f"paired@{host}", "POST /api/admin/pair/<code-redeemed> (24h)", clock=clock)
         return resp
 
     # ---- approval links (from the WhatsApp alert). The link only opens this page; administrator auth is still
@@ -2731,6 +2795,15 @@ def create_app(
         finally:
             if session is not None:
                 await run_in_threadpool(session.close)
+
+    # ------------------------------------------------------------ lightweight mobile routes (<3 KB, fast over tunnels)
+    @app.get("/pair/{code}")
+    def mobile_pair_page(code: str = Path(max_length=128)):
+        return HTMLResponse(render_pair_page(), headers={"Cache-Control": "no-store"})
+
+    @app.get("/approval/{token}")
+    def mobile_approval_page(token: str = Path(max_length=256)):
+        return HTMLResponse(render_approval_page(), headers={"Cache-Control": "no-store"})
 
     # ------------------------------------------------------------ frontend (optional, same origin)
     if settings.frontend_dist.is_dir() and (settings.frontend_dist / "index.html").is_file():

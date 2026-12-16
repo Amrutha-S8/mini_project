@@ -709,51 +709,136 @@ function AlertsCard({ ctx, onSave }: { ctx: Ctx; onSave: (key: string, label: st
 
 /* ------------------------------------------------------------------ E. Admin & Security */
 
-function PairPhoneControl({ ctx }: { ctx: Ctx }) {
+type PairQrDto = { url: string; qr: string | null; expires_in_s: number; created_at: number; expires_at: number; session_ttl_s: number; public: boolean };
+type AdminSessionsDto = {
+  items: { id: string; label: string; created_at: number; expires_at: number; remaining_s: number }[];
+  ttl_s: number;
+  pair_ttl_s: number;
+  session_ttl_s: number;
+  qr_state: "none" | "waiting" | "expired" | "revoked";
+  session_state: "none" | "active" | "expired" | "revoked";
+  pending_qr: { created_at: number; expires_at: number; remaining_s: number } | null;
+};
+
+function PairPhoneControl({
+  ctx,
+  sessions,
+  onStatusChange,
+  label,
+}: {
+  ctx: Ctx;
+  sessions?: AdminSessionsDto | null;
+  onStatusChange?: () => void;
+  label?: string;
+}) {
+  const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
-  const [pair, setPair] = useState<{ url: string; qr: string | null; expires_in_s: number; public: boolean } | null>(null);
+  const [pair, setPair] = useState<PairQrDto | null>(null);
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
 
-  const generate = async () => {
-    setBusy(true);
+  useEffect(() => {
+    if (!open && !pair) return;
+    const t = window.setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
+    return () => window.clearInterval(t);
+  }, [open, !!pair]);
+
+  useEffect(() => {
+    if (!open || !onStatusChange) return;
+    const t = window.setInterval(onStatusChange, 4000);
+    return () => window.clearInterval(t);
+  }, [open, onStatusChange]);
+
+  const activeCount = sessions?.items.length ?? 0;
+  useEffect(() => {
+    if (sessions?.qr_state === "revoked" || activeCount > 0) setPair(null);
+  }, [sessions?.qr_state, activeCount]);
+
+  const generate = async (force = false) => {
+    setOpen(true);
     setErr(null);
+    if (pair && !force && pair.expires_at > Math.floor(Date.now() / 1000) && sessions?.qr_state !== "revoked") {
+      try {
+        const cfg = await api.notifyConfig();
+        const curPub = cfg.public.url?.replace(/\/$/, "");
+        if (!curPub || pair.url.startsWith(curPub + "/")) return;
+      } catch {
+        return;
+      }
+    }
+    setBusy(true);
     try {
-      setPair(await api.createPairCode());
+      const next = await api.createPairCode();
+      setPair(next);
+      setNowSec(Math.floor(Date.now() / 1000));
+      onStatusChange?.();
     } catch (e) {
       setErr(errText(e));
     }
     setBusy(false);
   };
 
+  const qrRemaining = pair ? Math.max(0, pair.expires_at - nowSec) : 0;
+  const qrExpired = Boolean(pair && qrRemaining <= 0);
+  const qrHours = pair ? Math.max(1, Math.round(pair.expires_in_s / 3600)) : 24;
+  const sessionHours = pair ? Math.max(1, Math.round(pair.session_ttl_s / 3600)) : 24;
+
   return (
     <>
-      <button type="button" class="am-btn am-btn-sm shrink-0" disabled={busy || ctx.locked} onClick={generate} data-testid="st-pair-phone-btn">
-        <Icon name="keyRound" size="0.8rem" /> {busy ? "Creating…" : "Pair phone (QR code)"}</button>
-      {(pair || err) && (
-        <Modal title="Pair administrator phone" icon="keyRound" onClose={() => { setPair(null); setErr(null); }}>
+      <button type="button" class="am-btn am-btn-sm shrink-0" disabled={busy || ctx.locked} onClick={() => generate(false)} data-testid="st-pair-phone-btn">
+        <Icon name="keyRound" size="0.8rem" /> {busy ? "Creating…" : label ?? (pair && !qrExpired ? "Show QR code" : qrExpired ? "Generate new QR code" : "Pair phone (QR code)")}
+      </button>
+      {open && (
+        <Modal title="Pair administrator phone" icon="keyRound" onClose={() => { setOpen(false); setErr(null); }}>
           {err && <p class="am-error m-0 rounded-8 px-10 py-6 text-12" role="alert">{err}</p>}
-          {pair && (
+          {activeCount > 0 && sessions ? (
+            <div class="grid gap-10" data-testid="st-pair-dialog">
+              <p class="m-0 text-13 font-semibold text-ok">Administrator phone paired.</p>
+              <p class="m-0 text-12 font-semibold text-ok">Session active – {Math.max(1, Math.round(sessions.session_ttl_s / 3600))} hours.</p>
+              <p class="m-0 text-11 text-(color:--text-muted)">
+                Your phone can now open WhatsApp approval links without entering <code>SHS_ADMIN_TOKEN</code>.
+              </p>
+              <div class="flex justify-end gap-8">
+                <button type="button" class="am-btn am-btn-sm" onClick={() => generate(true)} disabled={busy}>{busy ? "Creating…" : "New QR code"}</button>
+                <button type="button" class="am-btn am-btn-sm am-btn-primary" onClick={() => setOpen(false)}>Done</button>
+              </div>
+            </div>
+          ) : pair && (
             <div class="grid gap-10" data-testid="st-pair-dialog">
               <p class="m-0 text-12 leading-relaxed text-(color:--text-muted)">
                 Scan this one-time QR code with your Android phone camera, then tap <b>Pair this phone as administrator</b>.
-                It expires in {Math.round(pair.expires_in_s / 60)} minutes and never contains <code>SHS_ADMIN_TOKEN</code>.
+                It expires in {qrHours} hours ({qrHours * 60} minutes) and keeps your phone paired for {sessionHours} hours without exposing <code>SHS_ADMIN_TOKEN</code>.
               </p>
-              {!pair.public && (
+              <div class="flex flex-wrap items-center justify-between gap-6 rounded-8 border border-white/10 px-10 py-6 text-11">
+                <span class={qrExpired ? "text-bad font-semibold" : "text-(color:--text-muted) font-semibold"}>
+                  {qrExpired ? "Pairing QR expired." : "Waiting for phone pairing."}
+                </span>
+                <span class="tabular-nums text-(color:--text-muted)">
+                  QR expires: <b>{fmtFull(pair.expires_at * 1000)}</b>{!qrExpired && ` · Remaining: ${durationText(qrRemaining)}`}
+                </span>
+              </div>
+              {!pair.public && !qrExpired && (
                 <p class="am-error m-0 rounded-8 px-10 py-6 text-11">
-                  No Cloudflare tunnel URL is active right now, so this link points to the local address. Start the tunnel first to pair over mobile data.
+                  Public HTTPS tunnel is still connecting or unavailable, so this QR code uses your local Wi-Fi address. Connect your phone to the same Wi-Fi network as this laptop before scanning.
                 </p>
               )}
-              {pair.qr ? (
+              {qrExpired ? (
+                <p class="am-error m-0 rounded-8 px-10 py-6 text-12">
+                  Pairing QR expired. Generate a new 24-hour QR code below to pair your phone.
+                </p>
+              ) : pair.qr ? (
                 <div class="flex justify-center">
                   <img src={pair.qr} alt="One-time phone pairing QR code" width={220} height={220} class="rounded-8 bg-white p-6" style={{ width: "220px", height: "220px" }} />
                 </div>
               ) : (
                 <p class="m-0 text-11 text-(color:--text-muted)">QR renderer unavailable; open the one-time link below on your phone.</p>
               )}
-              <code class="block rounded-8 p-8 text-10 [overflow-wrap:anywhere]">{pair.url}</code>
+              {!qrExpired && <code class="block rounded-8 p-8 text-10 [overflow-wrap:anywhere]">{pair.url}</code>}
               <div class="flex justify-end gap-8">
-                <button type="button" class="am-btn am-btn-sm" onClick={generate} disabled={busy}>{busy ? "Creating…" : "New QR code"}</button>
-                <button type="button" class="am-btn am-btn-sm am-btn-primary" onClick={() => setPair(null)}>Done</button>
+                <button type="button" class={`am-btn am-btn-sm ${qrExpired ? "am-btn-primary" : ""}`} onClick={() => generate(true)} disabled={busy}>
+                  {busy ? "Creating…" : qrExpired ? "Generate new QR code" : "New QR code"}
+                </button>
+                <button type="button" class={`am-btn am-btn-sm ${qrExpired ? "" : "am-btn-primary"}`} onClick={() => setOpen(false)}>Done</button>
               </div>
             </div>
           )}
@@ -766,8 +851,64 @@ function PairPhoneControl({ ctx }: { ctx: Ctx }) {
 function AdminCard({ ctx }: { ctx: Ctx }) {
   const p = useProfile();
   const [open, setOpen] = useState(false);
+  const [sessions, setSessions] = useState<AdminSessionsDto | null>(null);
+  const [revoking, setRevoking] = useState(false);
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+
+  const loadSessions = useCallback(() => {
+    if (ctx.locked || ctx.error) return;
+    api.adminSessions().then(
+      (r) => { setSessions(r); setNowSec(Math.floor(Date.now() / 1000)); },
+      () => setSessions(null),
+    );
+  }, [ctx.locked, ctx.error]);
+
+  useEffect(() => { loadSessions(); }, [loadSessions, ctx.s]);
+
+  useEffect(() => {
+    if (!sessions || (sessions.items.length === 0 && !sessions.pending_qr)) return;
+    const t = window.setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 15000);
+    return () => window.clearInterval(t);
+  }, [sessions]);
+
+  const revokeAll = async () => {
+    setRevoking(true);
+    try {
+      const r = await api.revokeAdminSessions();
+      ctx.toast?.(r.revoked > 0 ? `Pairing revoked (${r.revoked} active session(s) cleared).` : "Pairing revoked.");
+      loadSessions();
+    } catch (e) {
+      ctx.toast?.(errText(e));
+    }
+    setRevoking(false);
+  };
+
   const a = ctx.s?.admin;
   const token = !!getAdminToken();
+  const activeCount = sessions?.items.length ?? 0;
+  const maxExp = sessions?.items.reduce((m, s) => Math.max(m, s.expires_at), 0) ?? 0;
+  const sessionRem = maxExp > 0 ? Math.max(0, maxExp - nowSec) : 0;
+  const sessionExpired = Boolean((activeCount > 0 && sessionRem <= 0) || (activeCount === 0 && sessions?.session_state === "expired"));
+  const pendingQr = sessions?.pending_qr ?? null;
+  const qrRem = pendingQr ? Math.max(0, pendingQr.expires_at - nowSec) : 0;
+  const qrExpired = Boolean((pendingQr && qrRem <= 0) || (!pendingQr && sessions?.qr_state === "expired"));
+  const revoked = activeCount === 0 && !pendingQr && (sessions?.session_state === "revoked" || sessions?.qr_state === "revoked");
+  const sessHours = sessions ? Math.max(1, Math.round(sessions.session_ttl_s / 3600)) : 24;
+
+  const pairSub = !sessions
+    ? "Waiting for phone pairing · QR & session stay valid for 24 hours without typing SHS_ADMIN_TOKEN"
+    : activeCount > 0 && sessionRem > 0
+      ? `Administrator phone paired · Session active – ${sessHours} hours (${activeCount} active) · Session expires: ${fmtFull(maxExp * 1000)} · Remaining: ${durationText(sessionRem)}`
+      : revoked
+        ? "Pairing revoked. Generate a new 24-hour QR code to pair your phone."
+        : sessionExpired
+          ? "Administrator session expired. Generate a new QR code to pair your phone."
+          : pendingQr && qrRem > 0
+            ? `Waiting for phone pairing · QR expires: ${fmtFull(pendingQr.expires_at * 1000)} · Remaining: ${durationText(qrRem)}`
+            : qrExpired
+              ? "Pairing QR expired. Generate a new 24-hour QR code."
+              : "Waiting for phone pairing · QR & administrator session are each valid for 24 hours";
+
   return (
     <SCard cls="st3-sub-card" icon="users" title="Admin & Security" sub="Your profile and admin access" delay={0} ctx={ctx}>
       <Row title={<span class="flex items-center gap-8"><Icon name="users" size="1rem" class="text-(color:--text-muted)" />Homeowner Profile</span>} testid="st-profile"
@@ -780,8 +921,12 @@ function AdminCard({ ctx }: { ctx: Ctx }) {
         {a && <State ok={ctx.local || token ? true : ctx.locked ? false : null}>{ctx.local ? "Full access" : token ? "Signed in" : ctx.locked ? "Locked" : "Sign-in needed"}</State>}
       </Row>
       <Row title={<span class="flex items-center gap-8"><Icon name="tabletDoor" size="1rem" class="text-(color:--text-muted)" />Mobile Approval Pairing</span>} testid="st-pair-phone"
-        sub="Scan once on your phone so WhatsApp approval links open without typing SHS_ADMIN_TOKEN">
-        <PairPhoneControl ctx={ctx} />
+        sub={pairSub}>
+        {(activeCount > 0 || (pendingQr && qrRem > 0)) && (
+          <button type="button" class="am-btn am-btn-sm am-btn-quiet shrink-0" disabled={revoking || ctx.locked} onClick={revokeAll} data-testid="st-pair-revoke">
+            {revoking ? "Revoking…" : "Revoke"}</button>
+        )}
+        <PairPhoneControl ctx={ctx} sessions={sessions} onStatusChange={loadSessions} label={qrExpired || sessionExpired ? "Generate new QR code" : undefined} />
       </Row>
       {open && <ProfileDialog onClose={() => { setOpen(false); ctx.reload?.(); }} onSaved={(t) => ctx.toast?.(t)} />}
     </SCard>
@@ -842,10 +987,10 @@ function Advanced({ ctx, open, onToggle, focusConnect, save, onSaveAlerts, onSys
           <div class="grid min-w-0 content-start gap-12">
             <AdvSystem ctx={ctx} onSystem={onSystem} onBackup={onBackup} onRestore={onRestore} />
             <MoreAlerts ctx={ctx} onSave={onSaveAlerts} />
+            <div class="st2-sub"><h3 class="st2-h3">AI, network and health</h3><AdminToken ctx={ctx} /><StatusRows ctx={ctx} /></div>
           </div>
           <div class="grid min-w-0 content-start gap-12">
             <ConnectService ctx={ctx} save={save} />
-            <div class="st2-sub"><h3 class="st2-h3">AI, network and health</h3><AdminToken ctx={ctx} /><StatusRows ctx={ctx} /></div>
           </div>
         </div>
       )}

@@ -126,7 +126,7 @@ def check_backup(path: Path, schema_version: int) -> dict:
             raise SystemSettingsError(f"the backup is from a newer version (schema {version}, this app {schema_version})")
         count = lambda t: con.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]  # noqa: E731 - fixed table names
         return {"schema": version, "members": count("members"), "decisions": count("access_decisions"), "events": count("events")}
-    except sqlite3.DatabaseError as e:
+    except sqlite3.DatabaseError:
         raise SystemSettingsError("the backup cannot be read (not an intact SQLite database)") from None
     finally:
         con.close()

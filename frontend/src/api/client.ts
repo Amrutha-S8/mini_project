@@ -329,7 +329,45 @@ export const api = {
     return (await res.json()) as { ok: true; expires_in_s: number };
   },
   adminLogout: () => admin<{ ok: true }>("POST", "/api/admin/logout"),
-  createPairCode: () => admin<{ url: string; qr: string | null; expires_in_s: number; public: boolean }>("POST", "/api/admin/pair-code"),
+  adminSessions: () => admin<{
+    items: { id: string; label: string; created_at: number; expires_at: number; remaining_s: number }[];
+    ttl_s: number;
+    pair_ttl_s: number;
+    session_ttl_s: number;
+    qr_state: "none" | "waiting" | "expired" | "revoked";
+    session_state: "none" | "active" | "expired" | "revoked";
+    pending_qr: { created_at: number; expires_at: number; remaining_s: number } | null;
+  }>("GET", "/api/admin/sessions"),
+  revokeAdminSessions: () => admin<{ ok: true; revoked: number }>("POST", "/api/admin/sessions/revoke"),
+  createPairCode: () => admin<{
+    url: string;
+    qr: string | null;
+    expires_in_s: number;
+    created_at: number;
+    expires_at: number;
+    session_ttl_s: number;
+    public: boolean;
+  }>("POST", "/api/admin/pair-code"),
+  checkPairCode: async (code: string) => {
+    let res: Response;
+    try {
+      res = await fetch(apiBase() + `/api/admin/pair/${encodeURIComponent(code)}`, {
+        method: "GET",
+        credentials: "same-origin",
+        headers: { Accept: "application/json" },
+      });
+    } catch {
+      throw new ApiError(0, "Backend unreachable. Check your internet connection and try again.");
+    }
+    if (!res.ok) throw new ApiError(res.status, await errorDetail(res));
+    return (await res.json()) as {
+      valid: true;
+      created_at: number;
+      expires_at: number;
+      remaining_s: number;
+      session_ttl_s: number;
+    };
+  },
   redeemPairCode: async (code: string) => {
     let res: Response;
     try {
@@ -482,6 +520,10 @@ export interface HealthDto {
   token_for_changes?: boolean;
   /** true: this browser holds a valid signed HttpOnly admin session cookie */
   paired?: boolean;
+  paired_expires_at?: number | null;
+  paired_remaining_s?: number;
+  pair_ttl_s?: number;
+  session_ttl_s?: number;
   /** face recognition service (a dependent service: never makes the backend "offline") */
   recognition?: { ready: boolean; reason: string | null };
 }

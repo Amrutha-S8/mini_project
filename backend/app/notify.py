@@ -40,8 +40,6 @@ import re
 import sqlite3
 import threading
 import time
-import urllib.error
-import urllib.request
 from typing import Callable
 
 from .config import Settings

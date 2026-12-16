@@ -124,7 +124,34 @@ let sock = null;
 let stopping = false;
 let startPromise = null;
 let reconnectTimer = null;
+let reconnectAttempts = 0;
+const MAX_BACKOFF_MS = 60_000;
 const meNumber = () => (sock && sock.user && sock.user.id ? digits(sock.user.id.split("@")[0].split(":")[0]) : null);
+
+process.on("unhandledRejection", (reason) => {
+  const msg = String((reason && reason.message) || reason || "");
+  console.error("[BAILEYS] Unhandled rejection:", msg.slice(0, 300));
+});
+
+function scheduleReconnect(reasonLabel) {
+  if (stopping) return;
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  const delay = Math.min(MAX_BACKOFF_MS, 3000 * (2 ** Math.min(reconnectAttempts, 5)));
+  reconnectAttempts += 1;
+  console.log(`[BAILEYS] Scheduling reconnect #${reconnectAttempts} in ${Math.round(delay / 1000)}s (${reasonLabel})`);
+  reconnectTimer = setTimeout(async () => {
+    reconnectTimer = null;
+    if (stopping) return;
+    try {
+      await start();
+    } catch (error) {
+      console.error("[BAILEYS] Reconnect failed:", error.message);
+      set("disconnected", { qr: null, error: String(error.message || error).slice(0, 200) });
+      scheduleReconnect("retry failed");
+    }
+  }, delay);
+  if (typeof reconnectTimer.unref === "function") reconnectTimer.unref();
+}
 
 async function loadLib() {
   if (FAKE) return (await import("./fake-baileys.mjs")).default;
@@ -160,10 +187,20 @@ async function start() {
 
       fs.mkdirSync(SESSION_DIR, { recursive: true, mode: 0o700 });
       const { state, saveCreds } = await B.useMultiFileAuthState(SESSION_DIR);
+      if (state.creds && state.creds.registered) {
+        console.log("[BAILEYS] Restoring existing persisted WhatsApp session credentials");
+      }
       const { version } = await (B.fetchLatestBaileysVersion ? B.fetchLatestBaileysVersion().catch(() => ({})) : {});
       let logger;
       try { logger = (await import("pino")).default({ level: "silent" }); } catch { logger = undefined; }
       const makeWASocket = B.default || B.makeWASocket;
+
+      if (sock) {
+        const prev = sock;
+        sock = null;
+        try { if (prev.ev && prev.ev.removeAllListeners) prev.ev.removeAllListeners(); } catch { /* ignore */ }
+        try { if (prev.end) prev.end(undefined); } catch { /* ignore */ }
+      }
 
       sock = makeWASocket({
         auth: state,
@@ -171,7 +208,10 @@ async function start() {
         logger,
         browser: B.Browsers ? B.Browsers.windows("Smart Home Security buttons") : undefined,
         markOnlineOnConnect: false,
-        syncFullHistory: false
+        syncFullHistory: false,
+        keepAliveIntervalMs: 25_000,
+        connectTimeoutMs: 60_000,
+        retryRequestDelayMs: 2_000,
       });
 
       const current = sock;
@@ -181,6 +221,9 @@ async function start() {
       sock.ev.on("connection.update", async ({ connection, lastDisconnect, qr }) => {
         if (sock !== current) return;
         if (qr) {
+          if (state.creds && state.creds.registered) {
+            console.log("[BAILEYS] QR event received while registered=true (session requires re-linking)");
+          }
           let url = null;
           try {
             const QR = await import("qrcode");
@@ -192,6 +235,7 @@ async function start() {
 
         if (connection === "open") {
           console.log("[BAILEYS] Connection established");
+          reconnectAttempts = 0;
           set("ready", { qr: null, me: meNumber() });
           if (reconnectTimer) {
             clearTimeout(reconnectTimer);
@@ -202,47 +246,36 @@ async function start() {
         if (connection === "close") {
           const code = lastDisconnect && lastDisconnect.error && lastDisconnect.error.output && lastDisconnect.error.output.statusCode;
           const loggedOut = B.DisconnectReason && code === B.DisconnectReason.loggedOut;
+          const replaced = (B.DisconnectReason && code === B.DisconnectReason.connectionReplaced) || code === 440;
+          const restartRequired = B.DisconnectReason && code === B.DisconnectReason.restartRequired;
 
           console.error("[BAILEYS] Connection closed, status code:", code);
           const closeMsg = loggedOut
             ? "WhatsApp unlinked this device (401). Disconnect and scan a new QR code to re-link."
-            : `WhatsApp closed the connection (${code ?? "unknown"})`;
+            : replaced
+              ? "Connection replaced by another client (440). Reconnect when no other session is active."
+              : `WhatsApp closed the connection (${code ?? "network/timeout"})`;
           set("disconnected", { qr: null, error: closeMsg });
 
-          // ================================================================
-          // ERROR 440 HANDLING: Connection replaced - stop reconnect attempts
-          // ================================================================
-          if (code === 440) {
-            console.error("[BAILEYS] CONNECTION REPLACED (440). Stopping automatic reconnect to prevent competing sockets.");
-            console.error("[BAILEYS] Another Baileys process or WhatsApp client may be using this session.");
-            console.error("[BAILEYS] Resolve the duplicate process, then restart this bridge.");
-            stopping = true;
+          // Clear current socket handle and detach listeners without deleting stored credentials
+          if (sock === current) {
+            sock = null;
+            try { if (current.ev && current.ev.removeAllListeners) current.ev.removeAllListeners(); } catch { /* ignore */ }
+          }
+
+          if (replaced) {
+            console.error("[BAILEYS] CONNECTION REPLACED (440). Stopping auto-reconnect to avoid fighting another client.");
             return;
           }
 
-          // Clear existing socket to prevent reuse
-          if (sock === current) {
-            sock = null;
+          if (loggedOut || stopping) {
+            return;
           }
 
-          // ================================================================
-          // EXPONENTIAL BACKOFF RECONNECT (but not on 440 or 401 loggedOut)
-          // ================================================================
-          if (!loggedOut && !stopping) {
-            if (reconnectTimer) {
-              clearTimeout(reconnectTimer);
-            }
-            reconnectTimer = setTimeout(async () => {
-              reconnectTimer = null;
-              try {
-                console.log("[BAILEYS] Attempting reconnect...");
-                await start();
-              } catch (error) {
-                console.error("[BAILEYS] Reconnect failed:", error.message);
-                set("failed", { error: String(error.message || error).slice(0, 200) });
-              }
-            }, 3000);
+          if (restartRequired) {
+            reconnectAttempts = 0;
           }
+          scheduleReconnect(`close code=${code ?? "unknown"}`);
         }
       });
 
@@ -499,6 +532,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === "POST" && url.pathname === "/send") return reply(...(await send(await readBody(req))));
     if (req.method === "POST" && url.pathname === "/logout") return reply(...(await logout()));
+    if (req.method === "POST" && url.pathname === "/shutdown") { reply(200, { ok: true }); setTimeout(stop, 20); return; }
     if (FAKE && req.method === "POST" && url.pathname === "/__fake") return reply(200, await B.control(sock, await readBody(req), { sent, replies }));
     reply(404, { error: "not found" });
   } catch (e) {
@@ -523,7 +557,10 @@ server.listen(PORT, "127.0.0.1", async () => {
 
   B = await loadLib();
   if (B) {
-    start().catch((e) => set("failed", { error: `WhatsApp did not start: ${String(e && e.message || e).slice(0, 200)}` }));
+    start().catch((e) => {
+      set("disconnected", { error: `WhatsApp did not start: ${String(e && e.message || e).slice(0, 200)}` });
+      scheduleReconnect("initial start error");
+    });
   }
 });
 

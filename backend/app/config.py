@@ -195,8 +195,9 @@ def load_settings() -> Settings:
         admin_token=os.environ.get("SHS_ADMIN_TOKEN") or None,
         loopback_trusted=(os.environ.get("SHS_LOOPBACK_TRUSTED", "1").strip().lower() not in ("0", "false", "no", "off")),
         allowed_origins=tuple(o.strip() for o in origins.split(",") if o.strip()) if origins else Settings.allowed_origins,
-        allowed_hosts=(tuple(h.strip() for h in hosts.split(",") if h.strip()) if hosts else Settings.allowed_hosts)
-        + (("*.trycloudflare.com",) if _tunnel(os.environ.get("SHS_TUNNEL")) == "quick" else ())
+        allowed_hosts=(tuple(h.strip() for h in hosts.split(",") if h.strip()) if hosts else Settings.allowed_hosts + ((lan_ip,) if (lan_ip := _lan_ipv4()) else ()))
+        + (("*.trycloudflare.com", "*.tunnelmole.net", "*.tunnelmole.com", "*.serveousercontent.com", "*.lhr.life")
+           if _tunnel(os.environ.get("SHS_TUNNEL")) == "quick" else ())
         + _public_host(os.environ.get("SHS_PUBLIC_BASE_URL")),
         policy=policy,
         det_size=_i("SHS_DET_SIZE", 640),
@@ -253,6 +254,21 @@ def _bounded(name: str, default: float, lo: float, hi: float) -> float:
     if not lo <= v <= hi:
         raise ValueError(f"{name} must be between {lo:g} and {hi:g}")
     return v
+
+
+def _lan_ipv4() -> str | None:
+    """Return this machine's active non-loopback LAN IPv4 address (no packets sent), or None."""
+    import socket
+
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        return ip if ip and not ip.startswith("127.") else None
+    except OSError:
+        return None
+    finally:
+        s.close()
 
 
 def _public_host(v: str | None) -> tuple[str, ...]:

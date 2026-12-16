@@ -14,7 +14,7 @@ import logging
 import queue
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Callable
 
 from ..db import Database, ReadOnlyDatabase, audit

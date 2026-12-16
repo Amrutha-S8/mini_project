@@ -180,23 +180,116 @@ def test_mobile_pairing_cookie_approves_without_token_and_enforces_security(make
 
 
 def test_mobile_pairing_code_expiry_and_admin_login_cookie(make_settings, clock):
-    """Expired pairing codes fail; /api/admin/login validates token, throttles guesses, and sets HttpOnly cookie."""
-    app = make(make_settings, clock, public_base_url="https://door.example.net",
-               allowed_hosts=("127.0.0.1", "localhost", "testserver", "door.example.net"))
-    with TestClient(app) as local:
-        code = local.post("/api/admin/pair-code").json()["url"].split("/#/pair/", 1)[1]
-        clock.advance(301)
-        phone = TestClient(app, base_url="https://door.example.net")
-        assert phone.post(f"/api/admin/pair/{code}", headers={"origin": "https://door.example.net"}).status_code == 401
+    """Pairing QR codes stay valid for 24h (including across restarts with hashes only) and expire past 24h."""
+    from app.admin_auth import PAIR_TTL_S, SESSION_TTL_S
 
-        assert phone.post("/api/admin/login", json={"token": "wrong"}, headers={"origin": "https://door.example.net"}).status_code == 401
-        assert phone.post("/api/admin/login", json={}, headers={"origin": "https://door.example.net"}).status_code == 401
-        ok = phone.post("/api/admin/login", json={"token": TOKEN}, headers={"origin": "https://door.example.net"})
+    assert PAIR_TTL_S == 24 * 3600
+    assert SESSION_TTL_S == 24 * 3600
+
+    make_app = lambda: make(
+        make_settings,
+        clock,
+        public_base_url="https://door.example.net",
+        allowed_hosts=("127.0.0.1", "localhost", "testserver", "door.example.net"),
+    )
+
+    with TestClient(make_app()) as local:
+        issued = local.post("/api/admin/pair-code")
+        assert issued.status_code == 200
+        body = issued.json()
+        assert body["expires_in_s"] == 86400
+        code = body["url"].split("/#/pair/", 1)[1]
+
+        # GET /api/admin/pair/{code} checks metadata without consuming the code or setting any cookie.
+        phone = TestClient(local.app, base_url="https://door.example.net")
+        info = phone.get(f"/api/admin/pair/{code}")
+        assert info.status_code == 200 and info.json()["valid"] is True and info.json()["remaining_s"] == 86400
+        assert not info.cookies
+
+        # Past the old 5-minute threshold (301s) and at 23h59m, the QR pairing code is still valid.
+        clock.advance(301)
+        assert phone.get(f"/api/admin/pair/{code}").status_code == 200
+
+    # Survives backend restart without storing the raw code on disk.
+    raw_disk = (local.app.state.sessions._pairs_file).read_text(encoding="utf-8")
+    assert code not in raw_disk
+    clock.advance(23 * 3600 + 50 * 60)
+    with TestClient(make_app()) as local2:
+        phone2 = TestClient(local2.app, base_url="https://door.example.net")
+        assert phone2.get(f"/api/admin/pair/{code}").json()["valid"] is True
+        st = local2.get("/api/admin/sessions").json()
+        assert st["qr_state"] == "waiting" and st["pending_qr"] is not None
+
+        # Past 24 hours, the pairing code expires and cannot redeem or read as valid.
+        clock.advance(15 * 60)
+        assert phone2.get(f"/api/admin/pair/{code}").status_code == 404
+        assert phone2.post(f"/api/admin/pair/{code}", headers={"origin": "https://door.example.net"}).status_code == 401
+        assert local2.get("/api/admin/sessions").json()["qr_state"] == "expired"
+
+        assert phone2.post("/api/admin/login", json={"token": "wrong"}, headers={"origin": "https://door.example.net"}).status_code == 401
+        assert phone2.post("/api/admin/login", json={}, headers={"origin": "https://door.example.net"}).status_code == 401
+        ok = phone2.post("/api/admin/login", json={"token": TOKEN}, headers={"origin": "https://door.example.net"})
         assert ok.status_code == 200 and TOKEN not in ok.text
-        assert phone.get("/api/health").json()["paired"] is True
-        assert phone.get("/api/members").status_code == 200
+        assert phone2.get("/api/health").json()["paired"] is True
+        assert phone2.get("/api/members").status_code == 200
         # Behind a proxy rewriting scheme to http, Origin: https://door.example.net must still pass CSRF.
-        assert phone.patch("/api/settings/alerts", json={}, headers={
+        assert phone2.patch("/api/settings/alerts", json={}, headers={
             "origin": "https://door.example.net",
             "x-forwarded-proto": "https",
         }).status_code == 200
+
+
+def test_mobile_pairing_24h_persistence_across_restart_and_revocation(make_settings, clock):
+    """Pairing stays valid 24h across restarts, rejects past 24h, and honors server-side logout/revocation."""
+    from app.admin_auth import SESSION_TTL_S
+
+    assert SESSION_TTL_S == 24 * 3600
+    make_app = lambda: make(
+        make_settings,
+        clock,
+        public_base_url="https://door.example.net",
+        allowed_hosts=("127.0.0.1", "localhost", "testserver", "door.example.net"),
+    )
+
+    cookie_val = None
+    with TestClient(make_app()) as local:
+        code = local.post("/api/admin/pair-code").json()["url"].split("/#/pair/", 1)[1]
+        phone = TestClient(local.app, base_url="https://door.example.net")
+        paired = phone.post(f"/api/admin/pair/{code}", headers={"origin": "https://door.example.net"})
+        assert paired.status_code == 200 and paired.json()["expires_in_s"] == 86400
+        cookie_val = phone.cookies.get("shs_admin_session")
+        assert cookie_val
+
+        h = phone.get("/api/health").json()
+        assert h["paired"] is True and 86390 <= h["paired_remaining_s"] <= 86400
+
+        sessions = local.get("/api/admin/sessions").json()["items"]
+        assert len(sessions) == 1 and sessions[0]["remaining_s"] >= 86390
+
+    # After 23h59m + backend restart: same paired cookie still works!
+    clock.advance(23 * 3600 + 59 * 60)
+    with TestClient(make_app()) as local2:
+        phone2 = TestClient(local2.app, base_url="https://door.example.net")
+        phone2.cookies.set("shs_admin_session", cookie_val)
+        assert phone2.get("/api/health").json()["paired"] is True
+        assert phone2.get("/api/members").status_code == 200
+
+        # Server-side revocation invalidates the cookie even if a client replays it.
+        assert local2.post("/api/admin/sessions/revoke").json()["revoked"] == 1
+        assert phone2.get("/api/health").json()["paired"] is False
+        assert phone2.get("/api/members").status_code == 401
+
+        # Fresh pairing works and expires strictly after 24h on the server.
+        code2 = local2.post("/api/admin/pair-code").json()["url"].split("/#/pair/", 1)[1]
+        paired2 = phone2.post(f"/api/admin/pair/{code2}", headers={"origin": "https://door.example.net"})
+        assert paired2.status_code == 200
+        clock.advance(24 * 3600 + 2)
+        assert phone2.get("/api/health").json()["paired"] is False
+        assert phone2.get("/api/members").status_code == 401
+
+        # Lightweight mobile pairing & approval pages stay self-contained (<6 KB), never leak tokens, and never mutate on GET.
+        rp = phone2.get(f"/pair/{code2}")
+        ra = phone2.get("/approval/sample.token")
+        assert rp.status_code == 200 and "assets/main.js" not in rp.text and len(rp.text) < 6000 and TOKEN not in rp.text
+        assert ra.status_code == 200 and "assets/main.js" not in ra.text and len(ra.text) < 6000 and TOKEN not in ra.text
+        assert local2.app.state.door.snapshot()["state"] == "LOCKED"

@@ -252,7 +252,7 @@ def test_13_duplicate_enrollment_prevented_and_delete_works(env):
 
     # New HOLD with the SAME face attempting enrollment hits 409 duplicate check.
     c.clock.advance(20)
-    hold2 = trigger_unknown(c, "guest2")
+    trigger_unknown(c, "guest2")
     tok2 = approval_token(c.wa, "approve")
     enr2 = c.post(f"/api/approvals/{tok2}/trust", json={"name": "DupFace"}, headers=ADMIN).json()["enrollment"]
     dup_face = complete_scan(c, enr2["id"], who="guest", name="DupFace")

@@ -18,6 +18,7 @@
  *   POST /logout               unlink this device (the session is deleted), then a new QR code is shown
  */
 "use strict";
+const fs = require("node:fs");
 const http = require("node:http");
 const crypto = require("node:crypto");
 const path = require("node:path");
@@ -38,6 +39,18 @@ const set = (state, extra = {}) => {
   Object.assign(st, { state, since: Date.now() / 1000, error: null }, extra);
   console.log(`bridge: ${state}${st.error ? `: ${st.error}` : ""}`);
 };
+
+// Keep the bridge process alive on Windows EBUSY unlink races (e.g. LocalAuth.logout while Chromium still exits)
+// or transient Puppeteer frame rejections so Settings stays responsive and can reconnect/show a fresh QR code.
+process.on("unhandledRejection", (reason) => {
+  const msg = String((reason && reason.message) || reason || "");
+  console.error("[WhatsApp] Unhandled rejection:", msg.slice(0, 300));
+  if (/EBUSY|resource busy|Target closed|Session closed|Protocol error/i.test(msg)) {
+    if (st.state !== "disconnected" && st.state !== "qr") {
+      set("disconnected", { qr: null, error: "WhatsApp session closed; click Reconnect or Connect to link again." });
+    }
+  }
+});
 
 // without the qrcode package (test double only): a plain picture with the text, so the page still shows something
 let toDataUrl = async (text) => "data:image/svg+xml," + encodeURIComponent(
@@ -60,7 +73,44 @@ try {
 let client = null;
 let stopping = false;
 let authWatchdog = null;
-const AUTH_STALL_MS = 60_000;
+let reconnectTimer = null;
+let reconnectAttempts = 0;
+const AUTH_STALL_MS = 120_000;
+const MAX_BACKOFF_MS = 60_000;
+const LOCK_PATH = path.join(path.dirname(SESSION_DIR), "whatsapp-process.lock");
+
+function acquireLock() {
+  if (FAKE) return;
+  fs.mkdirSync(path.dirname(LOCK_PATH), { recursive: true });
+  try {
+    const fd = fs.openSync(LOCK_PATH, "wx");
+    fs.writeFileSync(fd, String(process.pid));
+    fs.closeSync(fd);
+  } catch (err) {
+    if (err.code !== "EEXIST") throw err;
+    const oldPid = Number(fs.readFileSync(LOCK_PATH, "utf8").trim());
+    let alive = false;
+    if (Number.isInteger(oldPid) && oldPid > 0 && oldPid !== process.pid) {
+      try {
+        process.kill(oldPid, 0);
+        alive = true;
+      } catch (e) {
+        alive = e.code === "EPERM";
+      }
+    }
+    if (alive) throw new Error(`Another WhatsApp bridge process is already running (PID ${oldPid})`);
+    fs.unlinkSync(LOCK_PATH);
+    acquireLock();
+  }
+}
+
+function releaseLock() {
+  if (FAKE) return;
+  try {
+    const owner = Number(fs.readFileSync(LOCK_PATH, "utf8").trim());
+    if (owner === process.pid) fs.unlinkSync(LOCK_PATH);
+  } catch { /* ignore */ }
+}
 
 function armWatchdog(cur) {
   if (authWatchdog) clearTimeout(authWatchdog);
@@ -68,13 +118,29 @@ function armWatchdog(cur) {
   authWatchdog = setTimeout(async () => {
     if (client !== cur || stopping) return;
     if (st.state === "starting" || st.state === "authenticating") {
-      console.log(`bridge: stalled in ${st.state} for ${AUTH_STALL_MS / 1000}s; restarting client cleanly`);
+      console.log(`bridge: stalled in ${st.state} for ${AUTH_STALL_MS / 1000}s; reconnecting with backoff`);
       set("disconnected", { qr: null, error: "WhatsApp Web stalled while connecting; reconnecting automatically" });
       try { await cur.destroy(); } catch { /* already gone */ }
-      if (!stopping && client === cur) start();
+      if (!stopping && client === cur) scheduleReconnect("startup stall");
     }
   }, AUTH_STALL_MS);
   if (typeof authWatchdog.unref === "function") authWatchdog.unref();
+}
+
+function scheduleReconnect(reasonLabel) {
+  if (stopping) return;
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  const delay = Math.min(MAX_BACKOFF_MS, 3000 * (2 ** Math.min(reconnectAttempts, 5)));
+  reconnectAttempts += 1;
+  console.log(`bridge: scheduling reconnect #${reconnectAttempts} in ${Math.round(delay / 1000)}s (${reasonLabel})`);
+  const expected = client;
+  reconnectTimer = setTimeout(async () => {
+    reconnectTimer = null;
+    if (stopping || client !== expected) return;
+    try { if (expected) await expected.destroy(); } catch { /* already gone */ }
+    if (!stopping && client === expected) start();
+  }, delay);
+  if (typeof reconnectTimer.unref === "function") reconnectTimer.unref();
 }
 
 function clearWatchdog() {
@@ -136,7 +202,11 @@ async function sendWithRecovery(sendOperation) {
 }
 
 function start() {
-  if (!lib) return;
+  if (!lib || stopping) return;
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
   const { Client, LocalAuth } = lib;
   const puppeteer = { headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] };
   if (process.env.CHROME_PATH) puppeteer.executablePath = process.env.CHROME_PATH;
@@ -144,28 +214,50 @@ function start() {
   const cur = client;
   set("starting", { qr: null, me: null });
   armWatchdog(cur);
-  client.on("qr", async (qr) => { clearWatchdog(); set("qr", { qr: await toDataUrl(qr) }); });
-  client.on("authenticated", () => { set("authenticating", { qr: null }); armWatchdog(cur); });
-  client.on("auth_failure", (msg) => { clearWatchdog(); set("failed", { error: `login failed: ${msg}. Disconnect, then scan a new QR code` }); });
-  client.on("ready", () => { clearWatchdog(); set("ready", { qr: null, me: client.info && client.info.wid ? client.info.wid.user : null }); });
+  client.on("qr", async (qr) => {
+    if (client !== cur) return;
+    clearWatchdog();
+    set("qr", { qr: await toDataUrl(qr) });
+  });
+  client.on("authenticated", () => {
+    if (client !== cur) return;
+    set("authenticating", { qr: null });
+    armWatchdog(cur);
+  });
+  client.on("auth_failure", (msg) => {
+    if (client !== cur) return;
+    clearWatchdog();
+    set("failed", { error: `login failed: ${msg}. Disconnect, then scan a new QR code` });
+  });
+  client.on("ready", () => {
+    if (client !== cur) return;
+    clearWatchdog();
+    reconnectAttempts = 0;
+    set("ready", { qr: null, me: client.info && client.info.wid ? client.info.wid.user : null });
+  });
+  client.on("change_state", (stateName) => {
+    if (client !== cur) return;
+    console.log(`bridge: whatsapp-web state=${stateName}`);
+  });
   client.on("disconnected", (reason) => {
+    if (client !== cur) return;
     clearWatchdog();
     numberCache.clear();
     set("disconnected", { qr: null, error: `WhatsApp disconnected this device (${reason})` });
-    if (reason === "LOGOUT" || stopping) return; // unlinked: a new QR code only when the administrator presses Connect
-    // connection lost: start again in 15 s (with a valid session no new QR code is needed)
-    const old = client;
-    setTimeout(async () => {
-      if (client !== old || stopping) return;
-      try { await old.destroy(); } catch { /* already gone */ }
-      start();
-    }, 15000);
+    if (reason === "LOGOUT" || stopping) return; // unlinked: preserve session info, wait for admin reconnect/Connect
+    scheduleReconnect(`disconnected:${reason}`);
   });
   client.on("message_ack", (msg, ack) => {
     acks.set(msg.id._serialized, ack);
     if (acks.size > 500) acks.delete(acks.keys().next().value);
   });
-  client.initialize().catch((e) => set("failed", { error: `WhatsApp Web did not start: ${String(e && e.message || e).slice(0, 200)}` }));
+  client.initialize().catch((e) => {
+    if (client !== cur || stopping) return;
+    clearWatchdog();
+    const errText = String((e && e.message) || e).slice(0, 200);
+    set("disconnected", { error: `WhatsApp Web connection interrupted (${errText}); reconnecting...` });
+    scheduleReconnect("initialize error");
+  });
 }
 
 async function send({ to, text, image }) {
@@ -249,6 +341,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === "POST" && url.pathname === "/send") return reply(...(await send(await body(req))));
     if (req.method === "POST" && url.pathname === "/logout") return reply(...(await logout()));
+    if (req.method === "POST" && url.pathname === "/shutdown") { reply(200, { ok: true }); setTimeout(stop, 20); return; }
     if (FAKE && req.method === "POST" && url.pathname === "/__fake") return reply(200, lib.control(client, await body(req)));
     reply(404, { error: "not found" });
   } catch (e) {
@@ -256,14 +349,26 @@ const server = http.createServer(async (req, res) => {
   }
 });
 server.listen(PORT, "127.0.0.1", () => {
+  try {
+    acquireLock();
+  } catch (err) {
+    console.error(`bridge: ${err.message}`);
+    process.exit(1);
+  }
   console.log(`bridge: listening on 127.0.0.1:${PORT}${FAKE ? " (TEST DOUBLE, not WhatsApp)" : ""}`);
   start();
 });
 const stop = async () => {
   stopping = true;
   clearWatchdog();
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
   try { if (client) await client.destroy(); } catch { /* exiting */ }
+  releaseLock();
   process.exit(0);
 };
+process.on("exit", releaseLock);
 process.on("SIGTERM", stop);
 process.on("SIGINT", stop);
