@@ -137,19 +137,26 @@ class WhatsAppBridge:
             self.problem = f"the WhatsApp bridge stopped (exit code {code}); last message: {self._log_tail[-1] if self._log_tail else 'none'}"
 
     def stop(self) -> None:
+        with self._lock:
+            p = self.proc
         if self.running() and self.port and not self.fake:
             # Ask the Node bridge to close Puppeteer/Baileys cleanly before terminating so session locks are released.
             self._request("POST", "/shutdown", {}, timeout=3, quiet=True)
+            if p and p.poll() is None:
+                try:
+                    p.wait(4)
+                except subprocess.TimeoutExpired:
+                    pass
         with self._lock:
             p, self.proc = self.proc, None
         if p and p.poll() is None:
-            p.terminate()
-            try:
-                p.wait(6)
-            except subprocess.TimeoutExpired:
-                if os.name == "nt":
-                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True, check=False)
-                else:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True, check=False)
+            else:
+                p.terminate()
+                try:
+                    p.wait(4)
+                except subprocess.TimeoutExpired:
                     p.kill()
 
     def restart(self) -> None:

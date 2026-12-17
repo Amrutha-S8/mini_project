@@ -5,9 +5,7 @@ rem face recognition packages) and downloads the face models when they are missi
 rem Keep this window open while you use the app: closing it stops the backend.
 setlocal EnableExtensions
 title Smart Home Security - backend
-cd /d "%~dp0backend" || goto :noenvexample
-echo  ERROR: backend\.env.example is missing, so backend\.env could not be created. Extract the project again.
-goto :end
+cd /d "%~dp0backend" || goto :nofolder
 
 :nofolder
 

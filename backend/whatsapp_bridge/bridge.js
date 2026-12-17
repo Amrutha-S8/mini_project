@@ -75,6 +75,7 @@ let stopping = false;
 let authWatchdog = null;
 let reconnectTimer = null;
 let reconnectAttempts = 0;
+let initializing = false;  // Guard against racing multiple start() calls during initialization
 const AUTH_STALL_MS = 120_000;
 const MAX_BACKOFF_MS = 60_000;
 const LOCK_PATH = path.join(path.dirname(SESSION_DIR), "whatsapp-process.lock");
@@ -201,37 +202,285 @@ async function sendWithRecovery(sendOperation) {
   }
 }
 
+function attachBrowserDiagnostics(clientInstance) {
+  // Capture browser/page lifecycle events to diagnose page load failures
+  // These listeners help identify network blocks, page crashes, or Chromium compatibility issues
+  
+  // Listen for browser disconnection
+  clientInstance.on("error", (err) => {
+    const msg = String((err && err.message) || err || "").slice(0, 300);
+    console.error(`[Diagnostic] Bridge error: ${msg}`);
+  });
+  
+  // Hook into the initialize method to capture browser/page state
+  const origInitialize = clientInstance.initialize.bind(clientInstance);
+  clientInstance.initialize = async function() {
+    console.log(`[Diagnostic] Starting Puppeteer initialization...`);
+    const startTime = Date.now();
+    try {
+      // This async call will trigger the browser launch internally
+      const result = await origInitialize();
+      const elapsed = Date.now() - startTime;
+      console.log(`[Diagnostic] Puppeteer initialized successfully in ${elapsed}ms`);
+      
+      // After successful browser launch, attach page diagnostics
+      if (clientInstance.pupBrowser) {
+        const isConnected = clientInstance.pupBrowser.isConnected();
+        console.log(`[Diagnostic] Browser connected: ${isConnected}, PID: ${clientInstance.pupBrowser.process()?.pid || 'unknown'}`);
+        
+        clientInstance.pupBrowser.on("disconnected", () => {
+          console.error(`[Diagnostic] BROWSER DISCONNECTED unexpectedly`);
+        });
+        
+        clientInstance.pupBrowser.on("close", () => {
+          console.error(`[Diagnostic] BROWSER CLOSED unexpectedly`);
+        });
+      }
+      
+      if (clientInstance.pupPage) {
+        const pageUrl = clientInstance.pupPage.url();
+        console.log(`[Diagnostic] Page created and URL set to: ${pageUrl}`);
+        
+        clientInstance.pupPage.on("error", (err) => {
+          console.error(`[Diagnostic] PAGE ERROR: ${String(err).slice(0, 300)}`);
+        });
+        
+        clientInstance.pupPage.on("close", () => {
+          console.error(`[Diagnostic] PAGE CLOSED unexpectedly`);
+        });
+        
+        clientInstance.pupPage.on("framenavigated", (frame) => {
+          console.log(`[Diagnostic] Frame navigated: ${frame.url()}`);
+        });
+        
+        clientInstance.pupPage.on("framedetached", (frame) => {
+          console.warn(`[Diagnostic] Frame detached: ${frame.url()}`);
+        });
+        
+        // Capture console messages from the page
+        clientInstance.pupPage.on("console", (msg) => {
+          const type = msg.type().toUpperCase();
+          const text = msg.text().slice(0, 200);
+          console.log(`[Diagnostic] Page console.${msg.type()}: ${text}`);
+          if (type === "ERROR" || type === "WARNING") {
+            console.log(`[Diagnostic] ^^^ ${type} from page: ${text}`);
+          }
+        });
+        
+        // Capture failed network requests
+        clientInstance.pupPage.on("requestfailed", (request) => {
+          const url = request.url().slice(0, 150);
+          const failure = request.failure().errorText;
+          console.warn(`[Diagnostic] Request FAILED: ${url} - ${failure}`);
+        });
+      }
+      
+      return result;
+    } catch (err) {
+      const elapsed = Date.now() - startTime;
+      const msg = String((err && err.message) || err || "").slice(0, 300);
+      console.error(`[Diagnostic] Initialize FAILED after ${elapsed}ms: ${msg}`);
+      
+      // Attempt to get browser/page state at time of failure
+      try {
+        if (clientInstance.pupBrowser) {
+          const isConnected = clientInstance.pupBrowser.isConnected();
+          console.error(`[Diagnostic] Browser state at failure: connected=${isConnected}`);
+        }
+        if (clientInstance.pupPage) {
+          const pageUrl = clientInstance.pupPage.url();
+          console.error(`[Diagnostic] Page URL at failure: ${pageUrl}`);
+          
+          // Inspect page content to understand what is displayed
+          try {
+            const pageInfo = await clientInstance.pupPage.evaluate(() => {
+              const title = document.title;
+              const isLoginPage = window.location.href.includes('/login');
+              const bodyText = document.body.innerText.slice(0, 500);
+              const hasQRElement = document.querySelector('canvas') !== null || document.querySelector('img[alt*="qr"]') !== null;
+              const hasLoginForm = document.querySelector('input[type="text"]') !== null || document.querySelector('input[type="password"]') !== null;
+              const errorMsg = document.body.innerText.match(/(error|invalid|rejected|expired)/i) ? 'YES' : 'NO';
+              return { title, isLoginPage, bodyText, hasQRElement, hasLoginForm, errorMsg };
+            });
+            
+            console.error(`[Diagnostic] Page info at failure:`);
+            console.error(`  - Title: "${pageInfo.title}"`);
+            console.error(`  - Is /login page: ${pageInfo.isLoginPage}`);
+            console.error(`  - Has QR element: ${pageInfo.hasQRElement}`);
+            console.error(`  - Has login form: ${pageInfo.hasLoginForm}`);
+            console.error(`  - Has error/invalid/rejected text: ${pageInfo.errorMsg}`);
+            console.error(`  - Page body (first 500 chars): ${pageInfo.bodyText.replace(/\n/g, ' ').slice(0, 300)}`);
+          } catch (evalErr) {
+            console.error(`[Diagnostic] Could not evaluate page content at failure: ${String(evalErr).slice(0, 150)}`);
+          }
+        }
+      } catch (e) {
+        console.error(`[Diagnostic] Could not access browser/page state at failure: ${String(e).slice(0, 100)}`);
+      }
+      
+      throw err;
+    }
+  };
+}
+
+function installLoginQrPatch(cur) {
+  if (FAKE || typeof cur.inject !== "function" || cur._shsInjectPatched) return;
+  cur._shsInjectPatched = true;
+  const origInject = cur.inject.bind(cur);
+  let activeInject = null;
+
+  cur.inject = function shsInject() {
+    if (activeInject) return activeInject;
+    activeInject = (async () => {
+      if (stopping || client !== cur || !cur.pupPage) return;
+      const page = cur.pupPage;
+      const authTimeout = (cur.options && cur.options.authTimeoutMs) || 60000;
+      const Events = lib.Events || { QR_RECEIVED: "qr", AUTHENTICATION_FAILURE: "auth_failure" };
+
+      // Poll via page.evaluate (CDP) instead of Puppeteer WaitTask/waitForFunction, which stalls on /login/.
+      const deadline = Date.now() + authTimeout;
+      let modeInfo = null;
+      while (Date.now() < deadline && !stopping && client === cur) {
+        if (!cur.pupPage || (cur.pupPage.isClosed && cur.pupPage.isClosed())) return;
+        try {
+          modeInfo = await cur.pupPage.evaluate(() => {
+            if (!window.Debug || window.Debug.VERSION === undefined) return null;
+            if (!location.pathname.startsWith("/login")) {
+              const state = window.require?.("WAWebSocketModel")?.Socket?.state;
+              if (state && state !== "OPENING" && state !== "UNLAUNCHED" && state !== "PAIRING") {
+                return { mode: "socket", state };
+              }
+              return null;
+            }
+            const ref = window.require?.("WAWebConnModel")?.Conn?.ref;
+            const hasKeys = Boolean(
+              window.require?.("WAWebSignalStoreApi")?.waSignalStore &&
+              window.require?.("WAWebUserPrefsInfoStore")?.waNoiseInfo &&
+              window.require?.("WAWebUserPrefsMultiDevice")?.getADVSecretKey
+            );
+            if (ref && hasKeys) {
+              return { mode: "login_qr" };
+            }
+            return null;
+          });
+        } catch (err) {
+          const msg = String((err && err.message) || err || "");
+          if (!/Execution context was destroyed|Cannot find context|Target closed/i.test(msg)) throw err;
+        }
+        if (modeInfo) break;
+        await new Promise((r) => setTimeout(r, 300));
+      }
+      if (!modeInfo) {
+        throw new Error(`Waiting failed: ${authTimeout}ms exceeded`);
+      }
+      if (modeInfo && modeInfo.mode === "socket") {
+        return await origInject();
+      }
+
+      if (modeInfo && modeInfo.mode === "login_qr") {
+        const authRes = await cur.authStrategy.onAuthenticationNeeded();
+        if (authRes && authRes.failed) {
+          cur.emit(Events.AUTHENTICATION_FAILURE, authRes.failureEventPayload);
+          await cur.destroy();
+          if (authRes.restart && !stopping && client === cur) return cur.initialize();
+          return;
+        }
+        const expose = async (name, fn) => {
+          try { await page.exposeFunction(name, fn); } catch (err) {
+            if (!String((err && err.message) || err).includes("already exists")) throw err;
+          }
+        };
+        await expose("onQRChangedEvent", async (qr) => {
+          if (client === cur && !stopping) cur.emit(Events.QR_RECEIVED, qr);
+        });
+        await expose("onShsLoginTransition", () => {
+          if (client === cur && !stopping) {
+            setTimeout(() => { if (client === cur && !stopping) cur.inject().catch(() => {}); }, 250);
+          }
+        });
+        await page.evaluate(async () => {
+          if (window.__shsLoginQrActive) return;
+          window.__shsLoginQrActive = true;
+          const registrationInfo = await window.require("WAWebSignalStoreApi").waSignalStore.getRegistrationInfo();
+          const noiseKeyPair = await window.require("WAWebUserPrefsInfoStore").waNoiseInfo.get();
+          const staticKeyB64 = window.require("WABase64").encodeB64(noiseKeyPair.staticKeyPair.pubKey);
+          const identityKeyB64 = window.require("WABase64").encodeB64(registrationInfo.identityKeyPair.pubKey);
+          const advSecretKey = await window.require("WAWebUserPrefsMultiDevice").getADVSecretKey();
+          const platform = window.require("WAWebCompanionRegClientUtils").DEVICE_PLATFORM;
+          const getQR = (ref) => `${ref},${staticKeyB64},${identityKeyB64},${advSecretKey},${platform}`;
+          const conn = window.require("WAWebConnModel").Conn;
+          if (conn.ref) window.onQRChangedEvent(getQR(conn.ref));
+          conn.on("change:ref", (_m, ref) => { if (ref) window.onQRChangedEvent(getQR(ref)); });
+          // If WhatsApp transitions off /login/ without a full page reload, resume normal inject().
+          const watch = setInterval(() => {
+            if (!location.pathname.startsWith("/login")) {
+              clearInterval(watch);
+              if (typeof window.WWebJS === "undefined") window.onShsLoginTransition();
+            }
+          }, 500);
+        });
+      }
+    })().finally(() => {
+      activeInject = null;
+    });
+    return activeInject;
+  };
+}
+
 function start() {
-  if (!lib || stopping) return;
+  if (!lib || stopping || initializing) return;  // Guard against double-start during initialization
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
   const { Client, LocalAuth } = lib;
+  console.log(`[Diagnostic] STARTING NEW CLIENT - SESSION_DIR="${SESSION_DIR}"`);
   const puppeteer = { headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] };
   if (process.env.CHROME_PATH) puppeteer.executablePath = process.env.CHROME_PATH;
-  client = new Client({ authStrategy: new LocalAuth({ dataPath: SESSION_DIR }), puppeteer });
+  const userAgent =
+    process.env.SHS_WHATSAPP_USER_AGENT ||
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36";
+  // Increase authTimeoutMs from 30s default to 60s to allow slower WhatsApp Web page loads
+  client = new Client({ 
+    authStrategy: new LocalAuth({ dataPath: SESSION_DIR }), 
+    puppeteer,
+    userAgent,
+    authTimeoutMs: 60000  // 60 seconds for page initialization
+  });
   const cur = client;
+  let wasAuthenticated = false;
   set("starting", { qr: null, me: null });
+  initializing = true;  // Mark initialization as in-progress
+  
+  installLoginQrPatch(cur);
+  // Attach diagnostic event listeners to detect actual page/browser failures
+  attachBrowserDiagnostics(cur);
+  
   armWatchdog(cur);
   client.on("qr", async (qr) => {
     if (client !== cur) return;
     clearWatchdog();
+    initializing = false;  // QR reached, initialization complete
     set("qr", { qr: await toDataUrl(qr) });
   });
   client.on("authenticated", () => {
     if (client !== cur) return;
+    wasAuthenticated = true;
+    initializing = false;  // Authenticated, initialization progressing
     set("authenticating", { qr: null });
     armWatchdog(cur);
   });
   client.on("auth_failure", (msg) => {
     if (client !== cur) return;
     clearWatchdog();
+    initializing = false;  // Failed, initialization complete
     set("failed", { error: `login failed: ${msg}. Disconnect, then scan a new QR code` });
   });
   client.on("ready", () => {
     if (client !== cur) return;
+    wasAuthenticated = true;
     clearWatchdog();
+    initializing = false;  // Ready, initialization complete
     reconnectAttempts = 0;
     set("ready", { qr: null, me: client.info && client.info.wid ? client.info.wid.user : null });
   });
@@ -242,7 +491,14 @@ function start() {
   client.on("disconnected", (reason) => {
     if (client !== cur) return;
     clearWatchdog();
+    initializing = false;  // Disconnected, initialization complete (or stopped)
     numberCache.clear();
+    if (reason === "LOGOUT" && !wasAuthenticated && !stopping) {
+      // Unscanned login QR timed out on /login/ before linking; immediately refresh a new QR instead of sticking on LOGOUT.
+      set("starting", { qr: null, me: null });
+      scheduleReconnect("qr expired");
+      return;
+    }
     set("disconnected", { qr: null, error: `WhatsApp disconnected this device (${reason})` });
     if (reason === "LOGOUT" || stopping) return; // unlinked: preserve session info, wait for admin reconnect/Connect
     scheduleReconnect(`disconnected:${reason}`);
@@ -254,6 +510,7 @@ function start() {
   client.initialize().catch((e) => {
     if (client !== cur || stopping) return;
     clearWatchdog();
+    initializing = false;  // Initialize error, mark initialization complete
     const errText = String((e && e.message) || e).slice(0, 200);
     set("disconnected", { error: `WhatsApp Web connection interrupted (${errText}); reconnecting...` });
     scheduleReconnect("initialize error");
@@ -365,7 +622,20 @@ const stop = async () => {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
-  try { if (client) await client.destroy(); } catch { /* exiting */ }
+  const browserProc = client && client.pupBrowser && typeof client.pupBrowser.process === "function"
+    ? client.pupBrowser.process()
+    : null;
+  try {
+    if (client) {
+      await Promise.race([
+        client.destroy(),
+        new Promise((r) => setTimeout(r, 2500)),
+      ]);
+    }
+  } catch { /* exiting */ }
+  try {
+    if (browserProc && !browserProc.killed) browserProc.kill("SIGKILL");
+  } catch { /* already dead */ }
   releaseLock();
   process.exit(0);
 };
