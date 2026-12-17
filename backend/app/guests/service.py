@@ -1,0 +1,405 @@
+"""Visitor requests and guest management.
+
+First visit:   visitor enters name, mobile and purpose at the door -> the request waits for the homeowner (notified) ->
+               approve (sets the permission; optionally "let them in now") or reject; no answer in time = expired ->
+               visitor consents (or declines) to face registration -> face scan -> registered guest.
+Later visits:  the camera recognises the guest -> AccessEngine checks the permission -> ALLOW / DENY. No approval.
+(An unknown face at the camera is handled by AccessEngine itself: a HOLD the homeowner approves or rejects.)
+
+No one-time codes: nothing is sent to the visitor. This service never unlocks anything and never creates decisions.
+It records the steps and hands the homeowner's approval to AccessEngine, which re-reads it from the database.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import logging
+import re
+import secrets
+import time
+from datetime import datetime
+from typing import Callable
+
+from ..access.engine import AccessEngine, GuestAccessError
+from ..db import Database
+from . import permission
+from .store import (delete_guest_faces, get_guest, get_request, guest_by_phone, guest_visits, list_guests, mask_phone,
+                    normalize_phone, public_request, update_guest)
+from .store import create_guest as _create_guest
+
+log = logging.getLogger("shs.guests")
+
+HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+OPEN_STATES = ("verified",)  # "verified" = waiting for the homeowner (the name predates the removed code step)
+LEGACY_CODE_STATES = ("otp_sent", "otp_failed")  # requests left from the removed one-time-code step: expired at start-up
+MAX_VALID_DAYS = 366
+
+
+class VisitorError(Exception):
+    def __init__(self, status: int, message: str, **extra):
+        super().__init__(message)
+        self.status, self.message, self.extra = status, message, extra
+
+
+def _text(value, field: str, max_len: int, required: bool) -> str | None:
+    v = " ".join(str(value or "").split())
+    if any(ord(ch) < 32 for ch in v):
+        raise VisitorError(422, f"{field} contains control characters")
+    if required and not v:
+        raise VisitorError(422, f"{field} is required")
+    if len(v) > max_len:
+        raise VisitorError(422, f"{field} must be at most {max_len} characters")
+    return v or None
+
+
+def validate_schedule(s) -> dict | None:
+    if s in (None, {}, ""):
+        return None
+    if not isinstance(s, dict) or set(s) - {"days", "start", "end"}:
+        raise VisitorError(422, "schedule must be {days, start, end}")
+    days, start, end = s.get("days"), s.get("start"), s.get("end")
+    if days is not None and (not isinstance(days, list) or not days or any(not isinstance(d, int) or d not in range(7) for d in days)):
+        raise VisitorError(422, "schedule.days must be a non-empty list of 0..6 (Monday=0)")
+    for k, v in (("start", start), ("end", end)):
+        if v is not None and (not isinstance(v, str) or not HHMM.match(v)):
+            raise VisitorError(422, f"schedule.{k} must be HH:MM")
+    if (start is None) != (end is None):
+        raise VisitorError(422, "schedule needs both start and end, or neither")
+    if start and start == end:
+        raise VisitorError(422, "schedule.start and schedule.end must differ (the window would be empty)")
+    out = {k: v for k, v in (("days", sorted(set(days)) if days else None), ("start", start), ("end", end)) if v is not None}
+    return out or None
+
+
+class VisitorService:
+    def __init__(self, settings, db: Database, events, notifier, engine: AccessEngine, reload_gallery: Callable[[], None],
+                 clock: Callable[[], float] = time.time, local_time: Callable[[float], datetime] = datetime.fromtimestamp):
+        self.s, self.db, self.events, self.notifier, self.engine = settings, db, events, notifier, engine
+        self.reload_gallery, self.clock, self.local_time = reload_gallery, clock, local_time
+
+    # ------------------------------------------------------------ visitor's screen
+    def start(self, name, phone, purpose, camera_id, host: str) -> tuple[dict, str]:
+        now = self.clock()
+        number = normalize_phone(phone or "")
+        if number is None:
+            raise VisitorError(422, "enter the mobile number in international format, e.g. +91 98123 45678")
+        purpose = _text(purpose, "purpose", 120, False)
+        camera_id = _text(camera_id, "camera", 40, False) or "front-door"
+        recent = self.db.one("SELECT COUNT(*) AS n FROM visitor_requests WHERE host = ? AND created_at >= ?", (host, now - 3600))["n"]
+        if recent >= self.s.visitor_host_hourly_limit:
+            raise VisitorError(429, "too many visitor requests from this device; try again later")
+        guest = guest_by_phone(self.db, number)
+        if guest and guest["status"] == "revoked":
+            self._event("visitor", "warning", f"Visitor request refused: guest access for {guest['name']} was revoked", step="refused_revoked",
+                        guest=guest)
+            raise VisitorError(403, "guest access for this number was revoked; please contact the homeowner")
+        if guest and guest["status"] != "active":
+            self._event("visitor", "warning", f"Visitor request refused: {guest['name']} (guest) is deactivated", step="refused_deactivated",
+                        guest=guest)
+            raise VisitorError(403, "guest access for this number is turned off; please contact the homeowner")
+        if guest:
+            raise VisitorError(409, "this number already belongs to a registered guest: look at the camera to enter, or ask the homeowner")
+        name = _text(name, "name", 60, True)
+        token = secrets.token_urlsafe(24)
+        with self.db.tx() as c:
+            # one open request per phone number: an earlier unfinished one stops here
+            c.execute(f"UPDATE visitor_requests SET state = 'cancelled', updated_at = ? WHERE phone = ? AND state IN ({','.join('?' * len(OPEN_STATES))})",
+                      (now, number, *OPEN_STATES))
+            cur = c.execute("INSERT INTO visitor_requests (created_at, updated_at, kind, name, phone, purpose, state, camera_id, verified_at, "
+                            "client_hash, host) VALUES (?,?,'register',?,?,?,'verified',?,?,?,?)",
+                            (now, now, name, number, purpose, camera_id, now, _hash(token), host))
+            rid = int(cur.lastrowid)
+        # the event is the approval request: the notifier sends it to the homeowner (phone masked)
+        self._event("visitor", "warning", f"Visitor {name} ({mask_phone(number)}) is at the door and asks to enter"
+                    + (f" ({purpose})" if purpose else ""), step="approval_needed", rid=rid, camera_id=camera_id)
+        return self.view(rid), token
+
+    def cancel(self, rid: int, token: str) -> dict:
+        req = self._own(rid, token)
+        if req["state"] in OPEN_STATES:
+            now = self.clock()
+            with self.db.tx() as c:
+                c.execute("UPDATE visitor_requests SET state = 'cancelled', updated_at = ? WHERE id = ?", (now, rid))
+            self._event("visitor", "info", f"Visitor request #{rid} cancelled at the door", step="cancelled", rid=rid)
+        return self.view(rid)
+
+    def consent(self, rid: int, token: str, give: bool) -> dict:
+        req = self._own(rid, token)
+        guest = self._face_guest(req)
+        now = self.clock()
+        update_guest(self.db, guest["id"], now, face_consent="given" if give else "declined", face_consent_at=now)
+        if give:
+            self._event("guest", "info", f"{guest['name']} (guest) agreed to face registration", step="consent_given", guest=guest, rid=rid)
+        else:
+            self._event("guest", "info", f"{guest['name']} (guest) declined face registration: the homeowner approves each entry", step="consent_declined",
+                        guest=guest, rid=rid)
+        return self.view(rid)
+
+    def face_guest_for_scan(self, rid: int, token: str) -> dict:
+        """The guest whose face this visitor screen may register now (consent given, within the time window)."""
+        req = self._own(rid, token)
+        guest = self._face_guest(req)
+        if guest["face_consent"] != "given":
+            raise VisitorError(409, "the guest has not agreed to face registration")
+        return guest
+
+    def face_registered(self, rid: int, guest: dict, angles: list[str]) -> dict:
+        self.reload_gallery()
+        self._event("guest", "info", f"Face registered for {guest['name']} (guest): {', '.join(angles)}", step="face_registered", guest=guest,
+                    rid=rid)
+        return self.view(rid)
+
+    def view(self, rid: int) -> dict:
+        req = get_request(self.db, rid)
+        if req is None:
+            raise VisitorError(404, "visitor request not found")
+        out = public_request(req)
+        now = self.clock()
+        # a waiting request expires after the approval timeout (enforced by tick() and by approve())
+        out["expires_at"] = (req["verified_at"] or req["created_at"]) + self.s.visitor_approval_timeout_s if req["state"] == "verified" else None
+        guest = get_guest(self.db, req["guest_id"]) if req["guest_id"] else None
+        out["guest"] = self._guest_summary(guest, now) if guest else None
+        out["face_registration"] = self._face_offer(req, guest, now)
+        if req["entry_decision_id"]:
+            d = self.db.one("SELECT id, outcome, reason, created_at FROM access_decisions WHERE id = ?", (req["entry_decision_id"],))
+            out["entry"] = d
+        else:
+            out["entry"] = None
+        return out
+
+    # ------------------------------------------------------------ homeowner (admin routes)
+    def requests(self, states: tuple[str, ...] | None = None, limit: int = 50) -> list[dict]:
+        sql, params = "SELECT * FROM visitor_requests", []
+        if states:
+            sql += f" WHERE state IN ({','.join('?' * len(states))})"
+            params += list(states)
+        rows = self.db.query(sql + " ORDER BY id DESC LIMIT ?", (*params, limit))
+        return [self.view(r["id"]) for r in rows]
+
+    def approve(self, rid: int, actor: str, body: dict) -> dict:
+        req = get_request(self.db, rid)
+        if req is None:
+            raise VisitorError(404, "visitor request not found")
+        if req["kind"] != "register" or req["state"] != "verified":
+            raise VisitorError(409, f"only a waiting first-time request can be approved (this one is {req['state']})")
+        now = self.clock()
+        if now - (req["verified_at"] or 0) > self.s.visitor_approval_timeout_s:
+            self._expire_request(req, "not approved in time")
+            raise VisitorError(409, "this request expired before it was approved")
+        perm = self.permission_from(body, now, require_until=False)
+        note = _text(body.get("note"), "note", 200, False)
+        if guest_by_phone(self.db, req["phone"]):
+            raise VisitorError(409, "a guest with this phone number already exists")
+        with self.db.tx() as c:
+            gid = _create_guest(c, name=req["name"], phone=req["phone"], purpose=req["purpose"], approved_by=actor, now=now, **perm)
+            n = c.execute("UPDATE visitor_requests SET state = 'approved', guest_id = ?, decided_at = ?, decided_by = ?, decision_note = ?, "
+                          "updated_at = ? WHERE id = ? AND state = 'verified'", (gid, now, actor, note, now, rid)).rowcount
+            if n != 1:
+                raise VisitorError(409, "the request changed while it was being approved")
+        guest = get_guest(self.db, gid)
+        self._event("guest", "info", f"Guest approved: {guest['name']} ({self._describe(guest)})", step="approved", guest=guest, rid=rid,
+                    actor=actor)
+        out = {"request": self.view(rid), "guest": self.guest_view(gid), "entry": None, "entry_error": None}
+        if body.get("admit_now"):
+            try:
+                d = self.engine.admit_approved_visitor(rid, actor)
+                out["entry"] = d.to_dict()
+            except GuestAccessError as e:
+                out["entry_error"] = str(e)
+            out["request"] = self.view(rid)
+        return out
+
+    def reject(self, rid: int, actor: str, note) -> dict:
+        req = get_request(self.db, rid)
+        if req is None:
+            raise VisitorError(404, "visitor request not found")
+        if req["state"] != "verified":
+            raise VisitorError(409, f"this request is already {req['state']}")
+        note = _text(note, "note", 200, False)
+        now = self.clock()
+        with self.db.tx() as c:
+            c.execute("UPDATE visitor_requests SET state = 'rejected', decided_at = ?, decided_by = ?, decision_note = ?, updated_at = ? WHERE id = ?",
+                      (now, actor, note, now, rid))
+        self._event("guest", "warning", f"Visitor rejected: {req['name'] or 'visitor'}" + (f" ({note})" if note else ""), step="rejected", rid=rid,
+                    actor=actor)
+        return self.view(rid)
+
+    def permission_from(self, body: dict, now: float, require_until: bool, current: dict | None = None) -> dict:
+        mode = body.get("access_mode", (current or {}).get("access_mode", "once"))
+        if mode not in ("once", "recurring"):
+            raise VisitorError(422, "access_mode must be once or recurring")
+        vf = body.get("valid_from", (current or {}).get("valid_from", now))
+        vu = body.get("valid_until", (current or {}).get("valid_until") if current else (now + 86400 if mode == "once" else now + 30 * 86400))
+        try:
+            vf = float(vf if vf is not None else now)
+            vu = None if vu is None else float(vu)
+        except (TypeError, ValueError):
+            raise VisitorError(422, "valid_from and valid_until must be timestamps")
+        if not (now - 366 * 86400 <= vf <= now + MAX_VALID_DAYS * 86400):
+            raise VisitorError(422, "valid_from is out of range")
+        if mode == "once" and vu is None:
+            raise VisitorError(422, "one-time access needs an end date")
+        if vu is not None and (vu <= vf or vu > now + MAX_VALID_DAYS * 86400):
+            raise VisitorError(422, f"valid_until must be after valid_from and within {MAX_VALID_DAYS} days")
+        if require_until and vu is None and mode != "recurring":
+            raise VisitorError(422, "valid_until is required")
+        sched = validate_schedule(body.get("schedule", (current or {}).get("schedule")))
+        return {"access_mode": mode, "valid_from": vf, "valid_until": vu, "schedule": sched}
+
+    def guest_view(self, gid: int) -> dict:
+        g = get_guest(self.db, gid)
+        if g is None:
+            raise VisitorError(404, "guest not found")
+        return self._guest_summary(g, self.clock(), full=True)
+
+    def guests(self) -> list[dict]:
+        now = self.clock()
+        return [self._guest_summary(g, now) for g in list_guests(self.db)]
+
+    def update_permission(self, gid: int, actor: str, body: dict) -> dict:
+        g = self._guest(gid)
+        now = self.clock()
+        allowed = {"access_mode", "valid_from", "valid_until", "schedule", "name", "purpose"}
+        if set(body) - allowed:
+            raise VisitorError(422, f"unknown field(s): {', '.join(sorted(set(body) - allowed))}")
+        perm = self.permission_from(body, now, require_until=False, current=g)
+        extra = {}
+        if "name" in body:
+            extra["name"] = _text(body["name"], "name", 60, True)
+        if "purpose" in body:
+            extra["purpose"] = _text(body["purpose"], "purpose", 120, False)
+        g2 = update_guest(self.db, gid, now, **perm, **extra, expired_notified_at=None)
+        self._event("guest", "info", f"Guest permission changed: {g2['name']} ({self._describe(g2)})", step="permission_changed", guest=g2,
+                    actor=actor)
+        return self.guest_view(gid)
+
+    def set_status(self, gid: int, actor: str, action: str, reason=None) -> dict:
+        g = self._guest(gid)
+        now = self.clock()
+        reason = _text(reason, "reason", 200, False)
+        if action == "deactivate":
+            update_guest(self.db, gid, now, status="deactivated")
+            self._event("guest", "warning", f"Guest deactivated: {g['name']}", step="deactivated", guest=g, actor=actor)
+        elif action == "revoke":
+            update_guest(self.db, gid, now, status="revoked", revoked_at=now, revoked_by=actor, revoke_reason=reason)
+            self._close_open_requests(g, now, "guest access revoked")
+            self._event("guest", "warning", f"Guest access revoked: {g['name']}" + (f" ({reason})" if reason else ""), step="revoked", guest=g,
+                        actor=actor)
+        elif action == "reactivate":
+            update_guest(self.db, gid, now, status="active", revoked_at=None, revoked_by=None, revoke_reason=None, expired_notified_at=None)
+            self._event("guest", "info", f"Guest re-enabled: {g['name']} ({self._describe(get_guest(self.db, gid))})", step="reactivated",
+                        guest=g, actor=actor)
+        else:
+            raise VisitorError(422, "action must be deactivate, revoke or reactivate")
+        return self.guest_view(gid)
+
+    def delete_faces(self, gid: int, actor: str) -> dict:
+        g = self._guest(gid)
+        n = delete_guest_faces(self.db, gid, self.clock())
+        update_guest(self.db, gid, self.clock(), face_consent="pending", face_consent_at=None)
+        self.reload_gallery()
+        self._event("guest", "info", f"Face data deleted for {g['name']} (guest): {n} embedding(s)", step="face_deleted", guest=g, actor=actor)
+        return self.guest_view(gid)
+
+    # ------------------------------------------------------------ housekeeping (every second from main)
+    def tick(self) -> None:
+        now = self.clock()
+        for r in self.db.query(f"SELECT * FROM visitor_requests WHERE state IN ({','.join('?' * len(LEGACY_CODE_STATES))})", LEGACY_CODE_STATES):
+            self._expire_request(r, "the one-time-code step was removed from this system")
+        for r in self.db.query("SELECT * FROM visitor_requests WHERE state = 'verified' AND kind = 'register' AND verified_at < ?",
+                               (now - self.s.visitor_approval_timeout_s,)):
+            self._expire_request(r, "the homeowner did not answer in time")
+        for g in self.db.query("SELECT id, name FROM guests WHERE status = 'active' AND valid_until IS NOT NULL AND valid_until <= ? "
+                               "AND expired_notified_at IS NULL", (now,)):
+            with self.db.tx() as c:
+                c.execute("UPDATE guests SET expired_notified_at = ? WHERE id = ?", (now, g["id"]))
+            self._event("guest", "info", f"Guest permission expired: {g['name']}", step="expired", guest=g)
+
+    # ------------------------------------------------------------ helpers
+    def _own(self, rid: int, token: str) -> dict:
+        req = get_request(self.db, rid)
+        if req is None or not token or not hmac.compare_digest(_hash(token), req["client_hash"]):
+            raise VisitorError(404, "visitor request not found")  # same answer for a wrong token: ids cannot be probed
+        return req
+
+    def _guest(self, gid: int) -> dict:
+        g = get_guest(self.db, gid)
+        if g is None:
+            raise VisitorError(404, "guest not found")
+        return g
+
+    def _face_offer(self, req: dict, guest: dict | None, now: float) -> dict:
+        """Whether this visitor screen may offer face registration now, and why not."""
+        if guest is None:
+            return {"available": False, "reason": "after homeowner approval"}
+        if guest["face_registered"]:
+            return {"available": False, "reason": "face already registered"}
+        if guest["status"] != "active":
+            return {"available": False, "reason": "guest access is not active"}
+        if guest["access_mode"] == "once" and guest["uses"] >= 1:
+            return {"available": False, "reason": "one-time access already used"}
+        since = req["decided_at"] if req["state"] == "approved" else (self._decided_at(req) if req["state"] == "admitted" else None)
+        if since is None or now - since > self.s.guest_face_window_s:
+            return {"available": False, "reason": "not offered for this request"}
+        return {"available": True, "consent": guest["face_consent"], "reason": None}
+
+    def _decided_at(self, req: dict) -> float | None:
+        if req["entry_decision_id"]:
+            d = self.db.one("SELECT created_at FROM access_decisions WHERE id = ?", (req["entry_decision_id"],))
+            return d["created_at"] if d else None
+        return None
+
+    def _face_guest(self, req: dict) -> dict:
+        guest = get_guest(self.db, req["guest_id"]) if req["guest_id"] else None
+        offer = self._face_offer(req, guest, self.clock())
+        if not offer["available"]:
+            raise VisitorError(409, f"face registration is not available: {offer['reason']}")
+        return guest  # type: ignore[return-value]
+
+    def _guest_summary(self, g: dict, now: float, full: bool = False) -> dict:
+        out = {k: g.get(k) for k in ("id", "name", "purpose", "status", "access_mode", "valid_from", "valid_until", "schedule", "uses",
+                                     "face_consent", "face_registered_at", "approved_by", "approved_at", "revoked_at", "revoke_reason",
+                                     "last_visit_at", "created_at", "face_count", "face_registered")}
+        out["phone_masked"] = mask_phone(g["phone"])
+        out["permission"] = permission.state(g, now, self.local_time(now))
+        out["describe"] = self._describe(g)
+        if full:
+            out["visits"] = guest_visits(self.db, g["id"])
+        return out
+
+    def _describe(self, g: dict) -> str:
+        fmt = lambda t: datetime.fromtimestamp(t).strftime("%d %b %Y %H:%M")  # noqa: E731
+        mode = "one-time" if g["access_mode"] == "once" else "recurring"
+        span = f"from {fmt(g['valid_from'])}" + (f" until {fmt(g['valid_until'])}" if g.get("valid_until") else ", no end date")
+        s = g.get("schedule")
+        days = "" if not s else " · " + (",".join("MTWTFSS"[d] for d in s["days"]) if s.get("days") else "every day") + (
+            f" {s['start']}–{s['end']}" if s.get("start") else "")
+        return f"{mode} {span}{days}"
+
+    def _expire_request(self, r: dict, why: str) -> None:
+        now = self.clock()
+        with self.db.tx() as c:
+            n = c.execute("UPDATE visitor_requests SET state = 'expired', updated_at = ? WHERE id = ? AND state = ?", (now, r["id"], r["state"])).rowcount
+        if n:
+            self._event("visitor", "info", f"Visitor request #{r['id']} ({r['name'] or 'visitor'}) expired: {why}", step="expired", rid=r["id"])
+
+    def _close_open_requests(self, g: dict, now: float, why: str) -> None:
+        with self.db.tx() as c:
+            c.execute(f"UPDATE visitor_requests SET state = 'cancelled', updated_at = ? WHERE guest_id = ? AND state IN ({','.join('?' * len(OPEN_STATES))})",
+                      (now, g["id"], *OPEN_STATES))
+
+    def _event(self, etype: str, sev: str, message: str, *, step: str, rid: int | None = None, guest: dict | None = None,
+               camera_id: str | None = None, actor: str | None = None) -> dict | None:
+        if self.events is None:
+            return None
+        data = {"step": step, "request_id": rid}
+        if guest:
+            data.update(guest_id=guest["id"], guest_name=guest["name"])
+        if actor:
+            data["actor"] = actor
+        return self.events.emit(etype, sev, message, camera_id=camera_id, data=data)
+
+
+def _hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()

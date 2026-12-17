@@ -9,9 +9,9 @@ import { Icon, type IconName } from "../components/Icon";
 import { api, ApiError, subscribeEvents } from "../api/client";
 import type { MemberDto, SystemStatusDto } from "../api/types";
 
-export function Card({ children, class: cls = "", label, delay = 0 }: { children: ComponentChildren; class?: string; label: string; delay?: number }) {
+export function Card({ children, class: cls = "", label, delay = 0, id }: { children: ComponentChildren; class?: string; label: string; delay?: number; id?: string }) {
   return (
-    <section aria-label={label} class={`glass-card rise-in ${cls}`} style={{ "--d": `${delay}ms` }}>
+    <section aria-label={label} id={id} class={`glass-card rise-in ${cls}`} style={{ "--d": `${delay}ms` }}>
       {children}
     </section>
   );

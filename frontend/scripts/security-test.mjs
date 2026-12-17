@@ -9,6 +9,7 @@
  *   node scripts/security-test.mjs --make-jpeg <file>          writes a labelled TEST SNAPSHOT jpeg
  *   node scripts/security-test.mjs <baseUrl> <outDir>          runs the test (env SHS_TEST_TOKEN = admin token)
  */
+import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
@@ -52,6 +53,17 @@ if (process.argv[2] === "--make-jpeg") {
 
 const [base = "http://127.0.0.1:8000", out = "screenshots"] = process.argv.slice(2);
 const TOKEN = process.env.SHS_TEST_TOKEN;
+const BE_DIR = new URL("../../backend/", import.meta.url).pathname;
+// a decision as the administrator makes it from WhatsApp: the signed link the alert carries (read from the backend's
+// database by tests/issue_approval_links.py instead of from a phone) and the explicit POST with the admin token
+const linksFor = (holdId, dataDir, dbFile, timeoutS) => JSON.parse(execFileSync("python3", ["tests/issue_approval_links.py", dataDir, dbFile, String(holdId), String(timeoutS)],
+  { cwd: BE_DIR, env: process.env }).toString());
+const answerByLink = (holdId, action, dataDir, dbFile, timeoutS, token) => {
+  const act = action === "ALLOW" ? "approve" : "reject";
+  return fetch(`${base}/api/approvals/${linksFor(holdId, dataDir, dbFile, timeoutS)[act]}`, { method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify({ action: act }) });
+};
+
 if (!TOKEN) throw new Error("set SHS_TEST_TOKEN");
 mkdirSync(out, { recursive: true });
 const context = await browser.newContext({ viewport: { width: 1920, height: 1080 }, acceptDownloads: true });
@@ -123,9 +135,21 @@ for (const [label, cat] of [["Access Decisions", "access"], ["Suspicious Activit
   if (cat === "suspicious") await snap("suspicious-tab");
   if (cat === "notifications") {
     const t = await text("tbody");
-    check("Notification history shows real delivery records", /Alert Not Sent/.test(t) && /not configured/.test(t), t.slice(0, 120));
+    check("Notification history shows real delivery records", /Alert Not Sent/.test(t) && /Notification service not connected/.test(t), t.slice(0, 120));
   }
 }
+
+// ---------------------------------------------------------------- event type and severity filters
+for (const [kind, sev] of [["unknown", ""], ["door", ""], ["", "critical"], ["denied", "warning"]]) {
+  await page.locator('[data-testid="se-kind"]').selectOption(kind);
+  await page.locator('[data-testid="se-severity"]').selectOption(sev);
+  await settle();
+  const k = await apiGet(`/api/security/events?range=24h&category=all&page=1&page_size=7${kind ? `&kind=${kind}` : ""}${sev ? `&severity=${sev}` : ""}`);
+  check(`Filter type=${kind || "any"} severity=${sev || "any"} shows exactly the backend's events`, same(await rowIds(), k.items.map((e) => e.id)), `${k.total} events`);
+}
+await page.locator('[data-testid="se-kind"]').selectOption("");
+await page.locator('[data-testid="se-severity"]').selectOption("");
+await settle();
 
 // ---------------------------------------------------------------- member filter + range
 const ms = (await apiGet("/api/members")).items;
@@ -176,11 +200,12 @@ const approve = holds.find((e) => e.member_id === rohan.id);
 await page.locator(`tr[data-event-id="${approve.id}"]`).click();
 await settle();
 await snap("hold-detail");
-await dialog().getByRole("button", { name: "Allow" }).click();
-const asked = await enterTokenIfAsked();
+check("HOLD detail: WAITING FOR ADMIN APPROVAL VIA WHATSAPP, no Allow / Deny buttons", (await dialog().getByRole("button", { name: /^(Allow|Deny)$/ }).count()) === 0
+  && /WAITING FOR ADMIN APPROVAL VIA WHATSAPP/.test(await text('[data-testid="se-waiting"]')));
+check("The old direct route is closed, also with the admin token", (await apiAdmin("POST", `/api/access/holds/${approve.data.id}/resolve`, { action: "ALLOW" })).status() === 410);
+await answerByLink(approve.data.id, "ALLOW", process.env.SHS_DATA_DIR, `${process.env.SHS_DATA_DIR}/shs.db`, 600, TOKEN);
 await settle(1500);
 const ch = await apiGet(`/api/security/events/${approve.id}`);
-check("Allow asks for the admin token", asked);
 check("Approval recorded by AccessEngine (HOLD -> MANUAL ALLOW)", ch.decision.hold_state === "resolved" && ch.chain.at(-1).outcome === "ALLOW" && ch.chain.at(-1).kind === "MANUAL",
   ch.chain.map((c) => `${c.outcome}/${c.kind}`).join(" -> "));
 check("Virtual door unlocked through AccessEngine", ch.door.some((e) => e.data.state === "UNLOCKED"));
@@ -194,10 +219,9 @@ await settle(1200);
 const deny = holds.find((e) => e.id !== approve.id);
 await page.locator(`tr[data-event-id="${deny.id}"]`).click();
 await settle();
-check("Manual Override off: Allow is disabled", await dialog().getByRole("button", { name: "Allow" }).isDisabled());
-const refused = await apiAdmin("POST", `/api/access/holds/${deny.data.id}/resolve`, { action: "ALLOW" });
-check("Manual Override off: backend refuses ALLOW", refused.status() === 409, `HTTP ${refused.status()}`);
-await dialog().getByRole("button", { name: "Deny" }).click();
+const refused = await answerByLink(deny.data.id, "ALLOW", process.env.SHS_DATA_DIR, `${process.env.SHS_DATA_DIR}/shs.db`, 600, TOKEN);
+check("Manual Override off: backend refuses ALLOW", refused.status === 409, `HTTP ${refused.status}`);
+await answerByLink(deny.data.id, "DENY", process.env.SHS_DATA_DIR, `${process.env.SHS_DATA_DIR}/shs.db`, 600, TOKEN);
 await settle(1500);
 const ch2 = await apiGet(`/api/security/events/${deny.id}`);
 check("Deny recorded by AccessEngine", ch2.chain.at(-1).outcome === "DENY" && ch2.chain.at(-1).kind === "MANUAL");

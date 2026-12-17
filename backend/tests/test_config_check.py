@@ -12,9 +12,8 @@ from app.config_check import check, report
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 GOOD = dict(
     admin_token="Zk3s9QpL2mXv7bNw4tYc8rHd6fJg1aE5uKoP0iSx",
-    twilio_account_sid="AC" + "a1" * 16, twilio_auth_token="f0" * 16,
-    twilio_whatsapp_from="+14155238886", twilio_sms_from="+15005550006", homeowner_phone="+919812345678",
-    twilio_whatsapp_content_sid="HX" + "b2" * 16,
+    textbee_api_key="tbk_live_9f3c2a1b7d6e5f4a3b2c1d0e", textbee_device_id="6650f1a2d6fc05ab12cd34ef",
+    homeowner_phone="+919812345678",
     llm_base_url="https://api.openai.com/v1", llm_model="gpt-4o-mini", llm_api_key="sk-proj-SECRETSECRETSECRET",
     public_base_url="https://door.example.net",
 )
@@ -24,31 +23,37 @@ def levels(items):
     return {(i.name, i.level) for i in items}
 
 
-def test_complete_configuration_has_no_errors_and_hides_secrets(settings, tmp_path):
+def test_complete_configuration_has_no_errors_and_hides_secrets(settings, tmp_path, monkeypatch):
+    import hashlib
+
+    from app.vision import models as model_files
+
     models = tmp_path / "models"
     models.mkdir()
-    for f in ("det_10g.onnx", "w600k_r50.onnx"):
-        (models / f).write_bytes(b"0" * 2_000_000)
+    expected = {}
+    for f, (purpose, _, _) in model_files.MODEL_FILES.items():  # small stand-ins registered as the expected files
+        data = f.encode() * 1000
+        (models / f).write_bytes(data)
+        expected[f] = (purpose, len(data), hashlib.sha256(data).hexdigest())
+    monkeypatch.setattr(model_files, "MODEL_FILES", expected)
     s = replace(settings, models_dir=models, **GOOD)
     items = check(s, {})
     assert not [i for i in items if i.level == "ERROR"], [i for i in items if i.level == "ERROR"]
     text = report(items)
-    for secret in (GOOD["admin_token"], GOOD["twilio_auth_token"], GOOD["twilio_account_sid"], GOOD["llm_api_key"], "9812345678", "4155238886"):
+    for secret in (GOOD["admin_token"], GOOD["textbee_api_key"], GOOD["textbee_device_id"], GOOD["llm_api_key"], "9812345678"):
         assert secret not in text, secret
-    assert "…78" in text  # phone shown only as its last two digits
+    assert "9812345678" not in text
 
 
 def test_each_missing_or_malformed_setting_is_named(settings):
-    bad = replace(settings, admin_token="short", twilio_account_sid="SK123", twilio_auth_token=None, twilio_whatsapp_from="whatsapp:+14155238886",
-                  twilio_sms_from="5550006", homeowner_phone="09812345678", twilio_whatsapp_content_sid="HXnope",
+    bad = replace(settings, admin_token="short", textbee_api_key="bad key!",
                   llm_base_url="http://api.example.com/v1", llm_model=None, embed_model="nomic-embed-text")
     items = check(bad, {})
     got = levels(items)
-    for name in ("TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_WHATSAPP_FROM", "TWILIO_SMS_FROM", "HOMEOWNER_PHONE",
-                 "TWILIO_WHATSAPP_CONTENT_SID", "SHS_LLM_BASE_URL", "SHS_LLM_MODEL", "SHS_LLM_API_KEY"):
+    for name in ("TEXTBEE_API_KEY", "SHS_LLM_BASE_URL", "SHS_LLM_MODEL", "SHS_LLM_API_KEY"):
         assert (name, "ERROR") in got, name
     assert ("SHS_ADMIN_TOKEN", "WARN") in got
-    assert "remove the 'whatsapp:' prefix" in report(items)
+    assert "TextBee dashboard" in report(items)
 
 
 def test_home_network_settings_are_consistent(settings, tmp_path):
@@ -76,9 +81,24 @@ def test_command_exit_code_and_no_secret_output(tmp_path):
     import os
 
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path), "SHS_ADMIN_TOKEN": GOOD["admin_token"],
-           "SHS_DATA_DIR": str(tmp_path), "SHS_MODELS_DIR": str(tmp_path / "no-models"), "TWILIO_AUTH_TOKEN": GOOD["twilio_auth_token"]}
+           "SHS_DATA_DIR": str(tmp_path), "SHS_MODELS_DIR": str(tmp_path / "no-models"), "TEXTBEE_API_KEY": GOOD["textbee_api_key"]}
     r = subprocess.run([sys.executable, str(SCRIPTS / "check_config.py")], capture_output=True, text=True, env=env)
     assert r.returncode == 1  # models missing (empty folder on purpose), so there is an ERROR on every machine
-    assert GOOD["admin_token"] not in r.stdout and GOOD["twilio_auth_token"] not in r.stdout
+    assert GOOD["admin_token"] not in r.stdout and GOOD["textbee_api_key"] not in r.stdout
     assert "[Admin]" in r.stdout and "OK    SHS_ADMIN_TOKEN" in r.stdout
     assert not env_file.exists()
+
+
+def test_whatsapp_and_tunnel_checks(settings, monkeypatch):
+    import shutil
+
+    real = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name: None if name in ("node", "cloudflared") else real(name))
+    items = check(replace(settings, tunnel="quick"), {})
+    got = levels(items)
+    assert ("SHS_WHATSAPP_NODE", "WARN") in got and ("SHS_TUNNEL", "ERROR") in got
+    assert "nodejs.org" in report(items) and "winget install --id Cloudflare.cloudflared" in report(items)
+    got = levels(check(replace(settings, tunnel="quick", admin_token=None), {}))
+    assert ("SHS_ADMIN_TOKEN", "ERROR") in got  # approval links from the internet need the admin token
+    assert ("SHS_WHATSAPP", "INFO") in levels(check(replace(settings, whatsapp_enabled=False), {}))
+    assert ("SHS_TUNNEL", "INFO") in levels(check(settings, {}))

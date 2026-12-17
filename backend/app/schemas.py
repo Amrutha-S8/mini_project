@@ -31,6 +31,10 @@ class HoldResolve(BaseModel):
     note: Optional[str] = Field(None, max_length=200)
 
 
+class ApprovalAction(BaseModel):
+    action: Literal["approve", "reject"]
+
+
 class LockRequest(BaseModel):
     reason: Optional[str] = Field(None, max_length=200)
 
@@ -43,9 +47,18 @@ class AccessSettingsUpdate(BaseModel):
 
 
 class AlertPrefsUpdate(BaseModel):
+    alerts_enabled: Optional[bool] = None
+    method: Optional[Literal["sms", "none", "email", "both"]] = None  # SMS backup on ("sms") or off ("none"); "email" / "both" are old values
+    whatsapp: Optional[bool] = None
+    notify_repeated_failures: Optional[bool] = None
     notify_unknown_person: Optional[bool] = None
     notify_hold: Optional[bool] = None
     notify_manual_override: Optional[bool] = None
+    notify_guests: Optional[bool] = None
+    notify_access_granted: Optional[bool] = None
+    notify_access_denied: Optional[bool] = None
+    notify_tampering: Optional[bool] = None
+    notify_system: Optional[bool] = None
     security_alert_level: Optional[Literal["off", "high", "medium"]] = None
     cooldown_seconds: Optional[float] = Field(None, ge=30, le=3600)
 

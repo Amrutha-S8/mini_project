@@ -18,7 +18,7 @@ export interface SelectedPhoto {
   url: string; // object URL for the preview
   width: number;
   height: number;
-  source: "upload" | "webcam";
+  source: "upload" | "webcam" | "scan";
   warning: string | null;
 }
 
@@ -83,6 +83,23 @@ export async function photoFromVideo(video: HTMLVideoElement): Promise<SelectedP
   const { w, h } = fitWithin(vw, vh);
   const blob = await encode(video, w, h);
   return { blob, url: URL.createObjectURL(blob), width: w, height: h, source: "webcam", warning: sizeWarning(vw, vh) };
+}
+
+/** Scan frames: smaller than profile photos (5 of them go in one request). */
+export const SCAN_FRAME_SIDE = 960;
+
+/** One JPEG frame from the live video, for the guided face scan. */
+export async function frameFromVideo(video: HTMLVideoElement, max = SCAN_FRAME_SIDE): Promise<Blob> {
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  if (!vw || !vh) throw new Error("The camera has not delivered a picture yet.");
+  const { w, h } = fitWithin(vw, vh, max);
+  return encode(video, w, h);
+}
+
+/** Show a scan frame (the front view) like a selected photo. */
+export function photoFromScan(blob: Blob, width: number, height: number): SelectedPhoto {
+  return { blob, url: URL.createObjectURL(blob), width, height, source: "scan", warning: sizeWarning(width, height) };
 }
 
 export function releasePhoto(p: SelectedPhoto | null) {

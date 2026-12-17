@@ -25,7 +25,7 @@ class AccessSettings:
     face_access_enabled: bool = True
     manual_override_enabled: bool = True
     auto_relock_enabled: bool = True
-    relock_seconds: float = 5.0
+    relock_seconds: float = 10.0
 
     def to_dict(self) -> dict:
         return asdict(self)

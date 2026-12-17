@@ -1,0 +1,19 @@
+{
+  "name": "shs-whatsapp-buttons-poc",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Smart Home Security: proof of concept for WhatsApp APPROVE/DENY quick-reply buttons through Baileys. UNOFFICIAL, not supported by WhatsApp.",
+  "type": "module",
+  "main": "poc.js",
+  "license": "MIT",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "poc": "node poc.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "baileys": "7.1.1",
+    "pino": "^9.6.0",
+    "qrcode": "^1.5.3"
+  }
+}

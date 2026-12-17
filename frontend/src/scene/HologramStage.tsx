@@ -4,7 +4,7 @@ import type { HoloScene, HoloStatus, HoloTheme } from "./HoloScene";
 const MODEL_URL = "./models/LeePerrySmith.glb";
 
 /** Mounts the Three.js scanner. Equivalent to an R3F <Canvas> host: owns the lifecycle, not the drawing. */
-export function HologramStage({ theme, active }: { theme: HoloTheme; active: boolean }) {
+export function HologramStage({ theme, active, scanning }: { theme: HoloTheme; active: boolean; scanning: boolean }) {
   const host = useRef<HTMLDivElement>(null);
   const scene = useRef<HoloScene | null>(null);
   const [status, setStatus] = useState<HoloStatus>({ state: "loading" });
@@ -21,6 +21,7 @@ export function HologramStage({ theme, active }: { theme: HoloTheme; active: boo
     import("./HoloScene").then(({ HoloScene }) => {
       if (cancelled) return;
       scene.current = new HoloScene(el, { modelUrl: MODEL_URL, theme, onStatus: setStatus });
+      scene.current.setScanning(scanningRef.current);
     });
     return () => {
       cancelled = true;
@@ -32,10 +33,13 @@ export function HologramStage({ theme, active }: { theme: HoloTheme; active: boo
 
   useEffect(() => scene.current?.setTheme(theme), [theme]);
   useEffect(() => scene.current?.setActive(active), [active]);
+  const scanningRef = useRef(scanning);
+  scanningRef.current = scanning;
+  useEffect(() => scene.current?.setScanning(scanning), [scanning]);
 
   return (
     <div class="stage" aria-label="Animated 3D holographic face scanner" role="img">
-      <div ref={host} class="absolute inset-0" data-holo-status={status.state} />
+      <div ref={host} class="absolute inset-0" data-holo-status={status.state} data-scanning={scanning} />
       {status.state !== "ready" && (
         <div class="pointer-events-none absolute inset-0 grid place-items-center">
           <div class="rounded-8 px-12 py-6 text-12 text-(color:--text-muted)">

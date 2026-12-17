@@ -43,10 +43,23 @@ def options() -> dict:
     return opts
 
 
+def port_in_use(host: str, port: int) -> bool:
+    """True when something already listens there (uvicorn would otherwise fail with a bare 'Errno 10048/98')."""
+    import socket
+
+    probe = "127.0.0.1" if host in ("0.0.0.0", "", "localhost") else host
+    with socket.socket(socket.AF_INET6 if ":" in probe else socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.5)
+        return s.connect_ex((probe, port)) == 0
+
+
 if __name__ == "__main__":
     import uvicorn
 
     o = options()
     scheme = "https" if "ssl_certfile" in o else "http"
+    if port_in_use(o["host"], o["port"]):
+        raise SystemExit(f"Port {o['port']} is already in use on {o['host']}: the backend is probably already running in another window "
+                         f"(open {scheme}://127.0.0.1:{o['port']}). Otherwise close the program using it, or set SHS_PORT=8001 in backend/.env.")
     print(f"Smart Home Security on {scheme}://{o['host']}:{o['port']}")
     uvicorn.run("app.main:app", **o)

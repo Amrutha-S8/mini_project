@@ -18,7 +18,7 @@ from app.db import ReadOnlyDatabase
 from app.intel.kb import KnowledgeBase, chunk, extract
 from app.intel.llm import ChatLLM, LLMError
 from app.main import create_app
-from conftest import FakeAnalyzer
+from conftest import FakeAnalyzer, remote
 from test_security_events import ADMIN, Driver, clock  # noqa: F401  (clock fixture: a weekday afternoon)
 
 INTEL_DIR = Path(__file__).resolve().parent.parent / "app" / "intel"
@@ -57,8 +57,14 @@ def run(app):
 
 
 def burst(app, clock, n=3):
+    """n separate unknown visits (more than AccessEngine's 30 s merge window apart: each is its own approval request)."""
     d = Driver(app, clock)
-    return [d.unknown() for _ in range(n)]
+    out = []
+    for i in range(n):
+        if i:
+            clock.advance(35)
+        out.append(d.unknown())
+    return out
 
 
 # ------------------------------------------------------------------ knowledge base / RAG
@@ -306,16 +312,17 @@ def test_escalation_to_high_requests_one_notification(settings, clock, monkeypat
 def test_api_requires_admin_for_changes(settings, clock):
     app = build(settings, clock)
     with TestClient(app) as c:
-        assert c.post("/api/intel/investigations", json={"fingerprint": "x"}).status_code == 401
-        assert c.post("/api/intel/reports", json={"period": "daily"}).status_code == 401
-        assert c.post("/api/intel/kb/reindex").status_code == 401
-        assert c.get("/api/system/logs").status_code == 401
+        other = remote(c)  # another device: changes and the audit log need the token
+        assert other.post("/api/intel/investigations", json={"fingerprint": "x"}).status_code == 401
+        assert other.post("/api/intel/reports", json={"period": "daily"}).status_code == 401
+        assert other.post("/api/intel/kb/reindex").status_code == 401
+        assert other.get("/api/system/logs").status_code == 401
         assert c.post("/api/intel/investigations", json={"fingerprint": "nope:1"}, headers=ADMIN).status_code == 404
         assert c.post("/api/intel/reports", json={"period": "hourly"}, headers=ADMIN).status_code == 422
         burst(app, clock)
         run(app)
         inv = c.get("/api/intel/investigations").json()["items"][0]
-        assert c.patch(f"/api/intel/investigations/{inv['id']}", json={"review_state": "dismissed"}).status_code == 401
+        assert other.patch(f"/api/intel/investigations/{inv['id']}", json={"review_state": "dismissed"}).status_code == 401
         r = c.patch(f"/api/intel/investigations/{inv['id']}", json={"review_state": "dismissed"}, headers=ADMIN)
         assert r.status_code == 200 and r.json()["review_state"] == "dismissed"
         run(app)
@@ -452,7 +459,7 @@ def test_cloud_shaped_responses_and_errors():
 def test_connection_test_endpoint_needs_admin_and_configuration(settings, clock):
     app = build(settings, clock)  # no model configured
     with TestClient(app) as c:
-        assert c.post("/api/intel/test").status_code == 401
+        assert remote(c).post("/api/intel/test").status_code == 401
         r = c.post("/api/intel/test", headers=ADMIN)
         assert r.status_code == 409 and "not configured" in r.json()["detail"]  # no provider call without configuration
     fake = FakeLLM((200, {"choices": [{"message": {"content": "OK"}}]}))

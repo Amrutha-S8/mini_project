@@ -63,6 +63,7 @@ const MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct
 export function bucketLabel(start: number, unit: AnalyticsDto["bucket"], range: SecurityRange): string {
   const d = new Date(start * 1000);
   if (unit === "hour") return `${String(d.getHours()).padStart(2, "0")}:00`;
+  if (unit === "month") return `${MON[d.getMonth()]} ${String(d.getFullYear()).slice(2)}`;
   if (range === "7d") return `${WD[d.getDay()]} ${d.getDate()}`;
   return `${d.getDate()} ${MON[d.getMonth()]}`;
 }
@@ -77,6 +78,7 @@ export function bucketTitle(b: AnalyticsBucket, unit: AnalyticsDto["bucket"]): s
     return `${day}, ${hh(s)}–${hh(e)}`;
   }
   if (unit === "week") return `Week of ${day}`;
+  if (unit === "month") return `${MON[s.getMonth()]} ${s.getFullYear()}`;
   return day;
 }
 
@@ -101,12 +103,21 @@ export function share(n: number, total: number): number | null {
   return total > 0 ? Math.round((n / total) * 100) : null;
 }
 
-export const RANGE_TEXT: Record<SecurityRange, string> = {
+export const RANGE_TEXT: Record<SecurityRange | "custom", string> = {
+  today: "the same hours yesterday",
   "24h": "previous day",
   "7d": "previous 7 days",
   "30d": "previous 30 days",
+  "90d": "previous 90 days",
   all: "",
+  custom: "the period of the same length before",
 };
+
+/** "2 h 05 min" for a duration in seconds. */
+export function hoursText(s: number): string {
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+  return h ? `${h} h ${String(m).padStart(2, "0")} min` : `${m} min`;
+}
 
 export const SERIES = {
   total: { label: "Total attempts", color: "#00d9ff" },

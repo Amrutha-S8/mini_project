@@ -172,21 +172,21 @@ def from_settings(s, transport: Transport = http_transport) -> tuple[ChatLLM | N
         return None, str(e)
 
 
-_JSON = re.compile(r"\{.*\}", re.S)
-
-
 def parse_json(text: str) -> dict:
-    """The first JSON object in a model answer (models sometimes wrap it in prose or ``` fences)."""
-    m = _JSON.search(text)
-    if not m:
-        raise LLMError("answer was not JSON")
-    try:
-        out = json.loads(m.group(0))
-    except ValueError:
-        raise LLMError("answer was not valid JSON")
-    if not isinstance(out, dict):
-        raise LLMError("answer was not a JSON object")
-    return out
+    """The first complete JSON object in a model answer (models wrap it in prose or ``` fences, or add more text after)."""
+    dec = json.JSONDecoder()
+    found_brace = False
+    for i, ch in enumerate(text):
+        if ch != "{":
+            continue
+        found_brace = True
+        try:
+            out, _ = dec.raw_decode(text, i)
+        except ValueError:
+            continue
+        if isinstance(out, dict):
+            return out
+    raise LLMError("answer was not valid JSON" if found_brace else "answer was not JSON")
 
 
 def _clean(s: str) -> str:

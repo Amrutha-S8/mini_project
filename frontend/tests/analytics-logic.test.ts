@@ -96,3 +96,13 @@ describe("share and busiestHour", () => {
     expect(busiestHour([{ hour: 4, total: 8 }, { hour: 18, total: 8 }, { hour: 9, total: 2 }])).toEqual({ hour: 4, total: 8 });
   });
 });
+
+describe("ranges and durations", () => {
+  test("every range has a comparison text; durations read as hours and minutes", async () => {
+    const { RANGE_TEXT, hoursText, bucketLabel } = await import("../src/analytics/logic");
+    for (const r of ["today", "24h", "7d", "30d", "90d", "custom"] as const) expect(RANGE_TEXT[r].length).toBeGreaterThan(0);
+    expect(hoursText(3600 + 5 * 60)).toBe("1 h 05 min");
+    expect(hoursText(59)).toBe("0 min");
+    expect(bucketLabel(new Date(2026, 9, 1).getTime() / 1000, "month", "all")).toBe("Oct 26");
+  });
+});

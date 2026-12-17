@@ -1,4 +1,4 @@
-/** Add Member / Edit Member form: details, photo upload or webcam capture, preview, register. */
+/** Add Member / Edit Member form: details, photo upload, webcam capture or guided face scan, preview, register. */
 import { AuthedImg } from "../components/AuthedImg";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { Icon } from "../components/Icon";
@@ -9,6 +9,8 @@ import { useCamera } from "../live/useCamera";
 import { RELATIONSHIPS } from "./logic";
 import { ACCEPT_ATTR, photoFromFile, photoFromVideo, releasePhoto, type SelectedPhoto } from "./photo";
 import { Modal, type ToastMsg } from "./ui";
+import { FaceScan } from "./FaceScan";
+import type { FaceScanAngles } from "../api/types";
 
 export interface MemberDialogResult {
   tone: ToastMsg["tone"];
@@ -16,6 +18,8 @@ export interface MemberDialogResult {
 }
 
 function enrollmentMessage(name: string, r: MemberPhotoResult, hadPhoto: boolean, verb: string): MemberDialogResult {
+  if (r.enrollment.enrolled && r.enrollment.angles)
+    return { tone: "ok", text: `${name} ${verb} and enrolled from ${r.enrollment.angles.length} angles (${r.enrollment.angles.join(", ")}). Face recognition can now recognize them.` };
   if (r.enrollment.enrolled) return { tone: "ok", text: `${name} ${verb} and enrolled. Face recognition can now recognize them.` };
   if (!hadPhoto) return { tone: "warn", text: `${name} ${verb} without a photo, so they are not enrolled. Add a photo from the card's three-dot menu to enroll them.` };
   return { tone: "warn", text: `${name} ${verb}. The photo is saved but NOT enrolled: ${r.enrollment.reason}. Use "Retry enrollment" once face recognition is running.` };
@@ -36,6 +40,8 @@ export function MemberDialog({ member, onClose, onSaved }: { member: MemberDto |
   const [photo, setPhoto] = useState<SelectedPhoto | null>(null);
   const [removeExisting, setRemoveExisting] = useState(false);
   const [camOpen, setCamOpen] = useState(false);
+  const [scanOpen, setScanOpen] = useState(false);
+  const [scanAngles, setScanAngles] = useState<FaceScanAngles | null>(null); // with `photo` as the front view
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [photoError, setPhotoError] = useState<string | null>(null);
@@ -54,6 +60,7 @@ export function MemberDialog({ member, onClose, onSaved }: { member: MemberDto |
     try {
       const p = await photoFromFile(file);
       setPhoto(p);
+      setScanAngles(null);
       setRemoveExisting(false);
     } catch (e) {
       setPhotoError((e as Error).message);
@@ -70,11 +77,14 @@ export function MemberDialog({ member, onClose, onSaved }: { member: MemberDto |
     try {
       const n = name.trim();
       if (!editing) {
-        const r = await api.registerMember(n, relation, photo?.blob ?? null);
+        const r = await api.registerMember(n, relation, photo?.blob ?? null, scanAngles);
         onSaved(enrollmentMessage(r.member.name, r, photo !== null, "registered"));
       } else {
         if (n !== member.name || relation !== member.relation) await api.updateMember(member.id, { name: n, relation });
-        if (photo) {
+        if (photo && scanAngles) {
+          const r = await api.setFaceScan(member.id, photo.blob, scanAngles);
+          onSaved(enrollmentMessage(n, r, true, "updated"));
+        } else if (photo) {
           const r = await api.setMemberPhoto(member.id, photo.blob);
           onSaved(enrollmentMessage(n, r, true, "updated"));
         } else if (removeExisting && member.has_photo) {
@@ -126,8 +136,14 @@ export function MemberDialog({ member, onClose, onSaved }: { member: MemberDto |
             <div class="min-w-0 flex-1 text-12 leading-relaxed">
               {photo ? (
                 <>
-                  <div class="font-semibold">{photo.source === "webcam" ? "Photo captured from webcam" : "Photo selected"} · {photo.width} × {photo.height}</div>
-                  <div class="text-(color:--text-muted)">This exact photo is sent for face enrollment when you {editing ? "save" : "register"}.</div>
+                  <div class="font-semibold" data-testid="photo-kind">
+                    {photo.source === "scan" ? `Face scan: ${["front", "left", "right", ...(scanAngles?.up ? ["up"] : []), ...(scanAngles?.down ? ["down"] : [])].join(", ")} captured` : photo.source === "webcam" ? "Photo captured from webcam" : "Photo selected"} · {photo.width} × {photo.height}
+                  </div>
+                  <div class="text-(color:--text-muted)">
+                    {photo.source === "scan"
+                      ? `All views are checked again and enrolled when you ${editing ? "save" : "register"}. The front view becomes the profile photo.`
+                      : `This exact photo is sent for face enrollment when you ${editing ? "save" : "register"}.`}
+                  </div>
                   {photo.warning && <div class="am-warn-text mt-2">{photo.warning}</div>}
                 </>
               ) : showExisting ? (
@@ -141,14 +157,25 @@ export function MemberDialog({ member, onClose, onSaved }: { member: MemberDto |
                   <div class="text-(color:--text-muted)">A placeholder only. It is never used for face recognition. Add a real photo to enroll this member.</div>
                 </>
               )}
-              <div class="mt-4 text-11 text-(color:--text-muted)">Tips: one face, looking at the camera, good light, no sunglasses. JPEG, PNG or WebP, up to 10 MB.</div>
+              <div class="mt-4 text-11 text-(color:--text-muted)">Tips: one face, good light, no sunglasses. <strong>Scan Face</strong> guides you through front, left and right (up and down optional) for the most reliable recognition. Uploads: JPEG, PNG or WebP, up to 10 MB.</div>
             </div>
           </div>
 
-          {camOpen ? (
+          {scanOpen ? (
+            <FaceScan
+              onDone={(r) => {
+                setPhoto(r.front);
+                setScanAngles(r.angles);
+                setRemoveExisting(false);
+                setScanOpen(false);
+              }}
+              onCancel={() => setScanOpen(false)}
+            />
+          ) : camOpen ? (
             <WebcamCapture
               onCapture={(p) => {
                 setPhoto(p);
+                setScanAngles(null);
                 setRemoveExisting(false);
                 setCamOpen(false);
               }}
@@ -163,9 +190,13 @@ export function MemberDialog({ member, onClose, onSaved }: { member: MemberDto |
               <button type="button" class="am-btn" disabled={busy} onClick={() => { setPhotoError(null); setCamOpen(true); }}>
                 <Icon name="camera" size="0.95rem" /> Capture Photo
               </button>
+              <button type="button" class="am-btn am-btn-primary" disabled={busy} onClick={() => { setPhotoError(null); setScanOpen(true); }}
+                title="Recommended: captures front, left, right, up and down for more reliable recognition">
+                <Icon name="scanFace" size="0.95rem" /> Scan Face
+              </button>
               {(photo || showExisting) && (
                 <button type="button" class="am-btn am-btn-quiet" disabled={busy}
-                  onClick={() => { if (photo) setPhoto(null); else setRemoveExisting(true); }}>
+                  onClick={() => { if (photo) { setPhoto(null); setScanAngles(null); } else setRemoveExisting(true); }}>
                   <Icon name="trash" size="0.95rem" /> {photo ? "Remove Selected Photo" : "Remove Current Photo"}
                 </button>
               )}
@@ -179,7 +210,7 @@ export function MemberDialog({ member, onClose, onSaved }: { member: MemberDto |
 
         <div class="flex justify-end gap-10">
           <button type="button" class="am-btn" disabled={busy} onClick={onClose}>Cancel</button>
-          <button type="submit" class="am-btn am-btn-primary" disabled={busy || !nameOk || !relOk || camOpen}>
+          <button type="submit" class="am-btn am-btn-primary" disabled={busy || !nameOk || !relOk || camOpen || scanOpen}>
             {busy ? (photo ? "Enrolling face…" : "Saving…") : editing ? "Save Changes" : "Register Member"}
           </button>
         </div>

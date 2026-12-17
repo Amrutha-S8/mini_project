@@ -8,6 +8,7 @@
  * empty:   backend with a fresh database: every card must show its empty state, all counts 0.
  * offline: frontend only, no backend: every card must say the backend is offline, no figures shown.
  */
+import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { mkdirSync, readFileSync } from "node:fs";
 
@@ -43,7 +44,7 @@ if (mode === "offline") {
   const states = await page.locator(".an-empty").evaluateAll((xs) => xs.map((x) => x.getAttribute("data-state")));
   check("Every chart card says the backend is offline", states.length === 5 && states.every((s) => s === "offline"), states.join(","));
   const kpis = await page.locator('[data-testid^="an-kpi-"]:not([data-testid$="-sub"])').allTextContents();
-  check("No figures are shown", kpis.length === 4 && kpis.every((k) => k.trim() === "–"), kpis.join(" | "));
+  check("No figures are shown", kpis.length === 6 && kpis.every((k) => k.trim() === "–"), kpis.join(" | "));
   check("No percentages anywhere", !/\d+%/.test(await text("main")));
   check("Export is disabled", await page.getByRole("button", { name: "Export CSV" }).isDisabled());
 } else if (mode === "empty") {
@@ -58,7 +59,7 @@ if (mode === "offline") {
 } else {
   check("Analytics is highlighted in the sidebar", (await text('nav a[aria-current="page"]')) === "Analytics");
   check("Six sidebar pages", (await page.locator("nav a").count()) === 6);
-  for (const [label, rng] of [["7D", "7d"], ["30D", "30d"], ["All", "all"], ["24H", "24h"], ["7D", "7d"]]) {
+  for (const [label, rng] of [["7D", "7d"], ["30D", "30d"], ["90D", "90d"], ["Today", "today"], ["All", "all"], ["24H", "24h"], ["7D", "7d"]]) {
     await page.getByRole("radio", { name: label }).click();
     await settle();
     const rep = await apiGet(`/api/analytics?range=${rng}`);
@@ -68,7 +69,8 @@ if (mode === "offline") {
     check(`${label}: trend, time of day and members each add up to the totals`,
       KEYS.every((k) => sum(rep.trend, k) === t[k] && sum(rep.by_hour, k) === t[k] && sum(rep.members, k) === t[k]));
     check(`${label}: KPI cards match`, (await text('[data-testid="an-kpi-total"]')) === String(t.total) &&
-      (await text('[data-testid="an-kpi-rate"]')) === (t.total ? `${Math.round((t.authorized / t.total) * 100)}%` : "–") &&
+      (await text('[data-testid="an-kpi-rate"]')) === (t.total ? `${Number.isInteger(rep.rates.success_pct) ? rep.rates.success_pct : rep.rates.success_pct.toFixed(1)}%` : "–")
+      && rep.rates.success_pct === (t.total ? Math.round((1000 * t.authorized) / t.total) / 10 : null) &&
       (await text('[data-testid="an-kpi-denied"]')) === String(t.denied + t.suspicious) &&
       (await text('[data-testid="an-kpi-alerts"]')) === String(rep.alerts.total));
     const pts = await page.locator('[data-testid="trend-chart"] [data-bucket-total]').evaluateAll((xs) => xs.map((x) => Number(x.getAttribute("data-bucket-total"))));
@@ -118,9 +120,19 @@ if (mode === "offline") {
   check("CSV report: has time-of-day, member and HOLD sections", rows.filter((r) => r[0] === "time_of_day").length === 24 &&
     rows.filter((r) => r[0] === "member").length === rep.members.length && rows.some((r) => r[0] === "hold_outcomes"));
 
-  // live update: a new recorded decision appears without reloading
-  const before = rep.totals.total;
+  // live update: a new recorded decision appears without reloading. Manual unlock is refused while a visitor waits for
+  // WhatsApp approval, so the seeded waiting requests are rejected first with their signed links (as from WhatsApp).
   const token = process.env.SHS_TEST_TOKEN;
+  const dataDir = process.env.SHS_TEST_DATA_DIR;
+  const beDir = new URL("../../backend/", import.meta.url).pathname;
+  const refusedWhileWaiting = await page.request.post(`${base}/api/access/manual-unlock`, { headers: { Authorization: `Bearer ${token}` }, data: { note: "while a visitor waits" } });
+  check("Manual unlock is refused while a visitor waits for WhatsApp approval", !dataDir || refusedWhileWaiting.status() === 409, refusedWhileWaiting.status());
+  for (const h of (await (await page.request.get(`${base}/api/access/decisions?pending_holds=true&limit=50`)).json()).items ?? []) {
+    const links = JSON.parse(execFileSync("python3", ["tests/issue_approval_links.py", dataDir, `${dataDir}/shs.db`, String(h.id), "600"], { cwd: beDir }).toString());
+    await page.request.post(`${base}/api/approvals/${links.reject}`, { headers: { Authorization: `Bearer ${token}` }, data: { action: "reject" } });
+  }
+  await settle(2500);
+  const before = Number(await text('[data-testid="an-kpi-total"]'));
   const res = await page.request.post(`${base}/api/access/manual-unlock`, { headers: { Authorization: `Bearer ${token}` }, data: { note: "analytics live update test" } });
   await settle(2500);
   check("New attempts appear without reloading", res.ok() && (await text('[data-testid="an-kpi-total"]')) === String(before + 1));

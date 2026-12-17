@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { EventDto } from "../src/api/types";
-import { describeCameraError, eventToActivity, faceStyle, mapBoxToView, packFrame } from "../src/live/logic";
+import { describeCameraError, eventToActivity, faceStyle, mapBoxToView, packFrame, lowLightText } from "../src/live/logic";
 
 const ev = (type: string, data: Record<string, unknown> = {}): EventDto =>
   ({ id: 1, type, created_at: 1_700_000_000, data } as unknown as EventDto);
@@ -51,6 +51,14 @@ describe("eventToActivity", () => {
     expect(eventToActivity(ev("door_state", { state: "UNLOCKED" }))).toMatchObject({ text: "Door unlocked (virtual)", tone: "ok" });
     expect(eventToActivity(ev("notification_not_configured"))?.text).toBe("Alert not sent: notifications not configured");
   });
+  test("notification steps say only what the provider confirmed, with the reason for a failure", () => {
+    expect(eventToActivity(ev("notification_accepted", { channel: "sms" }))?.text).toBe("Alert submitted by SMS: delivery not confirmed yet");
+    expect(eventToActivity(ev("notification_sent", { channel: "sms", delivery: "delivered" }))?.text).toBe("Alert delivered by SMS (reported by TextBee)");
+    const failed = { ...ev("notification_failed", { channel: "sms" }), message: "Alert not delivered by SMS (TextBee rejected the API key (create a new key in the TextBee dashboard))" };
+    expect(eventToActivity(failed)).toMatchObject({ text: "Alert not delivered by SMS: TextBee rejected the API key (create a new key in the TextBee dashboard)", tone: "hold" });
+    const fb = { ...ev("notification_failed", { channel: "sms" }), message: "Alert not delivered by SMS (the phone number was refused); sending it by Email instead" };
+    expect(eventToActivity(fb)?.text).toBe("Alert not delivered by SMS: the phone number was refused");
+  });
   test("unrelated event types are dropped", () => {
     expect(eventToActivity(ev("member_created"))).toBeNull();
   });
@@ -76,5 +84,19 @@ describe("describeCameraError", () => {
     ["Weird", "other"],
   ])("%s -> %s", (name, kind) => {
     expect(describeCameraError({ name, message: "x" }).kind).toBe(kind as never);
+  });
+});
+
+describe("quality labels on the face box", () => {
+  test("the backend's reason becomes a short instruction", async () => {
+    const { qualityLabel } = await import("../src/live/logic");
+    expect(qualityLabel("face too small (30 px): move closer")).toBe("Move closer");
+    expect(qualityLabel("face too dark (20/255): LOW LIGHT – FACE NOT CLEARLY VISIBLE. Please improve lighting")).toBe("LOW LIGHT");
+    expect(lowLightText({ exposure: "auto", controls: [], irName: false })).toBe("Auto · no infrared");
+    expect(lowLightText({ exposure: "not reported", controls: [], irName: true })).toBe("Not reported · IR camera?");
+    expect(qualityLabel("image too blurry (0.004): hold still")).toBe("Hold still");
+    expect(qualityLabel("face partly outside the picture: step into the middle of the camera view")).toBe("Step into the view");
+    expect(qualityLabel("head turned too far: look towards the camera")).toBe("Face the camera");
+    expect(qualityLabel(null)).toBe("Hold still / face the camera");
   });
 });

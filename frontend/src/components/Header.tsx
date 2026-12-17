@@ -2,8 +2,9 @@ import { useCallback, useRef, useState } from "preact/hooks";
 import { Icon, type IconName } from "./Icon";
 import { formatClock, navigate, useClock, useDismiss, type Theme } from "../lib/hooks";
 import { useAlerts } from "../events/alerts";
-import { backendLabel, useBackendState } from "../lib/backend";
+import { backendLabel, retryNow, useBackendInfo, useLiveUpdates } from "../lib/backend";
 import { BADGE_COLOR, eventRow, fmtEventTime, isUnread } from "../events/logic";
+import { VoiceToggle } from "../voice/useVoice";
 
 interface HeaderProps {
   title: string;
@@ -15,7 +16,10 @@ interface HeaderProps {
 
 export function Header({ title, theme, onThemeChange, titleIcon }: HeaderProps) {
   const now = useClock();
-  const backend = backendLabel(useBackendState());
+  const bi = useBackendInfo();
+  const backend = backendLabel(bi.state, useLiveUpdates(), bi.database, bi.readOk, bi.recognition);
+  const [checking, setChecking] = useState(false);
+  const lastOk = bi.lastOkAt ? ` Last successful contact: ${formatClock(new Date(bi.lastOkAt))}.` : "";
   return (
     <header class="header-area relative col-span-3 flex items-start justify-between">
       <div class="pt-4">
@@ -25,8 +29,16 @@ export function Header({ title, theme, onThemeChange, titleIcon }: HeaderProps) 
         </h1>
         <div class="mt-12 flex items-center gap-6 pl-8 text-11 font-medium" aria-live="off">
           {/* real backend reachability (GET /api/health), never a fixed "online" */}
-          <span class={`status-dot inline-block h-9 w-9 rounded-full ${backend.tone === "ok" ? "blink bg-ok text-ok" : backend.tone === "bad" ? "bg-bad text-bad" : "bg-[#8ea4d2] text-[#8ea4d2]"}`} aria-hidden="true" />
-          <span data-testid="backend-status" data-state={backend.tone} role="status">{backend.text}</span>
+          <span class={`status-dot inline-block h-9 w-9 rounded-full ${backend.tone === "ok" ? "blink bg-ok text-ok" : backend.tone === "warn" ? "bg-[#ffc53d] text-[#ffc53d]" : backend.tone === "bad" ? "bg-bad text-bad" : "bg-[#8ea4d2] text-[#8ea4d2]"}`} aria-hidden="true" />
+          <span data-testid="backend-status" data-state={backend.tone} role="status" title={backend.help + lastOk}>{backend.text}</span>
+          {(bi.state === "offline" || bi.database === false) && (
+            // on every page: check now instead of waiting for the next automatic check
+            <button type="button" class="hdr-retry cursor-pointer rounded-6 border-0 px-6 py-1 text-10 font-semibold" disabled={checking} data-testid="header-retry"
+              onClick={async () => { setChecking(true); try { await retryNow(); } finally { setChecking(false); } }}
+              title={(bi.lastOkAt ? `Last successful contact ${formatClock(new Date(bi.lastOkAt))}. ` : "No successful contact since this page opened. ") + backend.help}>
+              {checking ? "Checking…" : "Retry now"}
+            </button>
+          )}
           <span class="text-(color:--text-muted)" aria-hidden="true">
             ·
           </span>
@@ -37,6 +49,7 @@ export function Header({ title, theme, onThemeChange, titleIcon }: HeaderProps) 
       </div>
 
       <div class="flex items-center gap-26 pt-20 pr-13">
+        <VoiceToggle />
         <Notifications />
         <ThemeSelector theme={theme} onChange={onThemeChange} />
       </div>

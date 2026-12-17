@@ -4,6 +4,14 @@ models/
 tests/faces/
 __pycache__/
 .pytest_cache/
+.ruff_cache/
 .venv/
+.venv*/
 venv/
 certs/
+node_modules/
+package-lock.json
+baileys_bridge/data/
+whatsapp_bridge/.wwebjs_auth/
+whatsapp_bridge/.wwebjs_cache/
+*.log

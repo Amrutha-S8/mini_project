@@ -108,10 +108,10 @@ def test_failed_liveness_turns_allow_into_hold_only():
     moving = [obs(i * 0.3, 12 * math.sin(i)) for i in range(8)]
     p = evaluate(recognized(moving, 2.4), MEMBER, datetime(2026, 11, 1, 12), True, check_liveness(moving, 2.4, P))
     assert p.outcome is Outcome.ALLOW
-    # liveness never creates an ALLOW: an unknown face stays DENY even when "live"
+    # liveness never creates an ALLOW: an unknown face waits for the homeowner (HOLD) even when "live"
     unknown = [Observation(i * 0.3, None, 0.1, -1.0, True, landmarks=obs(0, 12 * math.sin(i)).landmarks) for i in range(8)]
     p = evaluate(assess(unknown, 2.4, P), None, datetime(2026, 11, 1, 12), True, (True, "moving"))
-    assert p.outcome is Outcome.DENY
+    assert p.outcome is Outcome.HOLD
 
 
 def test_engine_applies_liveness_only_when_enabled(settings, clock):
@@ -173,7 +173,7 @@ def test_engine_waits_for_the_liveness_window_then_decides(settings, clock):
         assert d.outcome is Outcome.HOLD and "liveness not confirmed" in d.reason and n * 0.3 >= s.policy.liveness_window_s
         assert c.get("/api/door").json()["state"] == "LOCKED"
         clock.advance(60)
-        # unknown faces are never delayed by liveness: DENY as before
+        # unknown faces are never delayed by liveness: an approval request (HOLD) at once
         history, d = [], None
         for i in range(4):
             clock.advance(0.3)
@@ -181,4 +181,4 @@ def test_engine_waits_for_the_liveness_window_then_decides(settings, clock):
             _, d = app.state.engine.decide("front-door", 3, list(history))
             if d:
                 break
-        assert d.outcome is Outcome.DENY
+        assert d.outcome is Outcome.HOLD
